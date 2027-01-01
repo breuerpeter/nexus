@@ -1428,3 +1428,91 @@ def test_rollout_open_loop_replacing_first_battery_preserves_role_bucket_order(t
     assert len(observed[-1]) == 2
     assert abs(observed[-1][0] - 18.0) < 0.2
     assert observed[-1][1] > 23.0
+
+
+def test_rollout_open_loop_connects_components_after_engine_build_and_closes_on_connect_error(tmp_path) -> None:
+    """``rollout_open_loop`` connects components after ``engine.build()`` and closes earlier ones on failure."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "connect_after_build.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.2, dtype=np.float32)
+    seen_initial: list[float] = []
+    closed_events: list[str] = []
+
+    class _WriteInConnectSensor(Component):
+        role = "sensor"
+        name = "seed_sensor"
+
+        def __init__(self) -> None:
+            self.out = Signal("seed_val", wp.float32, shape=(1,))
+
+        def connect(self, links) -> None:
+            del links
+            # engine.build() allocates Signal.buffer before connect() runs.
+            self.out.write(wp.full((1,), 7.5, dtype=wp.float32, device="cpu"))
+
+        def close(self) -> None:
+            closed_events.append("seed_sensor")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("seed", "host", lambda _t: None, writes=(self.out,))]
+
+    class _ReadSeedEstimator(Component):
+        role = "estimator"
+        name = "seed_reader"
+
+        def __init__(self) -> None:
+            self.inp = Signal("seed_val", wp.float32, shape=(1,))
+
+        def _read(self, _tick) -> None:
+            seen_initial.append(float(np.asarray(self.inp.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("read_seed", "host", self._read, reads=(self.inp,))]
+
+    _roll(usd, init, cmds, components=[_WriteInConnectSensor(), _ReadSeedEstimator()])
+    assert seen_initial and all(abs(v - 7.5) < 1e-4 for v in seen_initial)
+    assert closed_events == ["seed_sensor"]
+
+    closed_events.clear()
+
+    class _FailingConnectEstimator(Component):
+        role = "estimator"
+        name = "boom_est"
+
+        def connect(self, links) -> None:
+            del links
+            raise RuntimeError("connect boom")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("boom", "host", lambda _t: None)]
+
+    with pytest.raises(RuntimeError, match="connect boom"):
+        _roll(usd, init, cmds, components=[_WriteInConnectSensor(), _FailingConnectEstimator()])
+    assert closed_events == ["seed_sensor"]
+
+
+def test_rollout_open_loop_rejects_guidance_component_before_building_physics(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` rejects ``role='guidance'`` upfront before constructing physics."""
+    from nexus_uav._src.api import rollout as rollout_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "guidance_reject.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.2, dtype=np.float32)
+
+    class _DummyGuidance(Component):
+        role = "guidance"
+        name = "wp_guidance"
+
+        def stages(self) -> list[Stage]:
+            return [Stage("guide", "host", lambda _t: None)]
+
+    def _boom_physics(*args, **kwargs):
+        raise AssertionError("NewtonPhysics must not construct when guidance is rejected upfront")
+
+    monkeypatch.setattr(rollout_mod, "NewtonPhysics", _boom_physics)
+    with pytest.raises(ValueError, match=r"guidance.*Sim"):
+        _roll(usd, init, cmds, components=[_DummyGuidance()])

@@ -266,11 +266,11 @@ def _match_signal_target(
     writers: Sequence[tuple[str, Any]],
     *,
     kind: str = "sensor",
-) -> str:
-    """Resolve one explicit or wildcard (``"*"``) signal target against ``writers``."""
+) -> tuple[str, Any]:
+    """Resolve one explicit or wildcard (``"*"``) signal target to ``(prim_path, writer_component)``."""
     if target == "*":
         if len(writers) == 1:
-            return writers[0][0]
+            return writers[0]
         if not writers:
             raise ValueError(f"{owner_label} requires a {signal!r} {kind} on the vehicle, but none was found")
         found_paths = ", ".join(p for p, _ in writers)
@@ -278,21 +278,31 @@ def _match_signal_target(
             f"{owner_label} found multiple {signal!r} {kind}s ({found_paths}); "
             f"specify {signal}=<{kind} name or prim path>"
         )
-    exact = [p for p, _ in writers if p == target]
-    if exact:
+    exact = [(p, comp) for p, comp in writers if p == target]
+    if len(exact) == 1:
         return exact[0]
-    leaf_lower = target.lower()
-    matches = [
-        p
-        for p, comp in writers
-        if p.rsplit("/", 1)[-1].lower() == leaf_lower or str(getattr(comp, "name", "") or "").lower() == leaf_lower
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
+    if len(exact) > 1:
+        names = ", ".join(str(getattr(c, "name", None) or type(c).__name__) for _, c in exact)
         raise ValueError(
             f"{owner_label} {kind} target {target!r} for {signal!r} is ambiguous "
-            f"({', '.join(matches)}); pass the full prim path"
+            f"(shared prim has writers: {names}); pass the component's name"
+        )
+    leaf_lower = target.lower()
+    name_matches = [(p, comp) for p, comp in writers if str(getattr(comp, "name", "") or "").lower() == leaf_lower]
+    if len(name_matches) == 1:
+        return name_matches[0]
+    if len(name_matches) > 1:
+        found = ", ".join(f"{p} ({getattr(c, 'name', None) or type(c).__name__})" for p, c in name_matches)
+        raise ValueError(
+            f"{owner_label} {kind} target {target!r} for {signal!r} is ambiguous ({found}); pass the full prim path"
+        )
+    leaf_matches = [(p, comp) for p, comp in writers if p.rsplit("/", 1)[-1].lower() == leaf_lower]
+    if len(leaf_matches) == 1:
+        return leaf_matches[0]
+    if len(leaf_matches) > 1:
+        found = ", ".join(f"{p} ({getattr(c, 'name', None) or type(c).__name__})" for p, c in leaf_matches)
+        raise ValueError(
+            f"{owner_label} {kind} target {target!r} for {signal!r} is ambiguous ({found}); pass the full prim path"
         )
     avail = ", ".join(p for p, _ in writers) or "none"
     raise ValueError(f"{owner_label} {kind} target {target!r} for {signal!r} matched no {kind} (available: {avail})")
@@ -301,43 +311,40 @@ def _match_signal_target(
 def _resolve_peer_sensor_inputs(
     peers: Sequence[PeerSpec],
     by_prim: Mapping[str, list[Any]],
-) -> dict[str, dict[str, list[str]]]:
-    """Resolve each peer's named/automatic sensor inputs against built components in ``by_prim``."""
-    resolved: dict[str, dict[str, list[str]]] = {}
+) -> tuple[dict[str, dict[str, list[str]]], dict[str, dict[str, list[tuple[str, Any]]]]]:
+    """Resolve each peer's named/automatic sensor inputs to prim paths and exact matched writer components."""
+    prim_resolved: dict[str, dict[str, list[str]]] = {}
+    target_resolved: dict[str, dict[str, list[tuple[str, Any]]]] = {}
     for spec in peers:
         requests = _requested_sensor_inputs(spec)
         if not requests:
             continue
         peer_label = f"peer {_peer_label(spec)!r}"
-        peer_inputs: dict[str, list[str]] = {}
+        peer_prims: dict[str, list[str]] = {}
+        peer_targets: dict[str, list[tuple[str, Any]]] = {}
         for signal, targets in requests.items():
             writers = [
                 (prim, comp) for prim, comps in by_prim.items() for comp in comps if _output(comp, signal) is not None
             ]
             chosen = [_match_signal_target(peer_label, signal, target, writers, kind="sensor") for target in targets]
             if chosen:
-                peer_inputs[signal] = chosen
-        if peer_inputs:
-            resolved[spec.prim] = peer_inputs
-    return resolved
+                peer_prims[signal] = [prim for prim, _ in chosen]
+                peer_targets[signal] = chosen
+        if peer_prims:
+            prim_resolved[spec.prim] = peer_prims
+            target_resolved[spec.prim] = peer_targets
+    return prim_resolved, target_resolved
 
 
 def _resolve_peer_input_names(
-    peer_connections: Mapping[str, Mapping[str, Sequence[str]]],
-    by_prim: Mapping[str, Sequence[Any]],
+    peer_targets: Mapping[str, Mapping[str, Sequence[tuple[str, Any]]]],
 ) -> dict[str, dict[str, tuple[str, ...]]]:
     """Resolve exact writer instance names matching ``signals._owner`` for each wired peer input."""
     out: dict[str, dict[str, tuple[str, ...]]] = {}
-    for peer_prim, sig_map in peer_connections.items():
+    for peer_prim, sig_map in peer_targets.items():
         resolved_sigs: dict[str, tuple[str, ...]] = {}
         for signal, targets in sig_map.items():
-            names: list[str] = []
-            for target in targets:
-                writer = next((c for c in by_prim.get(target, ()) if _output(c, signal) is not None), None)
-                if writer is not None:
-                    names.append(str(getattr(writer, "name", None) or type(writer).__name__))
-                else:
-                    names.append(target.rsplit("/", 1)[-1].lower())
+            names = [str(getattr(writer, "name", None) or type(writer).__name__) for _, writer in targets]
             resolved_sigs[signal] = tuple(names)
         if resolved_sigs:
             out[peer_prim] = resolved_sigs
@@ -348,9 +355,9 @@ def _resolve_component_inputs(
     by_prim: Mapping[str, list[Any]],
     *,
     preset_prims: set[str] | frozenset[str] = frozenset(),
-) -> list[tuple[str, Any, str, list[str]]]:
-    """Resolve Python-configured ``component_inputs()`` mappings while preserving requesting component identity."""
-    resolved: list[tuple[str, Any, str, list[str]]] = []
+) -> list[tuple[str, Any, str, list[tuple[str, Any]]]]:
+    """Resolve Python-configured ``component_inputs()`` preserving both reader and matched writer identity."""
+    resolved: list[tuple[str, Any, str, list[tuple[str, Any]]]] = []
     for prim, comps in by_prim.items():
         for comp in comps:
             fn = getattr(comp, "component_inputs", None)
@@ -377,8 +384,9 @@ def _resolve_component_inputs(
                         for target in targets
                     ]
                     if len(chosen) > 1 and typing.get_origin(read_sig.type) is not list:
+                        chosen_prims = " and ".join(p for p, _ in chosen)
                         raise ValueError(
-                            f"{owner_label} on {prim} connects {sig_name!r} to {' and '.join(chosen)}: "
+                            f"{owner_label} on {prim} connects {sig_name!r} to {chosen_prims}: "
                             "a connection on an input of one value names one writer, and a list input takes several"
                         )
                 except ValueError as exc:
@@ -440,8 +448,7 @@ def _plan_extra_replacements(
                     continue
                 leaf = spec.prim.rsplit("/", 1)[-1].lower()
                 kw_name = str(spec.kwargs.get("name", "") or "").lower()
-                cls_name = str(getattr(spec.cls, "name", "") or "").lower()
-                if want in (leaf, kw_name) or (cls_name and want == cls_name):
+                if want == leaf or (kw_name and want == kw_name):
                     matches.append(idx)
             if len(matches) > 1:
                 prims = ", ".join(specs[i].prim for i in matches)
@@ -1184,7 +1191,7 @@ def build_from_launch(
             preset_comp_prims = {prim for prim, _ in preset_controller_keys}
             comp_connections = _resolve_component_inputs(by_prim, preset_prims=preset_comp_prims)
             try:
-                peer_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
+                peer_connections, peer_target_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
             except ValueError as exc:
                 if (preset_spec is not None or catalog_peer_keys or launch_overrides) and not isinstance(
                     exc, CatalogValueError
@@ -1206,8 +1213,6 @@ def build_from_launch(
             all_connections: dict[str, dict[str, list[str]]] = {
                 prim: dict(sigs) for prim, sigs in effective_usd_connections.items()
             }
-            for prim, sigs in peer_connections.items():
-                all_connections.setdefault(prim, {}).update(sigs)
 
             # 3. Construct / bind all active and required peers with full stage + model + serial + sensor inputs.
             effective_has_battery: bool | None = (
@@ -1215,7 +1220,7 @@ def build_from_launch(
                 if physics is not None
                 else None
             )
-            peer_input_names = _resolve_peer_input_names(peer_connections, by_prim)
+            peer_input_names = _resolve_peer_input_names(peer_target_connections)
             peers_by_key: dict[str, Any] = {}
             for spec in standalone_peers:
                 peer_ctx = role_ctx.for_prim(
@@ -1324,6 +1329,7 @@ def build_from_launch(
                 prims=prims_map,
                 peer_inputs=peer_inputs_map,
                 connections=all_connections,
+                peer_connections=peer_target_connections,
                 component_connections=comp_connections,
                 physics=physics,
             )

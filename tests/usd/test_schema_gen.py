@@ -458,3 +458,66 @@ def test_schema_rejects_bare_string_and_invalid_identifiers_in_sequence_metadata
         class _BadBuiltinIdAPI(Schema):
             builtin_schemas = ("123Invalid",)
             gain: float = Attr(1.0, doc="Gain.")
+
+
+def test_schema_rejects_non_nexus_namespace_foreign_attr_and_propertyless_schema(tmp_path: Path):
+    """Schemas require ``namespace='nexus'``, ``nexus:`` properties, and at least one property."""
+    from nexus_uav._src.usd.schema_gen import AttrSpec, SchemaSpec
+    from nexus_uav.sdk import Attr, Rel, Schema
+
+    with pytest.raises(ValueError, match="namespace='nexus'"):
+
+        class _AcmeNsAPI(Schema):
+            namespace = "acme"
+            rate: float = Attr(100.0, doc="Rate.")
+
+    with pytest.raises(ValueError, match="non-'nexus' namespace"):
+
+        class _ForeignAttrAPI(Schema):
+            rate: float = Attr(100.0, name="acme:rate", doc="Rate.")
+
+    with pytest.raises(ValueError, match="non-'nexus' namespace"):
+
+        class _ForeignRelAPI(Schema):
+            target = Rel("acme:target", doc="Target.")
+
+    with pytest.raises(ValueError, match="at least one 'nexus:' property"):
+
+        class _EmptyPropsAPI(Schema):
+            applies_to = ("Xformable",)
+
+    empty_spec = SchemaSpec(
+        schema_id="EmptyManualAPI",
+        type_name="EmptyManualAPI",
+        doc="Empty.",
+        applies_to=("Xformable",),
+        builtin_schemas=(),
+        schema_kind="singleApplyAPI",
+        properties=(),
+    )
+    with pytest.raises(ValueError, match="at least one 'nexus:' property"):
+        generate_schema_files([empty_spec], tmp_path / "empty_spec", plugin_name="empty_spec", validate=False)
+
+    foreign_spec = SchemaSpec(
+        schema_id="ForeignManualAPI",
+        type_name="ForeignManualAPI",
+        doc="Foreign.",
+        applies_to=("Xformable",),
+        builtin_schemas=(),
+        schema_kind="singleApplyAPI",
+        properties=(AttrSpec(name="acme:rate", usd_type="float", default=1.0, doc="", value_range="", units=""),),
+    )
+    with pytest.raises(ValueError, match="must start with 'nexus:'"):
+        generate_schema_files([foreign_spec], tmp_path / "foreign_spec", plugin_name="foreign_spec", validate=False)
+
+    # Tampering generatedSchema.usda to drop nexus: properties fails validate_schema_dir.
+    class _ValidOneAPI(Schema):
+        schema_id = "ValidOneAPI"
+        applies_to = ("Xformable",)
+        gain: float = Attr(1.0, doc="Gain.")
+
+    out_dir = tmp_path / "tamper_no_nexus_props"
+    _, usda_path = generate_schema_files([_ValidOneAPI], out_dir, plugin_name="tamper_plug", validate=True)
+    usda_path.write_text(usda_path.read_text(encoding="utf-8").replace("nexus:gain", "acme:gain"), encoding="utf-8")
+    with pytest.raises(ValueError, match="defines no 'nexus:' properties"):
+        validate_schema_dir(out_dir)

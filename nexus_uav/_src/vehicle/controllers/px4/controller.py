@@ -312,8 +312,9 @@ class Px4MavlinkController(Component):
         self.mav = None
         self.proto = None
         self._reset_run_state()
+        self._has_px4_peer = "px4_sitl" in getattr(ctx, "peers", ())
         if not self._explicit_instance:
-            self.instance = int(ctx.run_instance)
+            self.instance = int(ctx.run_instance) if self._has_px4_peer else 0
             self.port = HIL_PORT + self.instance
             self.target_system = self.instance + 1
             if not self._explicit_battery_port:
@@ -331,7 +332,6 @@ class Px4MavlinkController(Component):
                 tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81),
                 dtype=np.float64,
             )
-        self._has_px4_peer = "px4_sitl" in getattr(ctx, "peers", ())
 
     def receipt_config(self) -> dict[str, Any]:
         """Return non-sensitive controller configuration for ``TestedConfig`` receipts."""

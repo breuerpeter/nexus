@@ -325,7 +325,13 @@ def build_scenario() -> dict:
     return copy.deepcopy(DEFAULT_SCENARIO)
 
 
-def _link_ends(peers: dict, connections: dict, by_prim: dict) -> dict:
+def _link_ends(
+    peers: dict,
+    connections: dict,
+    by_prim: dict,
+    *,
+    peer_targets: dict[str, dict[str, list[tuple[str, Any]]]] | None = None,
+) -> dict:
     """The loop end of each declared peer's wired inputs, by the peer's prim: for each connection on a peer's prim,
     the outputs its targets' components declare under the signal's name, from which the end declares what it reads.
     A peer whose prim wires nothing has no end.
@@ -337,19 +343,32 @@ def _link_ends(peers: dict, connections: dict, by_prim: dict) -> dict:
     ends = {}
     for prim, peer in peers.items():
         inputs = {}
-        for signal, targets in connections.get(prim, {}).items():
-            outputs = []
-            for target in targets:
-                component = _writer(by_prim, target, signal)
-                output = _output(component, signal) if component is not None else None
-                if output is None:
-                    what = "declares no component" if target not in by_prim else f"writes no {signal!r}"
-                    raise ValueError(
-                        f"{prim} connects {signal!r} to {target}, which {what}: a peer's input targets the prims "
-                        "whose components write the signal"
-                    )
-                outputs.append(output)
-            inputs[signal] = outputs
+        if peer_targets and prim in peer_targets:
+            for signal, targets in peer_targets[prim].items():
+                outputs = []
+                for target_prim, component in targets:
+                    output = _output(component, signal) if component is not None else None
+                    if output is None:
+                        raise ValueError(
+                            f"{prim} connects {signal!r} to {target_prim}, which writes no {signal!r}: a peer's "
+                            "input targets the components that write the signal"
+                        )
+                    outputs.append(output)
+                inputs[signal] = outputs
+        else:
+            for signal, targets in connections.get(prim, {}).items():
+                outputs = []
+                for target in targets:
+                    component = _writer(by_prim, target, signal)
+                    output = _output(component, signal) if component is not None else None
+                    if output is None:
+                        what = "declares no component" if target not in by_prim else f"writes no {signal!r}"
+                        raise ValueError(
+                            f"{prim} connects {signal!r} to {target}, which {what}: a peer's input targets the prims "
+                            "whose components write the signal"
+                        )
+                    outputs.append(output)
+                inputs[signal] = outputs
         if inputs:
             ends[prim] = PeerInputs(peer, inputs)
     return ends
@@ -406,22 +425,34 @@ def _resolve_reader_links(
     reader: str,
     reading: Any,
     signal: str,
-    writers: list[str],
+    writers: list[Any],
     physics: Any,
     phys_outputs: dict,
 ) -> list[tuple]:
-    """Resolve explicit target prim paths for one specific ``reading`` component and ``signal``."""
+    """Resolve explicit target prim paths or ``(prim, component)`` pairs for one specific ``reading`` component."""
     links: list[tuple] = []
     read_sig = _read_signal(reading, signal)
     is_list = read_sig is not None and typing.get_origin(read_sig.type) is list
     if read_sig is not None and len(writers) > 1 and not is_list:
         reader_name = getattr(reading, "name", None) or type(reading).__name__
+        writer_labels = " and ".join(w[0] if isinstance(w, tuple) else str(w) for w in writers)
         raise ValueError(
-            f"{reader_name} on {reader} connects {signal!r} to {' and '.join(writers)}: a connection on an "
+            f"{reader_name} on {reader} connects {signal!r} to {writer_labels}: a connection on an "
             "input of one value names one writer, and a list input takes several"
         )
     expected_type = typing.get_args(read_sig.type)[0] if is_list else (read_sig.type if read_sig is not None else None)
-    for writer in writers:
+    for entry in writers:
+        if isinstance(entry, tuple):
+            writer, explicit_comp = entry
+            if explicit_comp is not None and _output(explicit_comp, signal) is not None:
+                links.append((reading, signal, explicit_comp, signal))
+                continue
+            target_name = getattr(explicit_comp, "name", None) or type(explicit_comp).__name__
+            reader_name = getattr(reading, "name", None) or type(reading).__name__
+            raise ValueError(
+                f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, which writes no {signal!r}"
+            )
+        writer = entry
         component = _writer(by_prim, writer, signal, exclude=reading)
         if component is not None:
             links.append((reading, signal, component, signal))
@@ -475,7 +506,7 @@ def _resolve_authored_links(
 
 def _resolve_component_links(
     by_prim: dict[str, list],
-    component_connections: list[tuple[str, Any, str, list[str]]] | None,
+    component_connections: list[tuple[str, Any, str, list[Any]]] | None,
     physics: Any,
 ) -> list[tuple]:
     """Resolve explicit per-component ``component_inputs()`` targets without hijacking sibling components."""
@@ -494,7 +525,8 @@ def resolve_wiring(
     prims: dict | None = None,
     peer_inputs: dict | None = None,
     connections: dict | None = None,
-    component_connections: list[tuple[str, Any, str, list[str]]] | None = None,
+    peer_connections: dict[str, dict[str, list[tuple[str, Any]]]] | None = None,
+    component_connections: list[tuple[str, Any, str, list[Any]]] | None = None,
     physics: Any = None,
 ) -> tuple[dict, list[tuple]]:
     """Resolve peer input ends, same-prim links, authored ``nexus:inputs:*`` connections, and flight-controller defaults."""
@@ -505,15 +537,20 @@ def resolve_wiring(
         for component in items:
             if component not in bucket:
                 bucket.append(component)
-    ends = _link_ends(peer_inputs or {}, connections or {}, by_prim)
+    ends = _link_ends(peer_inputs or {}, connections or {}, by_prim, peer_targets=peer_connections)
     for prim, end in ends.items():
         bucket = by_prim.setdefault(prim, [])
         if end not in bucket:
             bucket.append(end)
-    connected_readers = {(id(comp), sig) for _, comp, sig, _ in (component_connections or ())}
+    resolved_comp_conns: list[tuple[str, Any, str, list[Any]]] = list(component_connections or ())
+    if peer_connections:
+        for prim, end in ends.items():
+            for sig, targets in peer_connections.get(prim, {}).items():
+                resolved_comp_conns.append((prim, end, sig, targets))
+    connected_readers = {(id(comp), sig) for _, comp, sig, _ in resolved_comp_conns}
     links = same_prim_links(by_prim, connections, connected_readers=connected_readers)
     links.extend(_resolve_authored_links(by_prim, connections, physics, skip_readers=connected_readers))
-    links.extend(_resolve_component_links(by_prim, component_connections, physics))
+    links.extend(_resolve_component_links(by_prim, resolved_comp_conns, physics))
     # Auto-bind unwired command elements reading ``controls`` (such as Pure Plant rotor ESCs with no
     # authored ``nexus:inputs:controls``) to the run's flight controller, skipping auxiliary controllers
     # that opt out with ``auto_wire_controls = False`` (such as GimbalController).

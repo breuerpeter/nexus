@@ -1353,3 +1353,39 @@ def test_cli_held_and_out_of_range_preset_instance_exit_cleanly_without_tracebac
         assert oob_exc.value.__cause__ is None
     finally:
         plugins_mod.clear_plugin_cache()
+
+
+def test_cli_invalid_github_cache_filename_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """Invalid cache filename segments raise ``AssetValueError`` and exit cleanly in the command-line tool."""
+    from nexus_uav._src.assets.resolver import fetch
+    from nexus_uav._src.core.errors import AssetError, AssetValueError
+
+    with pytest.raises(AssetValueError, match="invalid cache filename") as direct_exc:
+        fetch(
+            "github://acme/drones/releases/v1.0.0/quad.usdz",
+            "a" * 64,
+            cache_dir=tmp_path / "cache",
+            filename="models/quad.usdz",
+        )
+    assert isinstance(direct_exc.value, (AssetError, ValueError))
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    proj = tmp_path / "proj_bad_gh_filename"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "assets:\n"
+        "  base: github://acme/drones/releases/v1.0.0\n"
+        "vehicles:\n"
+        "  bad_gh:\n"
+        "    usd:\n"
+        "      name: models/quad\n"
+        f"      sha256: {'a' * 64}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--vehicle", "bad_gh", "--scene", "empty", "--preset", "sitl", "--device", "cpu"])
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "models/quad" in msg
+    assert exc.value.__cause__ is None

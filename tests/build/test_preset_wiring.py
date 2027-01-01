@@ -6506,3 +6506,288 @@ def test_replacing_first_battery_preserves_role_bucket_order_and_mavlink_battery
         assert len(wired_volts) == 2
         assert abs(wired_volts[0] - 18.0) < 0.2
         assert abs(wired_volts[1] - 25.0) < 0.2
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_shared_prim_signal_target_preserves_selected_writer_for_controller_and_peer(tmp_path, monkeypatch):
+    """Selecting a writer by name on a shared prim wires that exact writer for both controllers and peers."""
+    import numpy as np
+    import warp as wp
+
+    from nexus_uav import Image, Registry, TestCameraSensor
+    from nexus_uav._src.core.schema import ImuSample
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers import Peer
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "shared_prim_writers.usda"))
+    imu_prim = f"{quad_author.BODY_PATH}/Imu"
+
+    # 1) Controller selecting a Python estimator named "filtered" on the existing Imu prim gets filtered's output.
+    class _FilteredImu(Component):
+        role = "estimator"
+        name = "filtered"
+
+        def __init__(self, prim_path: str) -> None:
+            self.prim_path = prim_path
+            self.out = Signal("imu", ImuSample, shape=(1,))
+            self._buf: wp.array | None = None
+
+        def bind(self, ctx) -> None:
+            del ctx
+            arr = np.zeros(1, dtype=ImuSample.numpy_dtype())
+            arr["time"] = 1.0
+            arr["accel"] = (42.0, -3.0, 7.0)
+            self._buf = wp.array(arr, dtype=ImuSample, device="cpu")
+
+        def _run(self, tick) -> None:
+            assert self._buf is not None
+            arr = self._buf.numpy()
+            arr["time"] = float(tick.t.sim_time) + 1.0
+            self._buf.assign(arr)
+            self.out.write(self._buf)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("filter_imu", "host", self._run, writes=(self.out,))]
+
+    ctrl = Px4MavlinkController(inputs={"imu": "filtered"})
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[ctrl, _FilteredImu(imu_prim)],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_shared_imu",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        sample = ctrl.imu.read()
+        assert abs(float(sample.accel[0]) - 42.0) < 1e-4
+
+    # Passing the shared prim path directly raises an ambiguity error naming both writers.
+    with pytest.raises(ValueError, match="ambiguous"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[Px4MavlinkController(inputs={"imu": imu_prim}), _FilteredImu(imu_prim)],
+            peers=[Px4Fake()],
+            run_dir=tmp_path / "r_shared_imu_ambig",
+        ):
+            pass
+
+    # 2) Peer selecting one of two camera writers sharing the FpvCam prim receives that exact writer's frames and name.
+    fpv_prim = "/astro_max/Geometry/body_frd/FpvCam"
+    received_frames: list[tuple[str, str, tuple[int, int, int]]] = []
+
+    class _FilteredCam(Component):
+        role = "estimator"
+        name = "filtered_cam"
+
+        def __init__(self, prim_path: str) -> None:
+            self.prim_path = prim_path
+            self.out = Signal("camera", Image)
+
+        def _run(self, tick) -> None:
+            px = np.full((8, 8, 3), (77, 88, 99), dtype=np.uint8)
+            self.out.write(Image(float(tick.t.sim_time), px))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("filtered_cam", "host", self._run, writes=(self.out,))]
+
+    class _CapturePeer(Peer):
+        name = "cam_sink"
+        clock = "on_request"
+        uses_instance = False
+
+        def __init__(self, target: str) -> None:
+            self._target = target
+            self.bound_input_names: dict[str, tuple[str, ...]] = {}
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"camera": (self._target,)}
+
+        def bind_run(self, ctx) -> _CapturePeer:
+            self.bound_input_names = dict(ctx.input_names)
+            return self
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+        def take(self, signal: str, writer: str, value: Image) -> None:
+            received_frames.append((signal, writer, tuple(int(c) for c in value.pixels[0, 0])))
+
+    sink_peer = _CapturePeer("filtered_cam")
+    with nx.Sim(
+        "astro_max_fpv",
+        scene=sv.SCENE,
+        device="cpu",
+        registry=Registry({"NexusCameraAPI": TestCameraSensor}),
+        components=[sv.Controller(), _FilteredCam(fpv_prim)],
+        peers=[sink_peer],
+        run_dir=tmp_path / "r_shared_cam_peer",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert sink_peer.bound_input_names == {"camera": ("filtered_cam",)}
+        assert received_frames
+        assert all(
+            sig == "camera" and writer == "filtered_cam" and rgb == (77, 88, 99) for sig, writer, rgb in received_frames
+        )
+
+
+def test_python_replacement_matches_effective_instance_name_not_class_default(tmp_path, monkeypatch):
+    """Python replacement matches each USD prim's effective instance name rather than ``cls.name``."""
+    from pxr import Usd, UsdGeom
+
+    from nexus_uav._src.core.schema import ImuSample
+    from nexus_uav._src.core.signals import Signal
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    class _PyImu(Component):
+        role = "sensor"
+        name = "imu"
+
+        def __init__(self) -> None:
+            self.out = Signal("imu", ImuSample, shape=(1,))
+            self.bound_prim: str | None = None
+
+        def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("py_imu", "host", lambda _t: None, writes=(self.out,))]
+
+    # 1) Vehicle with both Imu and BackupImu: name="imu" replaces only Imu and leaves BackupImu intact.
+    both_veh = quad_author.author(tmp_path / "dual_imu.usda")
+    st_both = Usd.Stage.Open(str(both_veh))
+    backup = UsdGeom.Sphere.Define(st_both, f"{quad_author.BODY_PATH}/BackupImu").GetPrim()
+    backup.ApplyAPI("NexusImuAPI")
+    st_both.GetRootLayer().Save()
+
+    rep = _PyImu()
+    with nx.Sim(
+        str(both_veh),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), rep],
+        run_dir=tmp_path / "r_dual_imu",
+    ) as sim:
+        assert sim._orch is not None
+        assert rep.bound_prim == f"{quad_author.BODY_PATH}/Imu"
+        imu_sensors = [s for s in sim._orch.engine.sensors if s.name in ("imu", "backupimu")]
+        assert [s.name for s in imu_sensors] == ["imu", "backupimu"]
+        assert imu_sensors[0] is rep
+        assert imu_sensors[1] is not rep
+
+    # 2) Vehicle with only BackupImu: name="imu" adds a new sensor alongside BackupImu instead of replacing it.
+    only_backup_veh = quad_author.author(tmp_path / "backup_only_imu.usda")
+    st_backup = Usd.Stage.Open(str(only_backup_veh))
+    st_backup.RemovePrim(f"{quad_author.BODY_PATH}/Imu")
+    backup2 = UsdGeom.Sphere.Define(st_backup, f"{quad_author.BODY_PATH}/BackupImu").GetPrim()
+    backup2.ApplyAPI("NexusImuAPI")
+    st_backup.GetRootLayer().Save()
+
+    added = _PyImu()
+    with nx.Sim(
+        str(only_backup_veh),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), added],
+        run_dir=tmp_path / "r_backup_only_imu",
+    ) as sim:
+        assert sim._orch is not None
+        assert added.bound_prim is None
+        sensor_names = [s.name for s in sim._orch.engine.sensors]
+        assert "backupimu" in sensor_names and "imu" in sensor_names
+        assert any(s is added for s in sim._orch.engine.sensors)
+        assert any(s.name == "backupimu" and s is not added for s in sim._orch.engine.sensors)
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_external_px4_controller_keeps_instance_zero_when_another_peer_claims_instance_one(tmp_path, monkeypatch):
+    """Without a managed ``px4_sitl`` peer, default ``Px4MavlinkController`` keeps instance 0 (port 4560)."""
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers import Peer
+    from nexus_uav._src.peers import instance as peer_instance
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "ext_px4_xrce.usda"))
+
+    class _StubXrcePeer(Peer):
+        name = "xrce_agent"
+        clock = "on_request"
+        uses_instance = True
+        check_pin = staticmethod(lambda pin: pin)
+
+        def __init__(self) -> None:
+            self.instance = 0
+
+        def bind_run(self, ctx) -> _StubXrcePeer:
+            self.instance = int(ctx.run_instance)
+            return self
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    # Hold instance 0 so xrce_agent claims run instance 1 with px4_sitl off (--preset sitl --no-peer px4_sitl).
+    with peer_instance.claim_instance(instance=0):
+        xrce = _StubXrcePeer()
+        loop = build_from_launch(
+            LaunchConfig(
+                vehicle=veh,
+                scene=sv.SCENE,
+                preset="sitl",
+                peers={"px4_sitl": None},
+                runtime={"device": "cpu"},
+            ),
+            peer_instances=[xrce],
+            run_dir=tmp_path / "r_ext_px4_default",
+        )
+        try:
+            ctrls = [c for c in loop.engine.controllers if isinstance(c, Px4MavlinkController)]
+            assert len(ctrls) == 1
+            assert xrce.instance == 1
+            assert ctrls[0].instance == 0
+            assert ctrls[0].port == 4560
+        finally:
+            loop.close()
+
+        # Explicit Px4MavlinkController(instance=2) still honors instance 2 (port 4562).
+        xrce2 = _StubXrcePeer()
+        explicit_ctrl = Px4MavlinkController(instance=2)
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[explicit_ctrl],
+            peers=[xrce2],
+            run_dir=tmp_path / "r_ext_px4_explicit",
+        ) as sim2:
+            assert sim2._orch is not None
+            assert xrce2.instance == 1
+            assert explicit_ctrl.instance == 2
+            assert explicit_ctrl.port == 4562

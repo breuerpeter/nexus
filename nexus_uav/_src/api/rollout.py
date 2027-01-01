@@ -652,12 +652,13 @@ def rollout_open_loop(
             declaring ``NexusBatteryAPI``: a single float applied to every pack, or a mapping keyed by
             battery prim path or case-insensitive leaf name. Defaults to each pack's authored
             ``nexus:initialCharge``. Mutually exclusive with ``bus_voltage``.
-        components: Optional sequence of peer-free Python :class:`~nexus_uav.Component` instances (such as a
-            custom aerodynamic force model in the ``"force"`` role or a custom battery pack in the
-            ``"command"`` role) bound via :meth:`Component.bind` and attached to the rollout tick
-            engine. Replacements matching a declared USD component by prim path or name take effect
-            before signal link resolution. Rollouts reject controller components and components
-            declaring ``requires``; use :class:`~nexus_uav.Sim` for closed-loop or peer-backed runs.
+        components: Optional sequence of peer-free Python :class:`~nexus_uav.Component` instances in the
+            ``"sensor"``, ``"estimator"``, ``"command"``, ``"actuator"``, or ``"force"`` role (such as a
+            custom aerodynamic force model or a custom battery pack) bound via :meth:`Component.bind` and
+            attached to the rollout tick engine. Replacements matching a declared USD component by prim path
+            or name take effect before signal link resolution. Rollouts reject ``"controller"`` and
+            ``"guidance"`` components, plus components declaring ``requires``; use
+            :class:`~nexus_uav.Sim` for closed-loop or peer-backed runs.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
@@ -666,8 +667,8 @@ def rollout_open_loop(
     Raises:
         ValueError: Invalid shapes, non-positive ``dt`` or ``substeps``, unsupported ``solver`` or
             element declarations, non-finite initial state, invalid ``bus_voltage`` or ``initial_soc``,
-            controller or peer-requiring ``components``, channel count below declared rotor channels,
-            rotor count mismatch, or dynamic scene bodies in a batched contact-enabled rollout.
+            controller, guidance, or peer-requiring ``components``, channel count below declared rotor
+            channels, rotor count mismatch, or dynamic scene bodies in a batched contact-enabled rollout.
     """
     if isinstance(dt, bool) or not np.isfinite(dt) or float(dt) <= 0.0:
         raise ValueError(f"dt must be finite and positive, got {dt!r}")
@@ -688,9 +689,10 @@ def rollout_open_loop(
                     f"rollout_open_loop(components=): expected a Component instance, got {type(comp).__name__}"
                 )
             role = component_role(comp)
-            if role == "controller":
+            if role in ("controller", "guidance"):
                 raise ValueError(
-                    "rollout_open_loop is open-loop and rejects controller components; use Sim(...) for closed-loop runs"
+                    "rollout_open_loop is open-loop and rejects controller and guidance components; "
+                    "use Sim(...) for closed-loop runs"
                 )
             if role not in TICK_ROLES:
                 raise ValueError(f"rollout_open_loop(components=): unsupported role {role!r} on {type(comp).__name__}")
@@ -874,9 +876,6 @@ def rollout_open_loop(
                 *extra_estimators,
                 *extra_guidances,
             ]
-            for comp in all_rollout_comps:
-                comp.connect({})
-                connected_components.append(comp)
 
             use_per_rotor_bus = bus_v is not None and used_modular
             controller = _TraceController(cmd, bus_v, per_rotor_bus=use_per_rotor_bus)
@@ -919,6 +918,9 @@ def rollout_open_loop(
                 num_envs=num_envs,
             )
             engine.build()
+            for comp in all_rollout_comps:
+                comp.connect({})
+                connected_components.append(comp)
             base_indices = physics._base_indices()
             free_roots = physics._base_free_joints()
             joint_children = physics.model.joint_child.numpy()

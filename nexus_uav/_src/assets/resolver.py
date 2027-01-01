@@ -405,7 +405,7 @@ def fetch(
         or "\\" in sha256
         or Path(sha256).name != sha256
     ):
-        raise ValueError(f"invalid asset sha256 {sha256!r}: must be a single safe path segment")
+        raise AssetValueError(f"invalid asset sha256 {sha256!r}: must be a single safe path segment")
     if filename is not None:
         name = filename
     else:
@@ -419,7 +419,7 @@ def fetch(
         or "\\" in name
         or Path(name).name != name
     ):
-        raise ValueError(f"invalid cache filename {name!r}: must be a bare filename inside the cache")
+        raise AssetValueError(f"invalid cache filename {name!r}: must be a bare filename inside the cache")
     dst = cache / sha256 / name
     if dst.exists() and sha256_file(dst) == sha256:
         return dst

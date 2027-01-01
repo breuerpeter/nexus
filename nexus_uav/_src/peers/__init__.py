@@ -3,10 +3,11 @@
 Most peers run outside the loop's process as a container, a virtual machine, or a bare process. Pure-Python
 in-process peers, such as :mod:`.serial_bridge`, fill the same contract with no external binary or ``pin.ref``.
 A component, a class in the loop's process, speaks to a peer over a link, so a run can hold the
-component with no peer: an autopilot started elsewhere, or a real one on a bench. The vehicle's
-Universal Scene Description (USD) file declares its peers, and the build starts each one it
-declares through this contract, and the run stops it. A run's override layer drops a declaration to
-attach to a process started elsewhere, and the build makes the component the same way for both.
+component with no peer: an autopilot started elsewhere, or a real one on a bench. A launch selects
+its peers explicitly through ``--preset``, ``--peer``, or ``Sim(peers=[...])`` (and turns a preset
+peer off with ``--no-peer`` or ``peers={name: None}``); the build starts each active peer through
+this contract, and the run stops it. The build makes the component the same way whether a managed
+peer starts or an external process dials in.
 
 The contract is narrow on purpose: start, stop, and whether it's alive. No restart policy, and two-pass
 startup applies only when a peer opts into ``set_peer_ports``. The loop checks every started

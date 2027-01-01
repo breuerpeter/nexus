@@ -34,7 +34,7 @@ def scope_specs(
     of their prims, which is the order their stages run in.
 
     With no `registry`, the default one resolves each schema. Passing `specs` from a prior
-    :func:`~nexus_uav._src.core.components.resolve_declarations` call avoids re-resolving.
+    :func:`~nexus_uav._src.core.components.resolve_components` call avoids re-resolving.
 
     Raises:
         ValueError: A component of `role` sits off a `Scope` whose parent is the root prim, the file's default

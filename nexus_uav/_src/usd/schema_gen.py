@@ -298,6 +298,11 @@ class Schema:
             cls.__dict__.get("builtin_schemas", ()), field="builtin_schemas", owner=cls.__name__
         )
         namespace = cls.__dict__.get("namespace", cls.namespace)
+        if namespace != "nexus":
+            raise ValueError(
+                f"{cls.__name__}: nexus schemas must use namespace='nexus' so read_stage() can discover them, "
+                f"got {namespace!r}"
+            )
         raw_doc = cls.__dict__.get("doc")
         if raw_doc is None:
             raw_doc = inspect.cleandoc(cls.__doc__ or "")
@@ -317,9 +322,19 @@ class Schema:
                 continue
             if isinstance(value, Attr):
                 raw_name = value.name if value.name is not None else _snake_to_camel(field_name)
+                if ":" in raw_name and not raw_name.startswith("nexus:"):
+                    raise ValueError(
+                        f"{cls.__name__}.{field_name}: attribute {raw_name!r} uses a non-'nexus' namespace; "
+                        "use a bare name or 'nexus:<name>'"
+                    )
                 prop_name = _check_usd_property_name(
                     _qualify_name(raw_name, namespace), owner=f"{cls.__name__}.{field_name}"
                 )
+                if not prop_name.startswith("nexus:"):
+                    raise ValueError(
+                        f"{cls.__name__}.{field_name}: property {prop_name!r} must start with 'nexus:' "
+                        "so read_stage() can discover the applied schema"
+                    )
                 if prop_name in seen_names:
                     raise ValueError(f"{cls.__name__}: duplicate property {prop_name!r}")
                 seen_names.add(prop_name)
@@ -343,13 +358,28 @@ class Schema:
                 )
             elif isinstance(value, Rel):
                 raw_name = value.name if value.name is not None else _snake_to_camel(field_name)
+                if ":" in raw_name and not (raw_name.startswith("nexus:") or raw_name.startswith("inputs:")):
+                    raise ValueError(
+                        f"{cls.__name__}.{field_name}: relationship {raw_name!r} uses a non-'nexus' namespace; "
+                        "use 'inputs:<signal>' or 'nexus:<name>'"
+                    )
                 prop_name = _check_usd_property_name(
                     _qualify_name(raw_name, namespace), owner=f"{cls.__name__}.{field_name}"
                 )
+                if not prop_name.startswith("nexus:"):
+                    raise ValueError(
+                        f"{cls.__name__}.{field_name}: property {prop_name!r} must start with 'nexus:' "
+                        "so read_stage() can discover the applied schema"
+                    )
                 if prop_name in seen_names:
                     raise ValueError(f"{cls.__name__}: duplicate property {prop_name!r}")
                 seen_names.add(prop_name)
                 props.append(RelSpec(name=prop_name, doc=inspect.cleandoc(value.doc)))
+
+        if not any(prop.name.startswith("nexus:") for prop in props):
+            raise ValueError(
+                f"{cls.__name__}: schema must declare at least one 'nexus:' property so read_stage() can discover it"
+            )
 
         cls._spec = SchemaSpec(
             schema_id=schema_id,
@@ -463,6 +493,16 @@ def _to_specs(schemas: Sequence[type[Schema] | SchemaSpec]) -> list[SchemaSpec]:
             raise ValueError(f"duplicate schema_id {spec.schema_id!r}")
         if spec.type_name in seen_types:
             raise ValueError(f"duplicate plugInfo type_name {spec.type_name!r}")
+        for prop in spec.properties:
+            if not prop.name.startswith("nexus:"):
+                raise ValueError(
+                    f"{spec.schema_id}: property {prop.name!r} must start with 'nexus:' "
+                    "so read_stage() can discover the applied schema"
+                )
+        if not spec.properties:
+            raise ValueError(
+                f"{spec.schema_id}: schema must declare at least one 'nexus:' property so read_stage() can discover it"
+            )
         seen_ids.add(spec.schema_id)
         seen_types.add(spec.type_name)
         specs.append(spec)
@@ -795,6 +835,10 @@ def validate_schema_dir(
             if defn is None:
                 raise SystemExit(f"OpenUSD SchemaRegistry did not load applied API schema {sid!r}")
             prop_names = list(defn.GetPropertyNames())
+            if not any(p.startswith("nexus:") for p in prop_names):
+                raise SystemExit(
+                    f"{sid}: schema defines no 'nexus:' properties (read_stage() will ignore it)"
+                )
             if sid in expected_props:
                 missing = [p for p in expected_props[sid] if p not in prop_names]
                 if missing:
