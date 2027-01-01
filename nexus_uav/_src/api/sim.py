@@ -145,11 +145,12 @@ class Sim:
             Description (USD) path. Mutually exclusive with ``layers``.
         layers: Ordered override layers or mountable physical payloads (named layers from the catalog
             or local USD paths), strongest first. Mutually exclusive with ``layer``.
-        components: Optional sequence of Python :class:`~nexus_uav.Component` instances attached
-            directly to this run (such as custom controllers, sensors, estimators, guidances, or
-            forces). Each component's :meth:`~nexus_uav.Component.bind` hook receives the finalized
-            :class:`~nexus_uav.BuildContext` before signal wiring; components matching an existing
-            prim or ``(role, name)`` replace it, and new ones join their tick-ring role cleanly.
+        components: Optional sequence of Python :class:`~nexus_uav.Component` instances added
+            directly to this run alongside the vehicle's USD plant (such as custom controllers,
+            sensors, estimators, guidances, or forces). Each component's :meth:`~nexus_uav.Component.bind`
+            hook receives the finalized :class:`~nexus_uav.BuildContext` before signal wiring; duplicate
+            ``(role, name)`` entries raise :class:`ValueError`. Pass ``registry=Registry(...)`` to swap
+            a USD schema globally, or an OpenUSD layer in ``layers=[...]`` to override a single USD prim.
         peers: Explicit peer configuration for this run: either a sequence of :class:`~nexus_uav.Peer`
             instances (such as ``[Px4Fake()]`` or ``[OusterUdpPeer(lidar="Lidar")]``) which launch
             explicitly and replace any same-name preset peer, or a mapping keyed by peer name where

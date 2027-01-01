@@ -59,7 +59,6 @@ from .assembly import (
     Assembly,
     _output,
     _read_signal,
-    _reads,
     assemble,
     build_component,
     build_loop,
@@ -409,91 +408,27 @@ def _resolve_component_inputs(
     return resolved
 
 
-def _plan_extra_replacements(
-    specs: list[ComponentSpec],
-    validated_extra: list[tuple[Component, str, str]],
-) -> tuple[list[ComponentSpec], dict[int, str], dict[int, int]]:
-    """Match Python ``components=`` replacements against USD/preset specs before computing required peers.
-
-    Returns ``(effective_specs, replaced_prims_by_comp_id, replaced_slots_by_comp_id)`` omitting replaced specs from
-    ``effective_specs`` so their ``requires`` (such as ``ovrtx`` on a replaced RTX camera) never trigger, while
-    preserving each replaced component's original 0-based slot index within its role bucket.
-    """
-    seen_explicit: dict[tuple[str, str], str] = {}
-    for comp, role, _key_name in validated_extra:
-        explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
-        if isinstance(explicit_prim, str) and explicit_prim:
-            key = (role, explicit_prim)
-            label = comp.name or type(comp).__name__
-            if key in seen_explicit:
-                raise ValueError(
-                    f"conflicting Python components for role {role!r} at {explicit_prim!r}: "
-                    f"{seen_explicit[key]!r} and {label!r}"
-                )
-            seen_explicit[key] = label
-
-    role_counts: dict[str, int] = {}
-    spec_role_slots: list[int] = []
+def _check_extra_name_collisions(
+    specs: Sequence[ComponentSpec],
+    validated_extra: Sequence[tuple[Component, str, str]],
+) -> None:
+    """Reject Python ``components=[...]`` whose ``(role, name)`` collides with an existing USD or preset component."""
+    if not validated_extra:
+        return
+    existing: dict[tuple[str, str], str] = {}
     for spec in specs:
-        slot = role_counts.get(spec.role, 0)
-        spec_role_slots.append(slot)
-        role_counts[spec.role] = slot + 1
-
-    replaced_by_idx: dict[int, str] = {}
-    replaced_prims: dict[int, str] = {}
-    replaced_slots: dict[int, int] = {}
-    for comp, role, _key_name in validated_extra:
-        explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
-        comp_label = comp.name or type(comp).__name__
-        matched_idx: int | None = None
-        if isinstance(explicit_prim, str) and explicit_prim:
-            prim_matches = [idx for idx, spec in enumerate(specs) if spec.role == role and spec.prim == explicit_prim]
-            if len(prim_matches) > 1:
-                schemas = ", ".join(specs[i].schema for i in prim_matches)
-                raise ValueError(
-                    f"ambiguous replacement for {role!r} at {explicit_prim!r}: "
-                    f"prim declares multiple {role!r} schemas ({schemas}); "
-                    "split declarations onto distinct prims before replacing one"
-                )
-            if len(prim_matches) == 1:
-                matched_idx = prim_matches[0]
-        if matched_idx is None and comp.name is not None:
-            want = comp.name.lower()
-            matches: list[int] = []
-            for idx, spec in enumerate(specs):
-                if spec.role != role:
-                    continue
-                leaf = spec.prim.rsplit("/", 1)[-1].lower()
-                if want == leaf:
-                    matches.append(idx)
-            if len(matches) > 1:
-                unique_prims = {specs[i].prim for i in matches}
-                if len(unique_prims) == 1:
-                    prim = next(iter(unique_prims))
-                    schemas = ", ".join(specs[i].schema for i in matches)
-                    raise ValueError(
-                        f"ambiguous replacement for {role!r} component name {comp.name!r} at {prim!r}: "
-                        f"prim declares multiple {role!r} schemas ({schemas}); "
-                        "split declarations onto distinct prims before replacing one"
-                    )
-                prims = ", ".join(specs[i].prim for i in matches)
-                raise ValueError(
-                    f"ambiguous replacement for {role!r} component name {comp.name!r}: "
-                    f"matches multiple prims ({prims}); set prim_path on {type(comp).__name__} to select one"
-                )
-            if len(matches) == 1:
-                matched_idx = matches[0]
-        if matched_idx is not None:
-            if matched_idx in replaced_by_idx:
-                raise ValueError(
-                    f"conflicting Python components replacing {role!r} at {specs[matched_idx].prim!r}: "
-                    f"{replaced_by_idx[matched_idx]!r} and {comp_label!r}"
-                )
-            replaced_by_idx[matched_idx] = comp_label
-            replaced_prims[id(comp)] = specs[matched_idx].prim
-            replaced_slots[id(comp)] = spec_role_slots[matched_idx]
-    effective_specs = [spec for idx, spec in enumerate(specs) if idx not in replaced_by_idx]
-    return effective_specs, replaced_prims, replaced_slots
+        leaf = spec.prim.rsplit("/", 1)[-1].lower()
+        existing.setdefault((spec.role, leaf), spec.prim)
+    for comp, role, key_name in validated_extra:
+        comp_name = comp.name or key_name
+        want = comp_name.lower()
+        if (role, want) in existing:
+            prim = existing[(role, want)]
+            raise ValueError(
+                f"duplicate {role!r} component name {comp_name!r} (already declared at {prim!r}); "
+                "components=[...] adds new components: pass registry=Registry(...) to swap a USD schema "
+                "or an OpenUSD layer to override a USD prim"
+            )
 
 
 def _apply_extra_components(
@@ -504,13 +439,9 @@ def _apply_extra_components(
     assembled: Any,
     role_ctx: BuildContext,
     usd_controller_prims: frozenset[str] = frozenset(),
-    replaced_prims: Mapping[int, str] | None = None,
-    replaced_slots: Mapping[int, int] | None = None,
-    surviving_slots: Mapping[str, Sequence[int]] | None = None,
     seedtree: SeedTree | None = None,
-    usd_connections: Mapping[str, Mapping[str, list[str]]] | None = None,
-) -> tuple[dict[str, list[Any]], dict[str, list[Any]], list[tuple[str, str, Component]], set[str]]:
-    """Bind Python-supplied components via ``bind(ctx)`` and merge them into role buckets (replace or add)."""
+) -> tuple[dict[str, list[Any]], dict[str, list[Any]], list[tuple[str, str, Component]]]:
+    """Bind Python-supplied components via ``bind(ctx)`` and add them into their role buckets."""
     by_prim: dict[str, list[Any]] = {prim: list(comps) for prim, comps in assembled.prims.items()}
     scope_prims: dict[str, list[Any]] = {}
     for role in SCOPE_ROLES:
@@ -527,134 +458,50 @@ def _apply_extra_components(
         "estimator": role_buckets["estimator"],
         "guidance": role_buckets["guidance"],
     }
-    slot_positions: dict[str, list[int | None]] = {}
-    for r_name, r_list in role_lists.items():
-        raw_slots = (surviving_slots or {}).get(r_name)
-        if raw_slots is not None and len(raw_slots) == len(r_list):
-            slot_positions[r_name] = list(raw_slots)
-        else:
-            slot_positions[r_name] = [None] * len(r_list)
     placed_extra: list[tuple[str, str, Component]] = []
-    replaced_prim_set: set[str] = set()
-    seen_role_prims: dict[tuple[str, str], str] = {}
 
     for comp, role, key_name in extra:
-        planned_prim = (replaced_prims or {}).get(id(comp))
-        planned_slot = (replaced_slots or {}).get(id(comp))
-        explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+        comp_name = comp.name or key_name
+        want = comp_name.lower()
         target_list = role_lists[role]
-        target_slots = slot_positions[role]
-
-        replaced_idx: int | None = None
-        replaced_prim: str | None = None
-        if planned_prim is None:
-            if isinstance(explicit_prim, str) and explicit_prim in by_prim:
-                prim_matches = [idx for idx, existing in enumerate(target_list) if existing in by_prim[explicit_prim]]
-                if len(prim_matches) > 1:
-                    raise ValueError(
-                        f"ambiguous replacement for {role!r} at {explicit_prim!r}: "
-                        f"prim holds {len(prim_matches)} {role!r} components"
-                    )
-                if len(prim_matches) == 1:
-                    replaced_idx = prim_matches[0]
-                    replaced_prim = explicit_prim
-            if replaced_idx is None and comp.name is not None:
-                want = comp.name.lower()
-                name_matches = [
-                    idx
-                    for idx, existing in enumerate(target_list)
-                    if (getattr(existing, "name", None) or "").lower() == want
-                ]
-                if len(name_matches) > 1:
-                    raise ValueError(
-                        f"ambiguous replacement for {role!r} component name {comp.name!r}: "
-                        f"matches {len(name_matches)} components; set prim_path on {type(comp).__name__} to select one"
-                    )
-                if len(name_matches) == 1:
-                    replaced_idx = name_matches[0]
-                    existing = target_list[replaced_idx]
-                    for prim, comps in by_prim.items():
-                        if existing in comps:
-                            replaced_prim = prim
-                            break
-
-        effective_prim = (
-            planned_prim
-            or replaced_prim
-            or (
-                explicit_prim
-                if isinstance(explicit_prim, str) and explicit_prim
-                else f"/Python/{role}/{comp.name or key_name}"
-            )
-        )
-        role_prim_key = (role, effective_prim)
-        comp_label = comp.name or type(comp).__name__
-        if role_prim_key in seen_role_prims:
-            raise ValueError(
-                f"conflicting Python components for role {role!r} at {effective_prim!r}: "
-                f"{seen_role_prims[role_prim_key]!r} and {comp_label!r}"
-            )
-        seen_role_prims[role_prim_key] = comp_label
-        ctx_prim = (
-            planned_prim
-            or replaced_prim
-            or (explicit_prim if isinstance(explicit_prim, str) and explicit_prim else None)
-        )
+        for existing in target_list:
+            existing_name = (getattr(existing, "name", None) or "").lower()
+            if existing_name == want:
+                raise ValueError(
+                    f"duplicate {role!r} component name {comp_name!r}; "
+                    "components=[...] adds new components: pass registry=Registry(...) to swap a USD schema "
+                    "or an OpenUSD layer to override a USD prim"
+                )
+        effective_prim = f"/Python/{role}/{comp_name}"
         comp_seed = seedtree.seed_for(effective_prim) if seedtree is not None else None
-        comp_inputs = (usd_connections or {}).get(effective_prim, {})
         comp_ctx = role_ctx.for_prim(
-            ctx_prim,
-            instance_name=comp.name or key_name,
+            None,
+            instance_name=comp_name,
             seed=comp_seed,
-            inputs=comp_inputs,
+            inputs={},
         )
         comp.bind(comp_ctx)
-
-        if replaced_idx is not None:
-            old_comp = target_list[replaced_idx]
-            target_list[replaced_idx] = comp
-            final_prim = replaced_prim or effective_prim
-            if replaced_prim is not None:
-                replaced_prim_set.add(replaced_prim)
-                by_prim[replaced_prim] = [comp if c is old_comp else c for c in by_prim[replaced_prim]]
-                if replaced_prim in assembled.prims:
-                    assembled.prims[replaced_prim] = list(by_prim[replaced_prim])
-                if replaced_prim in scope_prims:
-                    scope_prims[replaced_prim] = [comp if c is old_comp else c for c in scope_prims[replaced_prim]]
-            placed_extra.append((final_prim, role, comp))
+        if role == "controller" and usd_controller_prims:
+            insert_at = next(
+                (
+                    i
+                    for i, existing in enumerate(target_list)
+                    if any(existing in by_prim.get(p, ()) for p in usd_controller_prims)
+                ),
+                len(target_list),
+            )
+            target_list.insert(insert_at, comp)
         else:
-            if planned_prim is not None and planned_slot is not None:
-                insert_at = next(
-                    (i for i, slot in enumerate(target_slots) if slot is None or slot > planned_slot),
-                    len(target_list),
-                )
-                target_list.insert(insert_at, comp)
-                target_slots.insert(insert_at, planned_slot)
-            elif role == "controller" and usd_controller_prims:
-                insert_at = next(
-                    (
-                        i
-                        for i, existing in enumerate(target_list)
-                        if any(existing in by_prim.get(p, ()) for p in usd_controller_prims)
-                    ),
-                    len(target_list),
-                )
-                target_list.insert(insert_at, comp)
-                target_slots.insert(insert_at, None)
-            else:
-                target_list.append(comp)
-                target_slots.append(None)
-            if planned_prim is not None:
-                replaced_prim_set.add(planned_prim)
-            by_prim.setdefault(effective_prim, []).append(comp)
-            if role in SCOPE_ROLES:
-                scope_prims.setdefault(effective_prim, []).append(comp)
-            else:
-                assembled.prims.setdefault(effective_prim, []).append(comp)
-            placed_extra.append((effective_prim, role, comp))
+            target_list.append(comp)
+        by_prim.setdefault(effective_prim, []).append(comp)
+        if role in SCOPE_ROLES:
+            scope_prims.setdefault(effective_prim, []).append(comp)
+        else:
+            assembled.prims.setdefault(effective_prim, []).append(comp)
+        placed_extra.append((effective_prim, role, comp))
 
     assembled.controllers = list(role_buckets["controller"])
-    return by_prim, scope_prims, placed_extra, replaced_prim_set
+    return by_prim, scope_prims, placed_extra
 
 
 def build_from_launch(
@@ -764,62 +611,21 @@ def build_from_launch(
             (s.prim, s.schema) for s in added_preset_controllers
         }
         has_extra_controller = any(role == "controller" for _, role, _ in validated_extra)
-        orig_usd_specs = list(specs)
-        orig_usd_slots_by_id: dict[int, int] = {}
-        _role_slot_counts: dict[str, int] = {}
-        for _spec in orig_usd_specs:
-            _slot = _role_slot_counts.get(_spec.role, 0)
-            orig_usd_slots_by_id[id(_spec)] = _slot
-            _role_slot_counts[_spec.role] = _slot + 1
-        preset_ctrl_count = len(added_preset_controllers)
-        orig_preset_slots_by_id = {id(_spec): idx for idx, _spec in enumerate(added_preset_controllers)}
-
-        effective_usd_specs, replaced_usd_prims, replaced_usd_slots = _plan_extra_replacements(
-            orig_usd_specs, validated_extra
-        )
-        remaining_extra = [item for item in validated_extra if id(item[0]) not in replaced_usd_prims]
-        effective_preset_controllers, replaced_preset_prims, replaced_preset_slots = _plan_extra_replacements(
-            added_preset_controllers, remaining_extra
-        )
-        replaced_extra_prims = {**replaced_usd_prims, **replaced_preset_prims}
-        replaced_extra_slots: dict[int, int] = {}
-        for comp, role, _ in validated_extra:
-            cid = id(comp)
-            if cid in replaced_preset_slots:
-                replaced_extra_slots[cid] = replaced_preset_slots[cid]
-            elif cid in replaced_usd_slots:
-                offset = preset_ctrl_count if role == "controller" else 0
-                replaced_extra_slots[cid] = replaced_usd_slots[cid] + offset
         roles = {
             role: scope_specs(
                 stage_data,
                 role,
                 registry,
-                specs=effective_usd_specs,
-                allow_empty_controller=bool(effective_preset_controllers) or has_extra_controller,
+                specs=specs,
+                allow_empty_controller=bool(added_preset_controllers) or has_extra_controller,
             )
             for role in SCOPE_ROLES
         }
         usd_controller_prims = frozenset(spec.prim for spec in roles["controller"])
-        if effective_preset_controllers:
-            roles["controller"] = [*effective_preset_controllers, *roles["controller"]]
-            specs = [*effective_usd_specs, *effective_preset_controllers]
-        else:
-            specs = effective_usd_specs
-        surviving_role_slots: dict[str, list[int]] = {}
-        for _spec in effective_usd_specs:
-            if _spec.role not in SCOPE_ROLES:
-                surviving_role_slots.setdefault(_spec.role, []).append(orig_usd_slots_by_id[id(_spec)])
-        for _role in SCOPE_ROLES:
-            if _role == "controller":
-                surviving_role_slots[_role] = [
-                    orig_preset_slots_by_id[id(_spec)]
-                    if id(_spec) in orig_preset_slots_by_id
-                    else orig_usd_slots_by_id[id(_spec)] + preset_ctrl_count
-                    for _spec in roles[_role]
-                ]
-            else:
-                surviving_role_slots[_role] = [orig_usd_slots_by_id[id(_spec)] for _spec in roles[_role]]
+        if added_preset_controllers:
+            roles["controller"] = [*added_preset_controllers, *roles["controller"]]
+            specs = [*specs, *added_preset_controllers]
+        _check_extra_name_collisions(specs, validated_extra)
 
         # Launch ``--peer name`` / ``--peer name=ref`` entries add peers not already in preset or explicit instances.
         configured_peers = _apply_launch_peer_entries(
@@ -1055,7 +861,7 @@ def build_from_launch(
                 req_peer, req_inst = req
                 if req_peer in specs_by_name:
                     explicit_peer_instances.add(int(req_inst))
-        for spec in effective_preset_controllers:
+        for spec in added_preset_controllers:
             preset_req_fn = getattr(spec.cls, "preset_peer_instance_requirement", None)
             if callable(preset_req_fn):
                 try:
@@ -1194,18 +1000,14 @@ def build_from_launch(
                     sink=sink,
                     prims={},
                 )
-            by_prim, prims_map, placed_extra, replaced_prim_set = _apply_extra_components(
+            by_prim, prims_map, placed_extra = _apply_extra_components(
                 validated_extra,
                 role_buckets=built,
                 prims_by_role=prims_by_role,
                 assembled=assembled,
                 role_ctx=role_ctx,
                 usd_controller_prims=usd_controller_prims,
-                replaced_prims=replaced_extra_prims,
-                replaced_slots=replaced_extra_slots,
-                surviving_slots=surviving_role_slots,
                 seedtree=seedtree,
-                usd_connections=usd_connections,
             )
 
             # 2. Resolve explicit component inputs, peer serial links, and peer sensor inputs against built components.
@@ -1227,20 +1029,8 @@ def build_from_launch(
                 ):
                     raise CatalogValueError(str(exc)) from exc
                 raise
-            effective_usd_connections: dict[str, dict[str, list[str]]] = {}
-            for prim, sigs in usd_connections.items():
-                if prim in replaced_prim_set and prim in by_prim:
-                    kept = {
-                        sig: targets
-                        for sig, targets in sigs.items()
-                        if any(_reads(comp, sig) for comp in by_prim[prim])
-                    }
-                    if kept:
-                        effective_usd_connections[prim] = kept
-                else:
-                    effective_usd_connections[prim] = dict(sigs)
             all_connections: dict[str, dict[str, list[str]]] = {
-                prim: dict(sigs) for prim, sigs in effective_usd_connections.items()
+                prim: dict(sigs) for prim, sigs in usd_connections.items()
             }
 
             # 3. Construct / bind all active and required peers with full stage + model + serial + sensor inputs.
@@ -1350,7 +1140,7 @@ def build_from_launch(
                 if (preset_spec is not None or catalog_peer_keys) and not isinstance(exc, CatalogValueError):
                     raise CatalogValueError(str(exc)) from exc
                 raise
-            _check_connection_targets(effective_usd_connections, specs, physics, stage, extra_prims=by_prim)
+            _check_connection_targets(usd_connections, specs, physics, stage, extra_prims=by_prim)
 
             peer_inputs_map = dict(peers_by_key)
             wiring = resolve_wiring(

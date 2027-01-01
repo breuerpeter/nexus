@@ -884,42 +884,37 @@ def test_usdz_cache_dir_propagation_stays_inside_explicit_cache_with_readonly_ho
         ro_xdg.chmod(0o755)
 
 
-def test_rollout_open_loop_replaces_battery_before_wiring_esc_bus_voltage(tmp_path) -> None:
-    """Replacing a declared ``NexusBatteryAPI`` pack in ``rollout_open_loop(components=[...])`` rewires ESC ``bus_voltage``."""
+def test_rollout_open_loop_rejects_duplicate_component_name_with_usd_plant(tmp_path) -> None:
+    """``rollout_open_loop(components=[...])`` is add-only and rejects ``(role, name)`` collisions with stage prims."""
+    from pxr import Sdf, Usd, UsdGeom
+
     from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
 
     bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.5}
-    bat_usd = _quad_usd(tmp_path, "bat_replace.usda", batteries=[bat], esc={"nexus:efficiency": 0.85})
+    usd = _quad_usd(tmp_path, "dup_rollout_plant.usda", batteries=[bat])
+    stage = Usd.Stage.Open(str(usd))
+    imu_prim = UsdGeom.Sphere.Define(stage, f"{quad.ROOT}/body/Imu").GetPrim()
+    imu_prim.AddAppliedSchema("NexusImuAPI")
+    imu_prim.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(250.0)
+    stage.GetRootLayer().Save()
+
     init = _state([[0, 0, 10]])
-    cmds = np.full((50, 4), 0.75, dtype=np.float32)
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
 
-    class _FixedBusVoltage(Component):
-        role = "command"
-        name = "Battery"
-
-        def __init__(self, volts: float) -> None:
-            self._volts = float(volts)
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def _write(self, _tick) -> None:
-            assert self._sig is not None and self._buf is not None
-            self._sig.write(self._buf)
+    class _NamedComp(Component):
+        def __init__(self, role: str, label: str) -> None:
+            self.role = role
+            self.name = label
 
         def stages(self) -> list[Stage]:
-            assert self._sig is not None
-            return [Stage("supply", "host", self._write, writes=(self._sig,))]
+            return [Stage("noop", "host", lambda _t: None)]
 
-    low_v = _roll(bat_usd, init, cmds, components=[_FixedBusVoltage(12.0)])
-    high_v = _roll(bat_usd, init, cmds, components=[_FixedBusVoltage(30.0)])
-    # Higher replacement bus voltage must drive noticeably faster rotor spin-up and higher altitude.
-    assert float(high_v.rotor_speeds[0, -1].mean()) > float(low_v.rotor_speeds[0, -1].mean()) + 150.0
-    assert float(high_v.position[0, -1, 2]) > float(low_v.position[0, -1, 2]) + 0.15
+    with pytest.raises(ValueError, match=r"duplicate 'command' component name 'Battery'.*OpenUSD layer"):
+        _roll(usd, init, cmds, components=[_NamedComp("command", "Battery")])
+    with pytest.raises(ValueError, match=r"duplicate 'force' component name 'rotor_0'.*Registry"):
+        _roll(usd, init, cmds, components=[_NamedComp("force", "rotor_0")])
+    with pytest.raises(ValueError, match=r"duplicate 'sensor' component name 'imu'.*Registry"):
+        _roll(usd, init, cmds, components=[_NamedComp("sensor", "imu")])
 
 
 def test_rollout_open_loop_rejects_components_requiring_peers(tmp_path) -> None:
@@ -942,61 +937,11 @@ def test_rollout_open_loop_rejects_components_requiring_peers(tmp_path) -> None:
         _roll(usd, init, cmds, components=[_PeerBackedSensor()])
 
 
-def test_rollout_open_loop_replaces_propeller_on_both_battery_and_bus_voltage_paths(tmp_path) -> None:
-    """Replacing ``NexusPropellerAPI`` on ``rotor_0`` disables its thrust on battery, no-battery, and ``bus_voltage`` paths."""
+def test_rollout_open_loop_calls_component_close_and_populates_seed(tmp_path) -> None:
+    """``rollout_open_loop`` invokes ``Component.close()`` on normal and error exits and sets distinct ``ctx.seed``."""
     from nexus_uav._src.core.interfaces import Component, Stage
 
-    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8}
-    usd_with_bat = _quad_usd(tmp_path, "prop_bat.usda", batteries=[bat], esc={"nexus:efficiency": 0.85})
-    usd_no_bat = _quad_usd(tmp_path, "prop_nobat.usda")
-    init = _state([[0, 0, 10]])
-    cmds = np.full((100, 4), 0.7, dtype=np.float32)
-
-    class _ZeroThrustRotor0(Component):
-        role = "force"
-        name = "rotor_0"
-
-        def __init__(self) -> None:
-            self.bound_prim: str | None = None
-
-        def bind(self, ctx) -> None:
-            self.bound_prim = ctx.prim_path
-
-        def stages(self) -> list[Stage]:
-            return [Stage("zero_thrust", "host", lambda _tick: None)]
-
-    # 1) Battery path (use_battery=True).
-    base_bat = _roll(usd_with_bat, init, cmds)
-    repl_bat_comp = _ZeroThrustRotor0()
-    cut_bat = _roll(usd_with_bat, init, cmds, components=[repl_bat_comp])
-    assert repl_bat_comp.bound_prim == f"{quad.ROOT}/rotor_0"
-    assert float(cut_bat.position[0, -1, 2]) < float(base_bat.position[0, -1, 2]) - 0.1
-    assert float(np.linalg.norm(cut_bat.angular_velocity[0, -1, :2])) > 0.5
-
-    # 2) No-battery path (use_battery=False, bus_voltage=None).
-    base_nobat = _roll(usd_no_bat, init, cmds)
-    repl_nobat_comp = _ZeroThrustRotor0()
-    cut_nobat = _roll(usd_no_bat, init, cmds, components=[repl_nobat_comp])
-    assert repl_nobat_comp.bound_prim == f"{quad.ROOT}/rotor_0"
-    assert float(cut_nobat.position[0, -1, 2]) < float(base_nobat.position[0, -1, 2]) - 0.1
-    assert float(np.linalg.norm(cut_nobat.angular_velocity[0, -1, :2])) > 0.5
-
-    # 3) Explicit bus_voltage override path (use_battery=False, bus_voltage=24.0).
-    base_bv = _roll(usd_with_bat, init, cmds, bus_voltage=24.0)
-    repl_bv_comp = _ZeroThrustRotor0()
-    cut_bv = _roll(usd_with_bat, init, cmds, bus_voltage=24.0, components=[repl_bv_comp])
-    assert repl_bv_comp.bound_prim == f"{quad.ROOT}/rotor_0"
-    assert float(cut_bv.position[0, -1, 2]) < float(base_bv.position[0, -1, 2]) - 0.1
-    assert float(np.linalg.norm(cut_bv.angular_velocity[0, -1, :2])) > 0.5
-
-
-def test_rollout_open_loop_calls_component_close_and_populates_seed_and_inputs(tmp_path) -> None:
-    """``rollout_open_loop`` invokes ``Component.close()`` on normal and error exits and sets ``ctx.seed`` and ``ctx.inputs``."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-
-    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [0, 1, 2, 3]}
-    usd = _quad_usd(tmp_path, "close_seed.usda", batteries=[bat])
+    usd = _quad_usd(tmp_path, "close_seed.usda")
     init = _state([[0, 0, 10]])
     cmds = np.full((5, 4), 0.5, dtype=np.float32)
     closed: list[str] = []
@@ -1006,13 +951,17 @@ def test_rollout_open_loop_calls_component_close_and_populates_seed_and_inputs(t
 
         def __init__(self, label: str, *, fail_on_step: int | None = None, fail_close: bool = False) -> None:
             self.name = label
+            self.bound_prim: str | None = "unset"
             self.bound_seed: int = 0
+            self.bound_inputs: dict[str, tuple[str, ...]] = {"stale": ("x",)}
             self._fail_on_step = fail_on_step
             self._fail_close = fail_close
             self._step = 0
 
         def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
             self.bound_seed = ctx.seed
+            self.bound_inputs = dict(ctx.inputs)
 
         def _sense(self, _tick) -> None:
             self._step += 1
@@ -1027,36 +976,13 @@ def test_rollout_open_loop_calls_component_close_and_populates_seed_and_inputs(t
         def stages(self) -> list[Stage]:
             return [Stage("sense", "host", self._sense)]
 
-    class _BatteryReplacement(Component):
-        role = "command"
-        name = "Battery"
-
-        def __init__(self) -> None:
-            self.bound_inputs: dict[str, tuple[str, ...]] = {}
-            self.bound_seed: int = 0
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self.bound_inputs = dict(ctx.inputs)
-            self.bound_seed = ctx.seed
-            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def close(self) -> None:
-            closed.append("Battery")
-
-        def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("supply", "host", lambda _tick: self._sig.write(self._buf), writes=(self._sig,))]
-
-    s_a, s_b, repl = _SeedProbe("probe_a"), _SeedProbe("probe_b", fail_close=True), _BatteryReplacement()
-    _roll(usd, init, cmds, components=[s_a, s_b, repl])
+    s_a, s_b = _SeedProbe("probe_a"), _SeedProbe("probe_b", fail_close=True)
+    _roll(usd, init, cmds, components=[s_a, s_b])
+    assert s_a.bound_prim is None and s_b.bound_prim is None
+    assert s_a.bound_inputs == {} and s_b.bound_inputs == {}
     assert s_a.bound_seed != 0 and s_b.bound_seed != 0 and s_a.bound_seed != s_b.bound_seed
-    assert repl.bound_seed != 0
-    assert "bus_current" in repl.bound_inputs and len(repl.bound_inputs["bus_current"]) == 4
     # Raising inside one close() still lets remaining components close cleanly.
-    assert set(closed) == {"probe_a", "probe_b", "Battery"}
+    assert set(closed) == {"probe_a", "probe_b"}
 
     closed.clear()
     with pytest.raises(RuntimeError, match="injected close test error"):
@@ -1120,96 +1046,6 @@ def test_rollout_open_loop_adds_python_battery_to_battery_free_vehicle(tmp_path)
     high_v = _roll(usd_no_bat, init, cmds, components=[_FixedBusVoltage(30.0)])
     assert float(high_v.rotor_speeds[0, -1].mean()) > float(low_v.rotor_speeds[0, -1].mean()) + 150.0
     assert float(high_v.position[0, -1, 2]) > float(low_v.position[0, -1, 2]) + 0.15
-
-
-def test_rollout_open_loop_rejects_ambiguous_short_name_replacement_and_allows_prim_path(tmp_path) -> None:
-    """Short-name replacement fails on duplicate prim leaf names in ``rollout_open_loop`` while ``prim_path`` succeeds."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-
-    bats = [
-        {"name": "Left/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [0, 1]},
-        {"name": "Right/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [2, 3]},
-    ]
-    dual_usd = _quad_usd(tmp_path, "dual_bat_ambig.usda", batteries=bats)
-    init = _state([[0, 0, 10]])
-    cmds = np.full((10, 4), 0.6, dtype=np.float32)
-
-    class _ReplBattery(Component):
-        role = "command"
-        name = "Battery"
-
-        def __init__(self, *, prim_path: str | None = None) -> None:
-            self.prim_path = prim_path
-            self.bound_prim: str | None = None
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self.bound_prim = ctx.prim_path
-            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("supply", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
-
-    with pytest.raises(ValueError, match=r"ambiguous replacement.*Left/Battery.*Right/Battery"):
-        _roll(dual_usd, init, cmds, components=[_ReplBattery()])
-
-    left_path = f"{quad.ROOT}/Left/Battery"
-    repl = _ReplBattery(prim_path=left_path)
-    res = _roll(dual_usd, init, cmds, components=[repl])
-    assert res.position.shape == (1, 11, 3)
-    assert repl.bound_prim == left_path
-
-
-def test_rollout_open_loop_rejects_initial_soc_for_replaced_battery(tmp_path) -> None:
-    """``initial_soc`` targeting a battery pack replaced by a Python component raises ``ValueError``."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-
-    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8}
-    single_usd = _quad_usd(tmp_path, "bat_soc_repl.usda", batteries=[bat])
-    bats = [
-        {"name": "Left/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [0, 1]},
-        {"name": "Right/Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.8, "rotors": [2, 3]},
-    ]
-    dual_usd = _quad_usd(tmp_path, "dual_bat_soc_repl.usda", batteries=bats)
-    init = _state([[0, 0, 10]])
-    cmds = np.full((6, 4), 0.6, dtype=np.float32)
-
-    class _ReplBattery(Component):
-        role = "command"
-        name = "Battery"
-
-        def __init__(self, *, prim_path: str | None = None) -> None:
-            self.prim_path = prim_path
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("supply", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
-
-    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
-        _roll(single_usd, init, cmds, initial_soc=0.0, components=[_ReplBattery()])
-    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
-        _roll(single_usd, init, cmds, initial_soc={"Battery": 0.0}, components=[_ReplBattery()])
-
-    left_path = f"{quad.ROOT}/Left/Battery"
-    right_path = f"{quad.ROOT}/Right/Battery"
-    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
-        _roll(dual_usd, init, cmds, initial_soc=0.0, components=[_ReplBattery(prim_path=left_path)])
-    with pytest.raises(ValueError, match=r"initial_soc.*replaced"):
-        _roll(dual_usd, init, cmds, initial_soc={left_path: 0.0}, components=[_ReplBattery(prim_path=left_path)])
-    # Targeting only the surviving pack succeeds cleanly.
-    res = _roll(dual_usd, init, cmds, initial_soc={right_path: 0.4}, components=[_ReplBattery(prim_path=left_path)])
-    assert res.position.shape == (1, 7, 3)
 
 
 def test_rollout_open_loop_exposes_per_rotor_signals_when_component_requests_them(tmp_path) -> None:
@@ -1276,46 +1112,21 @@ def test_rollout_open_loop_explicit_bus_voltage_overrides_python_battery_without
     np.testing.assert_allclose(with_py.position, ref.position, atol=1e-5)
 
 
-def test_rollout_open_loop_rejects_conflicting_python_components_targeting_same_role_and_prim(tmp_path) -> None:
-    """Two differently named Python components targeting the same ``(role, prim_path)`` raise ``ValueError``."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-
-    usd = _quad_usd(tmp_path, "dup_target_rollout.usda")
-    init = _state([[0, 0, 10]])
-    cmds = np.full((4, 4), 0.5, dtype=np.float32)
-    rotor0 = f"{quad.ROOT}/rotor_0"
-
-    class _ForceComp(Component):
-        role = "force"
-
-        def __init__(self, label: str, prim_path: str) -> None:
-            self.name = label
-            self.prim_path = prim_path
-
-        def stages(self) -> list[Stage]:
-            return [Stage("noop", "host", lambda _t: None)]
-
-    with pytest.raises(ValueError, match=r"conflicting Python components.*force.*rotor_0"):
-        _roll(usd, init, cmds, components=[_ForceComp("force_a", rotor0), _ForceComp("force_b", rotor0)])
-
-
-def test_rollout_open_loop_component_inputs_on_rotor_prim_keeps_motor_wired_to_own_esc(tmp_path) -> None:
-    """Attaching a sensor on ``rotor_0`` requesting ``rotor_1`` voltage keeps ``rotor_0``'s motor on ``rotor_0``'s ESC."""
+def test_rollout_open_loop_component_inputs_keeps_motor_wired_to_own_esc(tmp_path) -> None:
+    """An added Python sensor requesting ``rotor_1`` voltage keeps ``rotor_0``'s motor wired to ``rotor_0``'s ESC."""
     from nexus_uav._src.core.interfaces import Component, Stage
     from nexus_uav._src.core.signals import Signal
 
     usd = _quad_usd(tmp_path, "cross_volt_rollout.usda")
     init = _state([[0, 0, 10]])
     cmds = np.tile(np.array([[0.1, 0.9, 0.5, 0.5]], dtype=np.float32), (25, 1))
-    rotor0 = f"{quad.ROOT}/rotor_0"
     seen_voltages: list[float] = []
 
     class _CrossRotorVoltageProbe(Component):
         role = "sensor"
         name = "rotor1_volt_probe"
 
-        def __init__(self, prim_path: str) -> None:
-            self.prim_path = prim_path
+        def __init__(self) -> None:
             self.voltage = Signal("voltage", wp.float32, shape=(1,))
 
         def component_inputs(self) -> dict[str, tuple[str, ...]]:
@@ -1328,106 +1139,13 @@ def test_rollout_open_loop_component_inputs_on_rotor_prim_keeps_motor_wired_to_o
             return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
 
     ref = _roll(usd, init, cmds)
-    with_probe = _roll(usd, init, cmds, components=[_CrossRotorVoltageProbe(rotor0)])
+    with_probe = _roll(usd, init, cmds, components=[_CrossRotorVoltageProbe()])
     # Rotor 0's motor kept rotor 0's low ESC voltage (not hijacked to rotor 1's 0.9 throttle).
     np.testing.assert_allclose(with_probe.rotor_speeds, ref.rotor_speeds, atol=1e-3)
     assert float(with_probe.rotor_speeds[0, -1, 1]) > float(with_probe.rotor_speeds[0, -1, 0]) + 150.0
     # The probe received rotor 1's high voltage (~0.9 * bus) instead of rotor 0's low voltage (~0.1 * bus).
     assert len(seen_voltages) == 25
     assert all(v > 10.0 for v in seen_voltages)
-
-
-def test_rollout_open_loop_bus_voltage_wires_replacement_esc_without_channel_attribute(tmp_path) -> None:
-    """Replacing ``rotor_0``'s ESC with a component exposing no ``.channel`` still receives ``bus_voltage=``."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-
-    usd = _quad_usd(tmp_path, "esc_no_channel_rollout.usda")
-    init = _state([[0, 0, 10]])
-    cmds = np.full((6, 4), 0.5, dtype=np.float32)
-    rotor0 = f"{quad.ROOT}/rotor_0"
-    seen_bus: list[float] = []
-
-    class _NoChannelEsc(Component):
-        role = "command"
-        name = "custom_esc"
-
-        def __init__(self, prim_path: str) -> None:
-            self.prim_path = prim_path
-            self.controls = Signal("controls", wp.float32, shape=(1, 4))
-            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1,), default=24.0)
-            self.voltage = Signal("voltage", wp.float32, shape=(1,))
-            self._v_out: wp.array | None = None
-
-        def bind(self, ctx) -> None:
-            self._v_out = wp.zeros((ctx.num_envs,), dtype=wp.float32)
-
-        def _run(self, _tick) -> None:
-            assert self._v_out is not None
-            bv = float(np.asarray(self.bus_voltage.read()).reshape(-1)[0])
-            seen_bus.append(bv)
-            self._v_out.fill_(0.5 * bv)
-            self.voltage.write(self._v_out)
-
-        def stages(self) -> list[Stage]:
-            return [Stage("esc", "host", self._run, reads=(self.controls, self.bus_voltage), writes=(self.voltage,))]
-
-    esc = _NoChannelEsc(rotor0)
-    assert not hasattr(esc, "channel")
-    _roll(usd, init, cmds, bus_voltage=16.0, components=[esc])
-    assert len(seen_bus) == 6
-    assert all(abs(v - 16.0) < 1e-3 for v in seen_bus)
-
-
-def test_rollout_open_loop_replacing_first_battery_preserves_role_bucket_order(tmp_path) -> None:
-    """Replacing ``BatteryA`` in ``[BatteryA, BatteryB]`` keeps ``[BatteryA', BatteryB]`` signal order in rollout."""
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-
-    bats = [
-        {"name": "BatteryA", "capacity": 5.0, "resistance": 0.02, "initial_charge": 1.0, "rotors": [0, 1]},
-        {"name": "BatteryB", "capacity": 5.0, "resistance": 0.02, "initial_charge": 1.0, "rotors": [2, 3]},
-    ]
-    usd = _quad_usd(tmp_path, "dual_bat_rollout_order.usda", batteries=bats, esc={"nexus:efficiency": 0.85})
-    init = _state([[0, 0, 10]])
-    cmds = np.full((4, 4), 0.1, dtype=np.float32)
-    observed: list[list[float]] = []
-
-    class _PyBatteryA(Component):
-        role = "command"
-        name = "BatteryA"
-
-        def __init__(self, volts: float) -> None:
-            self._volts = float(volts)
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("py_bat_a", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
-
-    class _BatteryOrderMonitor(Component):
-        role = "sensor"
-        name = "bat_order_mon"
-
-        def __init__(self) -> None:
-            self.bus_voltage = Signal("bus_voltage", list[wp.float32], shape=(1,), default=())
-
-        def _sense(self, _tick) -> None:
-            observed.append([float(np.asarray(buf).reshape(-1)[0]) for buf in self.bus_voltage.read()])
-
-        def stages(self) -> list[Stage]:
-            return [Stage("mon", "host", self._sense, reads=(self.bus_voltage,))]
-
-    _roll(usd, init, cmds, components=[_PyBatteryA(18.0), _BatteryOrderMonitor()])
-    assert observed
-    assert len(observed[-1]) == 2
-    assert abs(observed[-1][0] - 18.0) < 0.2
-    assert observed[-1][1] > 23.0
 
 
 def test_rollout_open_loop_connects_components_after_engine_build_and_closes_on_connect_error(tmp_path) -> None:
@@ -1516,116 +1234,3 @@ def test_rollout_open_loop_rejects_guidance_component_before_building_physics(tm
     monkeypatch.setattr(rollout_mod, "NewtonPhysics", _boom_physics)
     with pytest.raises(ValueError, match=r"guidance.*Sim"):
         _roll(usd, init, cmds, components=[_DummyGuidance()])
-
-
-def test_rollout_open_loop_sensor_replacement_receives_usd_prim_seed_and_authored_inputs(tmp_path, monkeypatch) -> None:
-    """Replacing a declared sensor in ``rollout_open_loop`` hands the real prim path, seed, and authored inputs to ``bind``."""
-    from pxr import Sdf, Usd, UsdGeom
-
-    from nexus_uav._src.api import rollout as rollout_mod
-    from nexus_uav._src.core import SeedTree
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-    from nexus_uav._src.physics.outputs import PoseTwist
-    from nexus_uav._src.usd.reader import StageData, resolve_enclosing_body
-    from nexus_uav._src.vehicle.sensors import BaroSensor, ImuSensor
-
-    usd = _quad_usd(tmp_path, "sensor_replace.usda")
-    stage = Usd.Stage.Open(str(usd))
-    imu_prim = UsdGeom.Sphere.Define(stage, f"{quad.ROOT}/body/Imu").GetPrim()
-    imu_prim.AddAppliedSchema("NexusImuAPI")
-    imu_prim.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(250.0)
-    baro_prim = UsdGeom.Sphere.Define(stage, f"{quad.ROOT}/body/Baro").GetPrim()
-    baro_prim.AddAppliedSchema("NexusBaroAPI")
-    baro_prim.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(50.0)
-    stage.GetRootLayer().Save()
-
-    def _forbid_from_usd(*args, **kwargs):
-        raise AssertionError("rollout_open_loop must not construct USD sensors")
-
-    monkeypatch.setattr(ImuSensor, "from_usd", classmethod(_forbid_from_usd))
-    monkeypatch.setattr(BaroSensor, "from_usd", classmethod(_forbid_from_usd))
-
-    orig_read_stage = rollout_mod.read_stage
-    expected_prim = f"{quad.ROOT}/body/Imu"
-
-    def _read_stage_with_authored_input(source, *, cache_dir=None):
-        sd = orig_read_stage(source, cache_dir=cache_dir)
-        conns = {**sd.connections, expected_prim: {"body": [f"{quad.ROOT}/body"]}}
-        return StageData(stage=sd.stage, declarations=sd.declarations, connections=conns)
-
-    monkeypatch.setattr(rollout_mod, "read_stage", _read_stage_with_authored_input)
-
-    init = _state([[0, 0, 10]])
-    cmds = np.full((5, 4), 0.5, dtype=np.float32)
-
-    class _ImuReplacement(Component):
-        role = "sensor"
-        name = "imu"
-
-        def __init__(self) -> None:
-            self.bound_prim: str | None = None
-            self.bound_seed: int = 0
-            self.bound_inputs: dict[str, tuple[str, ...]] = {}
-            self.body_indices: list[int] = []
-            self.body_label: str | None = None
-            self.body = Signal("body", PoseTwist, shape=(1,))
-            self.seen_z: list[float] = []
-
-        def bind(self, ctx) -> None:
-            self.bound_prim = ctx.prim_path
-            self.bound_seed = ctx.seed
-            self.bound_inputs = dict(ctx.inputs)
-            assert ctx.prim_path is not None
-            self.body_label, self.body_indices = resolve_enclosing_body(ctx.prim_path, ctx.model.body_label)
-
-        def _read_body(self, _tick) -> None:
-            pose = self.body.read()
-            self.seen_z.append(float(pose.position[2]))
-
-        def stages(self) -> list[Stage]:
-            return [Stage("read_imu_body", "host", self._read_body, reads=(self.body,))]
-
-    repl = _ImuReplacement()
-    res = _roll(usd, init, cmds, components=[repl])
-    assert res.position.shape == (1, 6, 3)
-    assert repl.bound_prim == expected_prim
-    assert repl.bound_seed == SeedTree(42).seed_for(expected_prim)
-    assert repl.bound_inputs == {"body": (f"{quad.ROOT}/body",)}
-    assert len(repl.body_indices) == 1 and repl.body_indices[0] >= 0 and repl.body_label == f"{quad.ROOT}/body"
-    assert len(repl.seen_z) == 5 and all(abs(z - 10.0) < 0.5 for z in repl.seen_z)
-
-
-def test_rollout_open_loop_rejects_ambiguous_multi_schema_same_role_prim_replacement(tmp_path) -> None:
-    """``rollout_open_loop`` rejects force replacements targeting a rotor declaring both propeller and drag schemas."""
-    from pxr import Gf, Sdf, Usd
-
-    from nexus_uav._src.core.interfaces import Component, Stage
-
-    usd = _quad_usd(tmp_path, "rotor_multi_force.usda")
-    stage = Usd.Stage.Open(str(usd))
-    rotor0 = stage.GetPrimAtPath(f"{quad.ROOT}/rotor_0")
-    rotor0.AddAppliedSchema("NexusDragAPI")
-    rotor0.CreateAttribute("nexus:linearDrag", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.1, 0.1, 0.1))
-    rotor0.CreateAttribute("nexus:dragArea", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.01, 0.01, 0.01))
-    stage.GetRootLayer().Save()
-
-    init = _state([[0, 0, 10]])
-    cmds = np.full((3, 4), 0.4, dtype=np.float32)
-
-    class _ForceReplacement(Component):
-        role = "force"
-
-        def __init__(self, *, name: str | None = None, prim_path: str | None = None) -> None:
-            self.name = name
-            self.prim_path = prim_path
-
-        def stages(self) -> list[Stage]:
-            return [Stage("custom_force", "host", lambda _t: None)]
-
-    for comp in (
-        _ForceReplacement(name="custom_prop", prim_path=f"{quad.ROOT}/rotor_0"),
-        _ForceReplacement(name="rotor_0"),
-    ):
-        with pytest.raises(ValueError, match=r"ambiguous replacement.*rotor_0.*NexusPropellerAPI.*NexusDragAPI"):
-            _roll(usd, init, cmds, components=[comp])

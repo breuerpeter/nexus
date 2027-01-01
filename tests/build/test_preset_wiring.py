@@ -4376,8 +4376,10 @@ def test_explicit_python_peer_overrides_preset_null_disable(tmp_path, monkeypatc
         assert sim._orch.settings["disabled_peers"] == []
 
 
-def test_replacing_rtx_camera_with_python_sensor_drops_ovrtx_requirement(tmp_path, monkeypatch):
-    """Replacing ``FpvCam`` on ``astro_max_fpv`` with a non-RTX Python sensor never constructs or starts ``ovrtx``."""
+def test_swapping_rtx_camera_via_registry_drops_ovrtx_and_duplicate_component_name_fails(tmp_path, monkeypatch):
+    """Swapping ``NexusCameraAPI`` via ``Registry`` drops ``ovrtx`` while colliding ``components=[...]`` names fail loudly."""
+    from nexus_uav import TestCameraSensor
+
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     ovrtx_called = False
@@ -4392,7 +4394,7 @@ def test_replacing_rtx_camera_with_python_sensor_drops_ovrtx_requirement(tmp_pat
         def from_usd(cls, ctx, attrs):
             nonlocal ovrtx_called
             ovrtx_called = True
-            raise AssertionError("ovrtx must not be constructed when FpvCam is replaced by a non-RTX sensor")
+            raise AssertionError("ovrtx must not construct when NexusCameraAPI swaps via Registry")
 
         def start(self) -> None:
             raise AssertionError("ovrtx must not start")
@@ -4403,43 +4405,42 @@ def test_replacing_rtx_camera_with_python_sensor_drops_ovrtx_requirement(tmp_pat
         def alive(self) -> bool:
             return False
 
-    class _CustomFpvCam(Component):
+    class _CollidingFpvCam(Component):
         role = "sensor"
         name = "FpvCam"
-        requires: ClassVar[tuple[str, ...]] = ()
-
-        def __init__(self, rate: float = 30.0) -> None:
-            self.rate = rate
-            self.bound_prim: str | None = None
-
-        def bind(self, ctx) -> None:
-            self.bound_prim = ctx.prim_path
-
-        def receipt_config(self) -> dict[str, float]:
-            return {"rate": self.rate}
 
         def stages(self) -> list[Stage]:
             return [Stage("sense", "host", lambda tick: None)]
 
-    replacement = _CustomFpvCam(rate=60.0)
+    # 1) Swapping NexusCameraAPI via Registry drops ovrtx cleanly on astro_max_fpv.
     with nx.Sim(
         "astro_max_fpv",
         scene=sv.SCENE,
         device="cpu",
-        components=[sv.Controller(), replacement],
-        registry=Registry({"ovrtx": _BoomRenderStage}),
-        run_dir=tmp_path / "r_replace_fpv",
+        components=[sv.Controller()],
+        registry=Registry({"NexusCameraAPI": TestCameraSensor, "ovrtx": _BoomRenderStage}),
+        run_dir=tmp_path / "r_swap_fpv_registry",
     ) as sim:
         sim.start()
         assert sim.step() is True
         assert ovrtx_called is False
-        assert replacement.bound_prim is not None and replacement.bound_prim.endswith("/FpvCam")
         assert sim._orch is not None
         decls = sim._orch.settings["declarations"]
         fpv_decls = [d for d in decls if d["prim"].endswith("/FpvCam")]
         assert len(fpv_decls) == 1
-        assert fpv_decls[0]["class"].endswith("._CustomFpvCam")
-        assert fpv_decls[0]["values"]["rate"] == 60.0
+        assert fpv_decls[0]["class"].endswith(":TestCameraSensor")
+
+    # 2) Passing a Python component with the same (role, name) as a USD prim fails loudly instead of replacing it.
+    with pytest.raises(ValueError, match=r"duplicate 'sensor' component name 'FpvCam'.*Registry"):
+        with nx.Sim(
+            "astro_max_fpv",
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller(), _CollidingFpvCam()],
+            registry=Registry({"NexusCameraAPI": TestCameraSensor, "ovrtx": _BoomRenderStage}),
+            run_dir=tmp_path / "r_dup_fpv",
+        ):
+            pass
 
 
 @pytest.mark.xdist_group("px4_ports")
@@ -4724,62 +4725,6 @@ def test_required_and_required_sensors_reject_unselected_external_peers_even_wit
     finally:
         for item in started:
             item.stop()
-
-
-def test_sim_replaces_wired_usd_battery_on_scope_without_connection_target_error(tmp_path, monkeypatch):
-    """Replacing a wired ``NexusBatteryAPI`` on a ``Battery`` Scope via ``Sim(components=[...])`` passes target checks."""
-    import warp as wp
-    from pxr import Gf, Sdf, Usd, UsdGeom
-
-    from nexus_uav._src.core.signals import Signal
-    from scripts.assets import author_quad_vehicle as quad_author
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    veh = quad_author.author(tmp_path / "bat_quad.usda")
-    st = Usd.Stage.Open(str(veh))
-    bp = f"{quad_author.ROOT}/Battery"
-    bat_prim = UsdGeom.Scope.Define(st, bp).GetPrim()
-    bat_prim.ApplyAPI("NexusBatteryAPI")
-    bat_prim.GetAttribute("nexus:capacity").Set(0.5)
-    bat_prim.GetAttribute("nexus:internalResistance").Set(0.08)
-    bat_prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
-    bat_prim.GetAttribute("nexus:initialCharge").Set(0.8)
-    rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in range(4)]
-    bat_prim.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
-    for rp in rps:
-        st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bp)])
-    st.GetRootLayer().Save()
-
-    class _CustomBattery(Component):
-        role = "command"
-        name = "Battery"
-
-        def __init__(self) -> None:
-            self.bound_inputs: dict[str, tuple[str, ...]] = {}
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self.bound_inputs = dict(ctx.inputs)
-            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("supply", "host", lambda _tick: self._sig.write(self._buf), writes=(self._sig,))]
-
-    repl = _CustomBattery()
-    with nx.Sim(
-        str(veh),
-        scene=sv.SCENE,
-        device="cpu",
-        components=[sv.Controller(), repl],
-        run_dir=tmp_path / "r_bat_replace",
-    ) as sim:
-        sim.start()
-        assert sim.step() is True
-    assert "bus_current" in repl.bound_inputs and len(repl.bound_inputs["bus_current"]) == 4
 
 
 def test_reused_xrce_agent_instance_tracks_env_ref_across_two_build_from_launch_calls(tmp_path, monkeypatch):
@@ -5412,74 +5357,107 @@ def test_tested_config_sanitizes_vehicle_metadata_while_preserving_raw_for_peers
     assert seen_raw_meta[0]["credentials"]["password"] == "secret-meta-pw"
 
 
-def test_sim_rejects_ambiguous_short_name_component_replacement_and_allows_prim_path(tmp_path, monkeypatch):
-    """Short-name replacement fails on duplicate prim leaf names in ``Sim`` while explicit ``prim_path`` succeeds."""
+def test_sim_rejects_duplicate_component_name_with_usd_and_preset_components(tmp_path, monkeypatch):
+    """``Sim(components=[...])`` is add-only: colliding with a USD or preset ``(role, name)`` raises ``ValueError``."""
     from pxr import Gf, Sdf, Usd, UsdGeom
 
+    from nexus_uav._src.core.schema import ImuSample
     from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
     from scripts.assets import author_quad_vehicle as quad_author
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    veh = quad_author.author(tmp_path / "dual_bat_quad.usda")
+    veh = quad_author.author(tmp_path / "add_only_quad.usda")
     st = Usd.Stage.Open(str(veh))
-    for side, rotors in (("Left", (0, 1)), ("Right", (2, 3))):
-        bp = f"{quad_author.ROOT}/{side}/Battery"
-        prim = UsdGeom.Scope.Define(st, bp).GetPrim()
-        prim.ApplyAPI("NexusBatteryAPI")
-        prim.GetAttribute("nexus:capacity").Set(0.5)
-        prim.GetAttribute("nexus:internalResistance").Set(0.08)
-        prim.GetAttribute("nexus:initialCharge").Set(0.8)
-        prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
-        rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in rotors]
-        prim.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
-        for rp in rps:
-            st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bp)])
+    bp = f"{quad_author.ROOT}/Battery"
+    prim = UsdGeom.Scope.Define(st, bp).GetPrim()
+    prim.ApplyAPI("NexusBatteryAPI")
+    prim.GetAttribute("nexus:capacity").Set(0.5)
+    prim.GetAttribute("nexus:internalResistance").Set(0.08)
+    prim.GetAttribute("nexus:initialCharge").Set(0.8)
+    prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
+    rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in range(4)]
+    prim.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
+    for rp in rps:
+        st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bp)])
     st.GetRootLayer().Save()
 
-    class _ReplacementBattery(Component):
-        role = "command"
-        name = "Battery"
+    class _NamedSensor(Component):
+        role = "sensor"
 
-        def __init__(self, *, prim_path: str | None = None) -> None:
-            self.prim_path = prim_path
-            self.bound_prim: str | None = None
-            self._buf: object = None
-            self._sig: Signal | None = None
+        def __init__(self, label: str) -> None:
+            self.name = label
+            self.bound_prim: str | None = "unset"
+            self.bound_seed: int = 0
+            self.out = Signal("imu", ImuSample, shape=(1,))
 
         def bind(self, ctx) -> None:
-            import warp as wp
-
             self.bound_prim = ctx.prim_path
-            self._buf = wp.full((ctx.num_envs,), 24.0, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+            self.bound_seed = ctx.seed
 
         def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("supply", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+            return [Stage("sense", "host", lambda _t: None, writes=(self.out,))]
 
-    with pytest.raises(ValueError, match=r"ambiguous replacement.*Left/Battery.*Right/Battery"):
+    class _NamedBattery(Component):
+        role = "command"
+        name = "battery"
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda _t: None)]
+
+    # 1) Colliding with USD sensor /quad/Geometry/body_frd/Imu (case-insensitive) fails loudly.
+    with pytest.raises(ValueError, match=r"duplicate 'sensor' component name 'imu'.*Registry"):
         with nx.Sim(
             str(veh),
             scene=sv.SCENE,
             device="cpu",
-            components=[sv.Controller(), _ReplacementBattery()],
-            run_dir=tmp_path / "r_ambig_sim",
+            components=[sv.Controller(), _NamedSensor("imu")],
+            run_dir=tmp_path / "r_dup_imu",
         ):
             pass
 
-    left_path = f"{quad_author.ROOT}/Left/Battery"
-    repl = _ReplacementBattery(prim_path=left_path)
+    # 2) Colliding with USD command /quad/Battery fails loudly.
+    with pytest.raises(ValueError, match=r"duplicate 'command' component name 'battery'.*OpenUSD layer"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller(), _NamedBattery()],
+            run_dir=tmp_path / "r_dup_bat",
+        ):
+            pass
+
+    # 3) Colliding with preset controller (preset="sitl" adds /quad/Controller) fails loudly.
+    with pytest.raises(ValueError, match=r"duplicate 'controller' component name 'controller'"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            preset="sitl",
+            device="cpu",
+            components=[Px4MavlinkController()],
+            peers=[Px4Fake()],
+            run_dir=tmp_path / "r_dup_ctrl",
+        ):
+            pass
+
+    # 4) Distinct Python sensor name adds cleanly alongside the USD plant with ctx.prim_path=None.
+    added = _NamedSensor("aux_imu")
     with nx.Sim(
         str(veh),
         scene=sv.SCENE,
         device="cpu",
-        components=[sv.Controller(), repl],
-        run_dir=tmp_path / "r_explicit_sim",
+        components=[sv.Controller(), added],
+        run_dir=tmp_path / "r_add_aux_imu",
     ) as sim:
         sim.start()
         assert sim.step() is True
-    assert repl.bound_prim == left_path
+        assert sim._orch is not None
+        assert added.bound_prim is None
+        assert added.bound_seed != 0
+        sensor_names = [s.name for s in sim._orch.engine.sensors]
+        assert "imu" in sensor_names and "aux_imu" in sensor_names
 
 
 def test_explicit_python_peer_with_instance_name_builds_and_records_receipt(tmp_path, monkeypatch):
@@ -5640,8 +5618,8 @@ def test_px4_controller_receipt_config_and_bind_geodetic_origin_reuse(tmp_path, 
 
 
 @pytest.mark.xdist_group("px4_ports")
-def test_px4_peer_has_battery_reflects_effective_python_and_replaced_batteries(tmp_path, monkeypatch):
-    """``Px4Sitl`` and ``Px4Fake`` derive ``has_battery`` from effective post-replacement components."""
+def test_px4_peer_has_battery_reflects_added_python_and_usd_batteries(tmp_path, monkeypatch):
+    """``Px4Sitl`` and ``Px4Fake`` derive ``has_battery`` from effective USD and added Python battery components."""
     from pxr import Gf, Usd, UsdGeom
 
     from nexus_uav._src.core.signals import Signal
@@ -5699,7 +5677,7 @@ def test_px4_peer_has_battery_reflects_effective_python_and_replaced_batteries(t
     ):
         assert sitl_peer.has_battery is True
 
-    # 2) Replacing a USD battery with a non-battery command component resets has_battery=False.
+    # 2) Deactivating a USD battery via an OpenUSD layer resets has_battery=False cleanly.
     bat_veh = quad_author.author(tmp_path / "with_bat_quad.usda")
     st = Usd.Stage.Open(str(bat_veh))
     bp = f"{quad_author.ROOT}/Battery"
@@ -5711,22 +5689,21 @@ def test_px4_peer_has_battery_reflects_effective_python_and_replaced_batteries(t
     prim.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, 19.8), Gf.Vec2f(1.0, 25.2)])
     st.GetRootLayer().Save()
 
-    class _NoVoltageReplacement(Component):
-        role = "command"
-        name = "Battery"
-
-        def stages(self) -> list[Stage]:
-            return [Stage("noop", "host", lambda _t: None)]
+    deactivate_layer = tmp_path / "no_bat_layer.usda"
+    deactivate_layer.write_text(
+        f'#usda 1.0\nover "{quad_author.ROOT.lstrip("/")}" {{\n    over "Battery" (active = false) {{}}\n}}\n',
+        encoding="utf-8",
+    )
 
     fake_no_bat = Px4Fake()
     with nx.Sim(
         str(bat_veh),
         scene=sv.SCENE,
+        layer=deactivate_layer,
         preset="sitl",
         device="cpu",
-        components=[_NoVoltageReplacement()],
         peers=[fake_no_bat],
-        run_dir=tmp_path / "r_removed_bat",
+        run_dir=tmp_path / "r_deactivated_bat",
     ):
         assert fake_no_bat.has_battery is False
 
@@ -5882,38 +5859,8 @@ def test_non_unique_same_name_process_peers_validate_and_reject_conflicting_pins
             pass
 
 
-def test_sim_rejects_conflicting_python_components_targeting_same_role_and_prim(tmp_path, monkeypatch):
-    """Two differently named Python components replacing the same ``(role, prim_path)`` raise ``ValueError``."""
-    from scripts.assets import author_quad_vehicle as quad_author
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    veh = str(quad_author.author(tmp_path / "dup_target_quad.usda"))
-    rotor0 = f"{quad_author.BODY_PATH}/rotor_0"
-
-    class _ForceComp(Component):
-        role = "force"
-
-        def __init__(self, label: str, prim_path: str) -> None:
-            self.name = label
-            self.prim_path = prim_path
-
-        def stages(self) -> list[Stage]:
-            return [Stage("noop", "host", lambda _t: None)]
-
-    with pytest.raises(ValueError, match=r"conflicting Python components.*force.*rotor_0"):
-        with nx.Sim(
-            veh,
-            scene=sv.SCENE,
-            device="cpu",
-            components=[sv.Controller(), _ForceComp("force_a", rotor0), _ForceComp("force_b", rotor0)],
-            run_dir=tmp_path / "r_dup_target",
-        ):
-            pass
-
-
-def test_resolve_wiring_preserves_rotor_elements_when_estimator_shares_rotor_prim(tmp_path, monkeypatch):
-    """Attaching a Python estimator at ``/quad/Geometry/body_frd/rotor_0`` keeps the rotor's ESC/motor/propeller."""
+def test_resolve_wiring_preserves_rotor_elements_with_added_python_estimator(tmp_path, monkeypatch):
+    """Adding a Python estimator keeps all four rotor commands, actuators, and force elements wired."""
     from nexus_uav._src.core.schema import PoseTwist
     from nexus_uav._src.core.signals import Signal
     from scripts.assets import author_quad_vehicle as quad_author
@@ -5921,14 +5868,12 @@ def test_resolve_wiring_preserves_rotor_elements_when_estimator_shares_rotor_pri
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     veh = str(quad_author.author(tmp_path / "est_rotor_quad.usda"))
-    rotor0 = f"{quad_author.BODY_PATH}/rotor_0"
 
     class _RotorEstimator(Component):
         role = "estimator"
         name = "rotor_est"
 
-        def __init__(self, prim_path: str) -> None:
-            self.prim_path = prim_path
+        def __init__(self) -> None:
             self.estimate = Signal("estimate", PoseTwist, shape=(1,))
 
         def stages(self) -> list[Stage]:
@@ -5938,7 +5883,7 @@ def test_resolve_wiring_preserves_rotor_elements_when_estimator_shares_rotor_pri
         veh,
         scene=sv.SCENE,
         device="cpu",
-        components=[sv.Controller(), _RotorEstimator(rotor0)],
+        components=[sv.Controller(), _RotorEstimator()],
         run_dir=tmp_path / "r_est_rotor",
     ) as sim:
         sim.start()
@@ -6013,8 +5958,8 @@ def test_radio_container_peer_doc_snippet_constructs_and_binds_cleanly(tmp_path)
     assert peer.container.endswith("-2")
 
 
-def test_component_inputs_preserves_requesting_component_identity_on_shared_rotor_prim(tmp_path, monkeypatch):
-    """A sensor on ``rotor_0`` requesting ``rotor_1`` voltage doesn't hijack ``rotor_0``'s motor link."""
+def test_component_inputs_preserves_rotor_motor_wiring_when_sensor_reads_other_rotor(tmp_path, monkeypatch):
+    """An added Python sensor requesting ``rotor_1`` voltage keeps ``rotor_0``'s motor wired to ``rotor_0``'s ESC."""
     import numpy as np
     import warp as wp
 
@@ -6024,7 +5969,6 @@ def test_component_inputs_preserves_requesting_component_identity_on_shared_roto
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     veh = str(quad_author.author(tmp_path / "cross_volt_quad.usda"))
-    rotor0 = f"{quad_author.BODY_PATH}/rotor_0"
     seen_voltages: list[float] = []
 
     class _AsymmetricThrottleCtrl(Component):
@@ -6046,8 +5990,7 @@ def test_component_inputs_preserves_requesting_component_identity_on_shared_roto
         role = "sensor"
         name = "rotor1_volt_probe"
 
-        def __init__(self, prim_path: str) -> None:
-            self.prim_path = prim_path
+        def __init__(self) -> None:
             self.voltage = Signal("voltage", wp.float32, shape=(1,))
 
         def component_inputs(self) -> dict[str, tuple[str, ...]]:
@@ -6059,7 +6002,7 @@ def test_component_inputs_preserves_requesting_component_identity_on_shared_roto
         def stages(self) -> list[Stage]:
             return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
 
-    sensor = _CrossRotorVoltageSensor(rotor0)
+    sensor = _CrossRotorVoltageSensor()
     with nx.Sim(
         veh,
         scene=sv.SCENE,
@@ -6441,76 +6384,8 @@ def test_reused_px4_controller_resets_battery_and_freshness_state_across_runs():
 
 
 @pytest.mark.xdist_group("px4_ports")
-def test_replacing_first_battery_preserves_role_bucket_order_and_mavlink_battery_ids(tmp_path, monkeypatch):
-    """Replacing ``BatteryA`` in ``[BatteryA, BatteryB]`` keeps ``[BatteryA', BatteryB]`` order for MAVLink IDs."""
-    import numpy as np
-    import warp as wp
-    from pxr import Gf, Sdf, Usd, UsdGeom
-
-    from nexus_uav._src.core.signals import Signal
-    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
-    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
-    from scripts.assets import author_quad_vehicle as quad_author
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    veh = quad_author.author(tmp_path / "dual_bat_order.usda")
-    st = Usd.Stage.Open(str(veh))
-    for name, ocv, rotor_ids in (("BatteryA", 22.0, (0, 1)), ("BatteryB", 25.0, (2, 3))):
-        bat_path = f"{quad_author.BODY_PATH}/{name}"
-        bat = UsdGeom.Scope.Define(st, bat_path).GetPrim()
-        bat.ApplyAPI("NexusBatteryAPI")
-        bat.GetAttribute("nexus:capacity").Set(5.0)
-        bat.GetAttribute("nexus:internalResistance").Set(0.02)
-        bat.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, ocv), Gf.Vec2f(1.0, ocv)])
-        bat.GetAttribute("nexus:initialCharge").Set(1.0)
-        rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in rotor_ids]
-        bat.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
-        for rp in rps:
-            st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bat_path)])
-    st.GetRootLayer().Save()
-
-    class _PyBatteryA(Component):
-        role = "command"
-        name = "BatteryA"
-
-        def __init__(self, volts: float) -> None:
-            self._volts = float(volts)
-            self._buf: wp.array | None = None
-            self._sig: Signal | None = None
-
-        def bind(self, ctx) -> None:
-            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
-            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
-
-        def stages(self) -> list[Stage]:
-            assert self._sig is not None and self._buf is not None
-            return [Stage("py_bat_a", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
-
-    ctrl = Px4MavlinkController()
-    with nx.Sim(
-        str(veh),
-        scene=sv.SCENE,
-        device="cpu",
-        components=[ctrl, _PyBatteryA(18.0)],
-        peers=[Px4Fake()],
-        run_dir=tmp_path / "r_dual_bat_order",
-    ) as sim:
-        sim.start()
-        assert sim.step() is True
-        assert sim._orch is not None
-        bat_cmds = [c for c in sim._orch.engine.commands if c.name in ("BatteryA", "batterya", "batteryb", "BatteryB")]
-        assert [c.name.lower() for c in bat_cmds] == ["batterya", "batteryb"]
-        # MAVLink battery ID 0 is the replaced BatteryA (18 V), and ID 1 remains BatteryB (25 V).
-        wired_volts = [float(np.asarray(buf).reshape(-1)[0]) for buf in ctrl.bus_voltage.read()]
-        assert len(wired_volts) == 2
-        assert abs(wired_volts[0] - 18.0) < 0.2
-        assert abs(wired_volts[1] - 25.0) < 0.2
-
-
-@pytest.mark.xdist_group("px4_ports")
-def test_shared_prim_signal_target_preserves_selected_writer_for_controller_and_peer(tmp_path, monkeypatch):
-    """Selecting a writer by name on a shared prim wires that exact writer for both controllers and peers."""
+def test_named_signal_target_preserves_selected_writer_for_controller_and_peer(tmp_path, monkeypatch):
+    """Selecting an added Python writer by name wires that exact writer for both controllers and peers."""
     import numpy as np
     import warp as wp
 
@@ -6524,16 +6399,14 @@ def test_shared_prim_signal_target_preserves_selected_writer_for_controller_and_
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    veh = str(quad_author.author(tmp_path / "shared_prim_writers.usda"))
-    imu_prim = f"{quad_author.BODY_PATH}/Imu"
+    veh = str(quad_author.author(tmp_path / "named_writers.usda"))
 
-    # 1) Controller selecting a Python estimator named "filtered" on the existing Imu prim gets filtered's output.
+    # 1) Controller selecting an added Python estimator named "filtered" gets filtered's sensor output.
     class _FilteredImu(Component):
         role = "estimator"
         name = "filtered"
 
-        def __init__(self, prim_path: str) -> None:
-            self.prim_path = prim_path
+        def __init__(self) -> None:
             self.out = Signal("imu", ImuSample, shape=(1,))
             self._buf: wp.array | None = None
 
@@ -6559,37 +6432,23 @@ def test_shared_prim_signal_target_preserves_selected_writer_for_controller_and_
         veh,
         scene=sv.SCENE,
         device="cpu",
-        components=[ctrl, _FilteredImu(imu_prim)],
+        components=[ctrl, _FilteredImu()],
         peers=[Px4Fake()],
-        run_dir=tmp_path / "r_shared_imu",
+        run_dir=tmp_path / "r_named_imu",
     ) as sim:
         sim.start()
         assert sim.step() is True
         sample = ctrl.imu.read()
         assert abs(float(sample.accel[0]) - 42.0) < 1e-4
 
-    # Passing the shared prim path directly raises an ambiguity error naming both writers.
-    with pytest.raises(ValueError, match="ambiguous"):
-        with nx.Sim(
-            veh,
-            scene=sv.SCENE,
-            device="cpu",
-            components=[Px4MavlinkController(inputs={"imu": imu_prim}), _FilteredImu(imu_prim)],
-            peers=[Px4Fake()],
-            run_dir=tmp_path / "r_shared_imu_ambig",
-        ):
-            pass
-
-    # 2) Peer selecting one of two camera writers sharing the FpvCam prim receives that exact writer's frames and name.
-    fpv_prim = "/astro_max/Geometry/body_frd/FpvCam"
+    # 2) Peer selecting an added Python camera writer receives that exact writer's frames and name.
     received_frames: list[tuple[str, str, tuple[int, int, int]]] = []
 
     class _FilteredCam(Component):
         role = "estimator"
         name = "filtered_cam"
 
-        def __init__(self, prim_path: str) -> None:
-            self.prim_path = prim_path
+        def __init__(self) -> None:
             self.out = Signal("camera", Image)
 
         def _run(self, tick) -> None:
@@ -6633,9 +6492,9 @@ def test_shared_prim_signal_target_preserves_selected_writer_for_controller_and_
         scene=sv.SCENE,
         device="cpu",
         registry=Registry({"NexusCameraAPI": TestCameraSensor}),
-        components=[sv.Controller(), _FilteredCam(fpv_prim)],
+        components=[sv.Controller(), _FilteredCam()],
         peers=[sink_peer],
-        run_dir=tmp_path / "r_shared_cam_peer",
+        run_dir=tmp_path / "r_named_cam_peer",
     ) as sim:
         sim.start()
         assert sim.step() is True
@@ -6644,77 +6503,6 @@ def test_shared_prim_signal_target_preserves_selected_writer_for_controller_and_
         assert all(
             sig == "camera" and writer == "filtered_cam" and rgb == (77, 88, 99) for sig, writer, rgb in received_frames
         )
-
-
-def test_python_replacement_matches_effective_instance_name_not_class_default(tmp_path, monkeypatch):
-    """Python replacement matches each USD prim's effective instance name rather than ``cls.name``."""
-    from pxr import Usd, UsdGeom
-
-    from nexus_uav._src.core.schema import ImuSample
-    from nexus_uav._src.core.signals import Signal
-    from scripts.assets import author_quad_vehicle as quad_author
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-
-    class _PyImu(Component):
-        role = "sensor"
-        name = "imu"
-
-        def __init__(self) -> None:
-            self.out = Signal("imu", ImuSample, shape=(1,))
-            self.bound_prim: str | None = None
-
-        def bind(self, ctx) -> None:
-            self.bound_prim = ctx.prim_path
-
-        def stages(self) -> list[Stage]:
-            return [Stage("py_imu", "host", lambda _t: None, writes=(self.out,))]
-
-    # 1) Vehicle with both Imu and BackupImu: name="imu" replaces only Imu and leaves BackupImu intact.
-    both_veh = quad_author.author(tmp_path / "dual_imu.usda")
-    st_both = Usd.Stage.Open(str(both_veh))
-    backup = UsdGeom.Sphere.Define(st_both, f"{quad_author.BODY_PATH}/BackupImu").GetPrim()
-    backup.ApplyAPI("NexusImuAPI")
-    st_both.GetRootLayer().Save()
-
-    rep = _PyImu()
-    with nx.Sim(
-        str(both_veh),
-        scene=sv.SCENE,
-        device="cpu",
-        components=[sv.Controller(), rep],
-        run_dir=tmp_path / "r_dual_imu",
-    ) as sim:
-        assert sim._orch is not None
-        assert rep.bound_prim == f"{quad_author.BODY_PATH}/Imu"
-        imu_sensors = [s for s in sim._orch.engine.sensors if s.name in ("imu", "backupimu")]
-        assert [s.name for s in imu_sensors] == ["imu", "backupimu"]
-        assert imu_sensors[0] is rep
-        assert imu_sensors[1] is not rep
-
-    # 2) Vehicle with only BackupImu: name="imu" adds a new sensor alongside BackupImu instead of replacing it.
-    only_backup_veh = quad_author.author(tmp_path / "backup_only_imu.usda")
-    st_backup = Usd.Stage.Open(str(only_backup_veh))
-    st_backup.RemovePrim(f"{quad_author.BODY_PATH}/Imu")
-    backup2 = UsdGeom.Sphere.Define(st_backup, f"{quad_author.BODY_PATH}/BackupImu").GetPrim()
-    backup2.ApplyAPI("NexusImuAPI")
-    st_backup.GetRootLayer().Save()
-
-    added = _PyImu()
-    with nx.Sim(
-        str(only_backup_veh),
-        scene=sv.SCENE,
-        device="cpu",
-        components=[sv.Controller(), added],
-        run_dir=tmp_path / "r_backup_only_imu",
-    ) as sim:
-        assert sim._orch is not None
-        assert added.bound_prim is None
-        sensor_names = [s.name for s in sim._orch.engine.sensors]
-        assert "backupimu" in sensor_names and "imu" in sensor_names
-        assert any(s is added for s in sim._orch.engine.sensors)
-        assert any(s.name == "backupimu" and s is not added for s in sim._orch.engine.sensors)
 
 
 @pytest.mark.xdist_group("px4_ports")
@@ -6984,91 +6772,3 @@ def test_mounted_physical_gimbal_payload_builds_and_steps_across_distinct_vehicl
             extra_components=[_NoopFlightController()],
             run_dir=tmp_path / "run_bad_gimbal",
         )
-
-
-def test_multi_schema_same_role_prim_replacement_rejected_loudly_in_sim(tmp_path, monkeypatch):
-    """Targeting a prim declaring two force schemas (propeller and drag) fails loudly instead of dropping one."""
-    from pxr import Gf, Sdf, Usd
-
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.core.signals import Signal
-    from tests.vehicle import quad
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
-    usd_path = quad.author(tmp_path / "rotor_drag.usda", diagonal=True)
-    stage = Usd.Stage.Open(str(usd_path))
-    rotor0 = stage.GetPrimAtPath(f"{quad.ROOT}/rotor_0")
-    rotor0.AddAppliedSchema("NexusDragAPI")
-    rotor0.CreateAttribute("nexus:linearDrag", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.1, 0.1, 0.1))
-    rotor0.CreateAttribute("nexus:dragArea", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.01, 0.01, 0.01))
-    stage.GetRootLayer().Save()
-
-    class _NoopCtrl(Component):
-        role = "controller"
-        name = "noop_ctrl"
-
-        def __init__(self) -> None:
-            self.controls = Signal("controls", wp.float32, shape=(1, 4))
-
-        def stages(self) -> list[Stage]:
-            return [Stage("act", "host", lambda _t: None, writes=(self.controls,))]
-
-    class _ForceReplacement(Component):
-        role = "force"
-
-        def __init__(self, *, name: str | None = None, prim_path: str | None = None) -> None:
-            self.name = name
-            self.prim_path = prim_path
-
-        def stages(self) -> list[Stage]:
-            return [Stage("custom_force", "host", lambda _t: None)]
-
-    for comp in (
-        _ForceReplacement(name="custom_prop", prim_path=f"{quad.ROOT}/rotor_0"),
-        _ForceReplacement(name="rotor_0"),
-    ):
-        with pytest.raises(ValueError, match=r"ambiguous replacement.*rotor_0.*NexusPropellerAPI.*NexusDragAPI"):
-            with nx.Sim(
-                str(usd_path),
-                scene=sv.SCENE,
-                device="cpu",
-                components=[_NoopCtrl(), comp],
-                run_dir=tmp_path / f"run_{comp.name}",
-            ):
-                pass
-
-
-def test_replacement_matches_effective_prim_leaf_not_usd_name_attr(tmp_path, monkeypatch):
-    """Replacement name matching uses the effective prim leaf name, ignoring unrelated ``name`` schema kwargs."""
-    from nexus_uav._src.build.launch import _plan_extra_replacements
-    from nexus_uav._src.core.components import ComponentSpec
-    from nexus_uav._src.core.interfaces import Component, Stage
-    from nexus_uav._src.vehicle.sensors import ImuSensor
-
-    class _PyImu(Component):
-        role = "sensor"
-        name = "imu"
-
-        def stages(self) -> list[Stage]:
-            return [Stage("py_imu", "host", lambda _t: None)]
-
-    # 1) BackupImu with kwargs={"name": "imu"} beside Imu: replacing "imu" replaces only /Vehicle/body/Imu.
-    spec_imu = ComponentSpec("/Vehicle/body/Imu", "NexusImuAPI", ImuSensor, {"rate": 250.0}, "sensor")
-    spec_backup = ComponentSpec(
-        "/Vehicle/body/BackupImu", "NexusImuAPI", ImuSensor, {"rate": 250.0, "name": "imu"}, "sensor"
-    )
-    py_imu = _PyImu()
-    effective, replaced_prims, replaced_slots = _plan_extra_replacements(
-        [spec_imu, spec_backup], [(py_imu, "sensor", "imu")]
-    )
-    assert [s.prim for s in effective] == ["/Vehicle/body/BackupImu"]
-    assert replaced_prims == {id(py_imu): "/Vehicle/body/Imu"}
-    assert replaced_slots == {id(py_imu): 0}
-
-    # 2) Only BackupImu with kwargs={"name": "imu"}: passing "imu" adds alongside it instead of removing BackupImu.
-    py_imu2 = _PyImu()
-    effective2, replaced_prims2, replaced_slots2 = _plan_extra_replacements([spec_backup], [(py_imu2, "sensor", "imu")])
-    assert [s.prim for s in effective2] == ["/Vehicle/body/BackupImu"]
-    assert replaced_prims2 == {}
-    assert replaced_slots2 == {}

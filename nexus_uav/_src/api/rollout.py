@@ -22,7 +22,7 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.build import assembly
-from nexus_uav._src.build.launch import _plan_extra_replacements, _resolve_component_inputs, resolve_scenario
+from nexus_uav._src.build.launch import _check_extra_name_collisions, _resolve_component_inputs, resolve_scenario
 from nexus_uav._src.config import Catalog, LaunchConfig
 from nexus_uav._src.core import BuildContext, Clock, SeedTree, TickEngine
 from nexus_uav._src.core.components import ComponentSpec, is_peer, resolve_components
@@ -37,7 +37,6 @@ from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import Rotor, base_body_index, single_controller_rotors, vehicle_rotors
 
 _SUPPORTED_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI", "NexusDragAPI", "NexusBatteryAPI"})
-_PROPULSION_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI"})
 _ROTOR_SIGNALS = frozenset({"voltage", "bus_current", "esc", "torque", "current", "thrust", "rpm", "omega"})
 
 
@@ -269,29 +268,16 @@ def _resolve_initial_soc(
     battery_prims: list[str],
     *,
     has_bus_voltage: bool,
-    replaced_battery_prims: Sequence[str] = (),
 ) -> dict[str, float]:
     """Resolve an optional ``initial_soc`` override into a ``{battery_prim: charge}`` mapping."""
     if initial_soc is None:
         return {}
     if has_bus_voltage:
         raise ValueError("initial_soc and bus_voltage are mutually exclusive: bus_voltage bypasses battery packs")
-    if not isinstance(initial_soc, Mapping):
-        if replaced_battery_prims:
-            names = ", ".join(replaced_battery_prims)
-            raise ValueError(
-                f"initial_soc cannot target battery pack(s) replaced by Python components ({names}); "
-                "configure the replacement component directly or pass a mapping for surviving packs"
-            )
-        if not battery_prims:
-            raise ValueError("initial_soc requires a vehicle declaring NexusBatteryAPI")
-        return dict.fromkeys(battery_prims, _check_soc("initial_soc", initial_soc))
-    if not battery_prims and not replaced_battery_prims:
+    if not battery_prims:
         raise ValueError("initial_soc requires a vehicle declaring NexusBatteryAPI")
-    replaced_exact = set(replaced_battery_prims)
-    replaced_by_leaf: dict[str, list[str]] = {}
-    for prim in replaced_battery_prims:
-        replaced_by_leaf.setdefault(prim.rsplit("/", 1)[-1].lower(), []).append(prim)
+    if not isinstance(initial_soc, Mapping):
+        return dict.fromkeys(battery_prims, _check_soc("initial_soc", initial_soc))
     by_leaf: dict[str, list[str]] = {}
     for prim in battery_prims:
         by_leaf.setdefault(prim.rsplit("/", 1)[-1].lower(), []).append(prim)
@@ -299,19 +285,7 @@ def _resolve_initial_soc(
     for key, raw_val in initial_soc.items():
         if not isinstance(key, str):
             raise ValueError(f"initial_soc keys must be strings, got {key!r}")
-        if key in replaced_exact:
-            raise ValueError(
-                f"initial_soc[{key!r}] targets battery pack {key!r} replaced by a Python component; "
-                "configure the replacement component directly"
-            )
         matches = [key] if key in exact else by_leaf.get(key.lower(), [])
-        replaced_matches = replaced_by_leaf.get(key.lower(), []) if key not in exact else []
-        if replaced_matches:
-            names = ", ".join(replaced_matches)
-            raise ValueError(
-                f"initial_soc[{key!r}] targets battery pack(s) replaced by Python components ({names}); "
-                "configure the replacement component directly"
-            )
         if len(matches) != 1:
             why = f"multiple packs ({matches}); pass full path" if matches else f"no pack (available: {battery_prims})"
             raise ValueError(f"initial_soc key {key!r} matches {why}")
@@ -328,13 +302,9 @@ def _build_rollout_elements(
     *,
     specs: list[ComponentSpec],
     use_battery: bool,
-    propulsion_replaced: bool = False,
     has_bus_override: bool,
     soc_overrides: dict[str, float],
     extra_components: Sequence[tuple[Component, str, str]] = (),
-    replaced_prims: Mapping[int, str] | None = None,
-    replaced_slots: Mapping[int, int] | None = None,
-    orig_slot_by_spec_id: Mapping[int, int] | None = None,
     rollout_ctx: BuildContext | None = None,
     seedtree: SeedTree | None = None,
 ) -> tuple[
@@ -349,7 +319,7 @@ def _build_rollout_elements(
     np.ndarray,
     bool,
 ]:
-    """Build rollout command, actuator, force, and Python extra elements, merging replacements before link resolution."""
+    """Build rollout command, actuator, force, and added Python components before link resolution."""
     extra_sensors: list[Component] = []
     extra_estimators: list[Component] = []
     extra_guidances: list[Component] = []
@@ -359,22 +329,15 @@ def _build_rollout_elements(
     bound_extra_prims: dict[int, str] = {}
     if extra_components and rollout_ctx is not None:
         for comp, role, key_name in extra_components:
-            planned_prim = (replaced_prims or {}).get(id(comp))
-            explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
-            effective_prim = planned_prim or (
-                explicit_prim
-                if isinstance(explicit_prim, str) and explicit_prim
-                else f"/Python/{role}/{comp.name or key_name}"
-            )
-            ctx_prim = planned_prim or (explicit_prim if isinstance(explicit_prim, str) and explicit_prim else None)
+            comp_name = comp.name or key_name
+            effective_prim = f"/Python/{role}/{comp_name}"
             comp_seed = seedtree.seed_for(effective_prim) if seedtree is not None else None
-            comp_inputs = stage_data.connections.get(effective_prim, {})
             comp.bind(
                 rollout_ctx.for_prim(
-                    ctx_prim,
-                    instance_name=comp.name or key_name,
+                    None,
+                    instance_name=comp_name,
                     seed=comp_seed,
-                    inputs=comp_inputs,
+                    inputs={},
                 )
             )
             bound_extra_prims[id(comp)] = effective_prim
@@ -389,18 +352,16 @@ def _build_rollout_elements(
         assembly._output(comp, "bus_voltage") is not None for comp, _, _ in active_extra
     )
     python_requests_rotor_signal = _needs_modular_rotors(active_extra, declared)
-    use_modular = use_battery or propulsion_replaced or python_supplies_bus_voltage or python_requests_rotor_signal
+    use_modular = use_battery or python_supplies_bus_voltage or python_requests_rotor_signal
 
-    def _merge_extra(
+    def _add_extra(
         cmd_els: list[Component],
         act_els: list[Component],
         force_els: list[Component],
         by_prim: dict[str, list[Any]],
-        surviving_slots: Mapping[str, Sequence[int]] | None = None,
-    ) -> set[str]:
-        replaced_prim_set: set[str] = set()
+    ) -> None:
         if not active_extra or rollout_ctx is None:
-            return replaced_prim_set
+            return
         buckets: dict[str, list[Component]] = {
             "sensor": extra_sensors,
             "estimator": extra_estimators,
@@ -409,124 +370,29 @@ def _build_rollout_elements(
             "actuator": act_els,
             "force": force_els,
         }
-        slot_positions: dict[str, list[int | None]] = {}
-        for r_name, r_list in buckets.items():
-            raw_slots = (surviving_slots or {}).get(r_name)
-            if raw_slots is not None and len(raw_slots) == len(r_list):
-                slot_positions[r_name] = list(raw_slots)
-            else:
-                slot_positions[r_name] = [None] * len(r_list)
-        seen_role_prims: dict[tuple[str, str], str] = {}
         for comp, role, key_name in active_extra:
-            planned_prim = (replaced_prims or {}).get(id(comp))
-            planned_slot = (replaced_slots or {}).get(id(comp))
-            explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
+            comp_name = comp.name or key_name
+            want = comp_name.lower()
             bucket = buckets[role]
-            bucket_slots = slot_positions[role]
-            replaced_idx: int | None = None
-            matched_prim: str | None = None
-            if planned_prim is None:
-                if isinstance(explicit_prim, str) and explicit_prim in by_prim:
-                    prim_matches = [idx for idx, existing in enumerate(bucket) if existing in by_prim[explicit_prim]]
-                    if len(prim_matches) > 1:
-                        raise ValueError(
-                            f"ambiguous replacement for {role!r} at {explicit_prim!r}: "
-                            f"prim holds {len(prim_matches)} {role!r} components"
-                        )
-                    if len(prim_matches) == 1:
-                        replaced_idx = prim_matches[0]
-                        matched_prim = explicit_prim
-                if replaced_idx is None and comp.name is not None:
-                    want = comp.name.lower()
-                    name_matches = [
-                        idx
-                        for idx, existing in enumerate(bucket)
-                        if (getattr(existing, "name", None) or "").lower() == want
-                    ]
-                    if len(name_matches) > 1:
-                        raise ValueError(
-                            f"ambiguous replacement for {role!r} component name {comp.name!r}: "
-                            f"matches {len(name_matches)} components; set prim_path on {type(comp).__name__} to select one"
-                        )
-                    if len(name_matches) == 1:
-                        replaced_idx = name_matches[0]
-                        existing = bucket[replaced_idx]
-                        for prim, comps in by_prim.items():
-                            if existing in comps:
-                                matched_prim = prim
-                                break
-            effective_prim = bound_extra_prims.get(
-                id(comp),
-                planned_prim or matched_prim or f"/Python/{role}/{comp.name or key_name}",
-            )
-            final_prim = planned_prim or matched_prim or effective_prim
-            role_prim_key = (role, final_prim)
-            comp_label = comp.name or type(comp).__name__
-            if role_prim_key in seen_role_prims:
-                raise ValueError(
-                    f"conflicting Python components for role {role!r} at {final_prim!r}: "
-                    f"{seen_role_prims[role_prim_key]!r} and {comp_label!r}"
-                )
-            seen_role_prims[role_prim_key] = comp_label
-            if planned_prim is not None:
-                if planned_slot is not None:
-                    insert_at = next(
-                        (i for i, slot in enumerate(bucket_slots) if slot is None or slot > planned_slot),
-                        len(bucket),
+            for existing in bucket:
+                if (getattr(existing, "name", None) or "").lower() == want:
+                    raise ValueError(
+                        f"duplicate {role!r} component name {comp_name!r}; "
+                        "components=[...] adds new components: pass registry=Registry(...) to swap a USD schema "
+                        "or an OpenUSD layer to override a USD prim"
                     )
-                    bucket.insert(insert_at, comp)
-                    bucket_slots.insert(insert_at, planned_slot)
-                else:
-                    bucket.append(comp)
-                    bucket_slots.append(None)
-                by_prim.setdefault(planned_prim, []).append(comp)
-                replaced_prim_set.add(planned_prim)
-            elif replaced_idx is not None:
-                existing = bucket[replaced_idx]
-                bucket[replaced_idx] = comp
-                if matched_prim is not None:
-                    by_prim[matched_prim] = [comp if c is existing else c for c in by_prim[matched_prim]]
-                    replaced_prim_set.add(matched_prim)
-            else:
-                bucket.append(comp)
-                bucket_slots.append(None)
-                by_prim.setdefault(effective_prim, []).append(comp)
-        return replaced_prim_set
-
-    def _filtered_conns(
-        by_prim: dict[str, list[Any]],
-        replaced_prim_set: set[str],
-    ) -> dict[str, dict[str, list[str]]]:
-        conns: dict[str, dict[str, list[str]]] = {}
-        for p, ins in stage_data.connections.items():
-            if p not in by_prim:
-                continue
-            kept: dict[str, list[str]] = {}
-            for sig, targets in ins.items():
-                if sig == "controls":
-                    continue
-                if has_bus_override and sig in ("bus_voltage", "bus_current"):
-                    continue
-                # Skip authored inputs on a replaced prim when the replacement component doesn't read them.
-                if p in replaced_prim_set and not any(assembly._reads(c, sig) for c in by_prim[p]):
-                    continue
-                kept[sig] = targets
-            if kept:
-                conns[p] = kept
-        return conns
+            effective_prim = bound_extra_prims.get(id(comp), f"/Python/{role}/{comp_name}")
+            bucket.append(comp)
+            by_prim.setdefault(effective_prim, []).append(comp)
 
     if use_modular:
-        mod_entries = [
-            (
-                ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
-                if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
-                else s,
-                (orig_slot_by_spec_id or {}).get(id(s)),
-            )
+        mod_specs = [
+            ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
+            if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
+            else s
             for s in specs
             if not (has_bus_override and s.schema == "NexusBatteryAPI")
         ]
-        mod_specs = [entry[0] for entry in mod_entries]
         built = assembly.declared_elements(physics, stage_data, None, 0, specs=mod_specs)
         for role in assembly.ELEMENT_ROLES:
             items = [(s, c) for s, c in built if s.role == role]
@@ -543,13 +409,18 @@ def _build_rollout_elements(
                     c.name = cand
                     used.add(cand)
         cmd_els, act_els, force_els = ([c for s, c in built if s.role == role] for role in assembly.ELEMENT_ROLES)
-        mod_slots: dict[str, list[int]] = {}
-        for (spec, orig_slot), _ in zip(mod_entries, built, strict=True):
-            if orig_slot is not None:
-                mod_slots.setdefault(spec.role, []).append(orig_slot)
         by_prim = assembly._by_prim((s.prim, c) for s, c in built)
-        replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=mod_slots)
-        conns = _filtered_conns(by_prim, replaced_prim_set)
+        _add_extra(cmd_els, act_els, force_els, by_prim)
+        conns = {
+            p: {
+                sig: targets
+                for sig, targets in ins.items()
+                if sig != "controls" and not (has_bus_override and sig in ("bus_voltage", "bus_current"))
+            }
+            for p, ins in stage_data.connections.items()
+            if p in by_prim
+        }
+        conns = {p: ins for p, ins in conns.items() if ins}
         comp_conns = _resolve_component_inputs(by_prim)
         connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
         links = (
@@ -583,20 +454,12 @@ def _build_rollout_elements(
     act_els = [prop]
     force_els = [c for _, c in built_drags]
     by_prim = assembly._by_prim([(s.prim, c) for s, c in built_drags])
-    drag_slots = {
-        "force": [
-            orig_slot_by_spec_id[id(s)] for s in drag_specs if orig_slot_by_spec_id and id(s) in orig_slot_by_spec_id
-        ]
-    }
-    replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=drag_slots)
-    conns = _filtered_conns(by_prim, replaced_prim_set)
+    _add_extra(cmd_els, act_els, force_els, by_prim)
     comp_conns = _resolve_component_inputs(by_prim)
     connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
-    links = (
-        assembly.same_prim_links(by_prim, conns, connected_readers=connected_readers)
-        + assembly._resolve_authored_links(by_prim, conns, physics, skip_readers=connected_readers)
-        + assembly._resolve_component_links(by_prim, comp_conns, physics)
-    )
+    links = assembly.same_prim_links(
+        by_prim, None, connected_readers=connected_readers
+    ) + assembly._resolve_component_links(by_prim, comp_conns, physics)
     return (
         cmd_els,
         act_els,
@@ -668,11 +531,11 @@ def rollout_open_loop(
             ``nexus:initialCharge``. Mutually exclusive with ``bus_voltage``.
         components: Optional sequence of peer-free Python :class:`~nexus_uav.Component` instances in the
             ``"sensor"``, ``"estimator"``, ``"command"``, ``"actuator"``, or ``"force"`` role (such as a
-            custom aerodynamic force model or a custom battery pack) bound via :meth:`Component.bind` and
-            attached to the rollout tick engine. Replacements matching a declared USD component by prim path
-            or name take effect before signal link resolution. Rollouts reject ``"controller"`` and
-            ``"guidance"`` components, plus components declaring ``requires``; use
-            :class:`~nexus_uav.Sim` for closed-loop or peer-backed runs.
+            custom aerodynamic force model or a custom battery on a battery-free vehicle) bound via
+            :meth:`Component.bind` and added alongside the vehicle's USD plant. Duplicate ``(role, name)``
+            entries raise :class:`ValueError`. Rollouts reject ``"controller"`` and ``"guidance"``
+            components, plus components declaring ``requires``; use :class:`~nexus_uav.Sim` for
+            closed-loop or peer-backed runs.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
@@ -762,14 +625,17 @@ def rollout_open_loop(
     stage_data = read_stage(vehicle_usd.stage_source(), cache_dir=resolved_cache)
     vehicle_usd.stage = stage_data.stage
     vehicle_usd.stage_data = stage_data
-    plan_specs = resolve_components(stage_data, only_roles=frozenset((*assembly.ELEMENT_ROLES, "sensor", "estimator")))
-    elem_specs = [spec for spec in plan_specs if spec.role in assembly.ELEMENT_ROLES]
+    all_usd_specs = resolve_components(
+        stage_data, only_roles=frozenset((*assembly.ELEMENT_ROLES, "sensor", "estimator"))
+    )
+    elem_specs = [spec for spec in all_usd_specs if spec.role in assembly.ELEMENT_ROLES]
     unsupported = [f"{spec.prim} ({spec.schema})" for spec in elem_specs if spec.schema not in _SUPPORTED_SCHEMAS]
     if unsupported:
         raise ValueError(
             "rollout_open_loop supports rotor propulsion, airframe drag, and batteries only; "
             "unsupported declarations: " + ", ".join(unsupported)
         )
+    _check_extra_name_collisions(all_usd_specs, extra_components)
 
     declared = single_controller_rotors(
         stage_data, consumer="rollout_open_loop", remedy="fly the vehicle through Sim with its declared controllers"
@@ -798,31 +664,14 @@ def rollout_open_loop(
     if omega is not None and omega.shape[1] != num_rotors:
         raise ValueError(f"initial.rotor_speeds has {omega.shape[1]} columns, expected {num_rotors} declared rotors")
 
-    orig_slot_by_spec_id: dict[int, int] = {}
-    _role_counts: dict[str, int] = {}
-    for _spec in plan_specs:
-        _slot = _role_counts.get(_spec.role, 0)
-        orig_slot_by_spec_id[id(_spec)] = _slot
-        _role_counts[_spec.role] = _slot + 1
-    effective_plan_specs, replaced_extra_prims, replaced_extra_slots = _plan_extra_replacements(
-        plan_specs, extra_components
-    )
-    effective_elem_specs = [spec for spec in effective_plan_specs if spec.role in assembly.ELEMENT_ROLES]
-    all_battery_prims = [s.prim for s in elem_specs if s.schema == "NexusBatteryAPI"]
-    surviving_battery_prims = [s.prim for s in effective_elem_specs if s.schema == "NexusBatteryAPI"]
-    surviving_set = set(surviving_battery_prims)
-    replaced_battery_prims = [p for p in all_battery_prims if p not in surviving_set]
+    battery_prims = [s.prim for s in elem_specs if s.schema == "NexusBatteryAPI"]
     bus_v = None if bus_voltage is None else _normalize_bus_voltage(bus_voltage, num_envs, steps, num_rotors)
     soc_overrides = _resolve_initial_soc(
         initial_soc,
-        surviving_battery_prims,
+        battery_prims,
         has_bus_voltage=bus_v is not None,
-        replaced_battery_prims=replaced_battery_prims,
     )
-    use_battery = bool(all_battery_prims) and bus_v is None
-    propulsion_replaced = sum(1 for s in effective_elem_specs if s.schema in _PROPULSION_SCHEMAS) < sum(
-        1 for s in elem_specs if s.schema in _PROPULSION_SCHEMAS
-    )
+    use_battery = bool(battery_prims) and bus_v is None
     connected_components: list[Component] = []
     engine: TickEngine | None = None
 
@@ -867,15 +716,11 @@ def rollout_open_loop(
                 physics,
                 stage_data,
                 declared,
-                specs=effective_elem_specs,
+                specs=elem_specs,
                 use_battery=use_battery,
-                propulsion_replaced=propulsion_replaced,
                 has_bus_override=bus_v is not None,
                 soc_overrides=soc_overrides,
                 extra_components=extra_components,
-                replaced_prims=replaced_extra_prims,
-                replaced_slots=replaced_extra_slots,
-                orig_slot_by_spec_id=orig_slot_by_spec_id,
                 rollout_ctx=rollout_ctx,
                 seedtree=seedtree,
             )

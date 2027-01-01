@@ -71,8 +71,9 @@ run's attached flight controller. You can also pass extra non-controller compone
 elements with `role = "force"`, directly into `rollout_open_loop(..., components=[...])` for open-loop
 calibration and differentiable rollouts.
 
-Passing a component whose `prim_path` or `(role, name)` matches an existing component replaces it cleanly,
-so you can swap a single sensor or force element without editing the vehicle's USD.
+`components=[...]` adds Python components alongside the vehicle's USD plant. A duplicate `(role, name)`
+raises `ValueError`. To swap a USD hardware schema globally, pass `registry=nx.Registry(...)`. To
+override or deactivate a single USD prim, apply an OpenUSD layer with `--layer` or `Sim(layers=[...])`.
 
 ### Component lifecycle members
 
