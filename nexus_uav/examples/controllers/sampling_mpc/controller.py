@@ -311,6 +311,14 @@ class SamplingMPCController(Component):
                 rotor_inertia=rotor_inertia,
             )
 
+    def _reset_controls(self, n_rotors: int) -> None:
+        if self.controls is not None and self.controls.shape == (1, n_rotors):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, n_rotors))
+        self._cmd = np.zeros((1, n_rotors), dtype=np.float32)
+
     def _init_planner(
         self,
         *,
@@ -325,8 +333,11 @@ class SamplingMPCController(Component):
     ) -> None:
         import newton.solvers
 
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[self._goal_w])
-        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
         self.tape = None
         self._graph = None
         self._k = 0
@@ -344,8 +355,7 @@ class SamplingMPCController(Component):
         self.obs_indices = wp.array(np.asarray(obs_indices, dtype=np.int32), dtype=int)
         self.num_obstacles = len(obs_indices)
         # The controls this controller writes: one command per rotor.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.n_rotors))
-        self._cmd = np.zeros((1, self.n_rotors), dtype=np.float32)
+        self._reset_controls(self.n_rotors)
 
         self.model = batch_model
         self.solver = newton.solvers.SolverSemiImplicit(batch_model)
@@ -404,8 +414,11 @@ class SamplingMPCController(Component):
         from nexus_uav.examples._lib.motor import motor_time_constant, rotor_spin_inertia
         from nexus_uav.examples._lib.single_body import collapse_to_single_body
 
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[self._goal_w])
-        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
         self.tape = None
         self._graph = None
         self._k = 0
@@ -414,8 +427,7 @@ class SamplingMPCController(Component):
 
         if ctx.model is None or ctx.stage is None:
             if self._explicit_plant and self.model is not None:
-                self.controls = Signal("controls", wp.float32, shape=(1, self.n_rotors))
-                self._cmd = np.zeros((1, self.n_rotors), dtype=np.float32)
+                self._reset_controls(self.n_rotors)
                 self.seed.zero_()
                 self.nominal.assign(np.tile(self.hover.astype(np.float32), (1, self.n_points, 1)))
                 self.opt = warp.optim.Adam([self.rollouts.flatten()], lr=self.lr)
@@ -426,8 +438,7 @@ class SamplingMPCController(Component):
             ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
 
         if self._explicit_plant:
-            self.controls = Signal("controls", wp.float32, shape=(1, self.n_rotors))
-            self._cmd = np.zeros((1, self.n_rotors), dtype=np.float32)
+            self._reset_controls(self.n_rotors)
             self.seed.zero_()
             self.nominal.assign(np.tile(self.hover.astype(np.float32), (1, self.n_points, 1)))
             self.opt = warp.optim.Adam([self.rollouts.flatten()], lr=self.lr)

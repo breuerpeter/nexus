@@ -214,6 +214,11 @@ class AcadosNMPCController(Component):
         self.mass = None if mass is None else float(mass)
         self.n = 0
         self.dt = 0.0 if dt is None else float(dt)
+        # The setpoint the guidance writes, a ReferenceTrajectory on the host, and the one this controller
+        # last read, so it notices a new reference by its identity.
+        self.setpoint = Signal("setpoint", ReferenceTrajectory)
+        # The vehicle's estimate, the base body's pose and twist an estimator writes: each solve starts there.
+        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
         self.controls = None
         self._cmd = None
         self._solver = None
@@ -231,13 +236,21 @@ class AcadosNMPCController(Component):
                 drag_area=self._init_drag_area,
             )
 
+    def _reset_controls(self, n_rotors: int) -> None:
+        if self.controls is not None and self.controls.shape == (1, n_rotors):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, n_rotors))
+        self._cmd = np.zeros((1, n_rotors), dtype=np.float32)
+
     def _reset_run_state(self) -> None:
         """Reset per-run signals, tracking metrics, and solver warm-start state."""
-        # The setpoint the guidance writes, a ReferenceTrajectory on the host, and the one this controller
-        # last read, so it notices a new reference by its identity.
-        self.setpoint = Signal("setpoint", ReferenceTrajectory)
-        # The vehicle's estimate, the base body's pose and twist an estimator writes: each solve starts there.
-        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
         self._read = None
         self.reference = None  # the tracked reference, from the setpoint
         self._ref_step0 = None  # the control step at which the active reference started, the time anchor
@@ -275,8 +288,7 @@ class AcadosNMPCController(Component):
         self.t_max = self.kf * self.omega_max**2  # each rotor's max thrust [N] = its clamp at throttle 1
         self.hover = self.mass * GRAVITY / self.n
         # The controls this controller writes: one throttle per rotor.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.n))
-        self._cmd = np.zeros((1, self.n), dtype=np.float32)
+        self._reset_controls(self.n)
         self._solver = self._build_solver(
             mass=self.mass,
             inertia=inertia,
@@ -295,8 +307,7 @@ class AcadosNMPCController(Component):
         self._reset_run_state()
         if ctx.model is None or ctx.stage is None:
             if self._explicit_plant and self.n > 0:
-                self.controls = Signal("controls", wp.float32, shape=(1, self.n))
-                self._cmd = np.zeros((1, self.n), dtype=np.float32)
+                self._reset_controls(self.n)
             return
 
         import newton
@@ -310,8 +321,7 @@ class AcadosNMPCController(Component):
             ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
 
         if self._explicit_plant:
-            self.controls = Signal("controls", wp.float32, shape=(1, self.n))
-            self._cmd = np.zeros((1, self.n), dtype=np.float32)
+            self._reset_controls(self.n)
             return
 
         found = [rotor_of(ctx.model, rotor.body) for rotor in declared_rotors]

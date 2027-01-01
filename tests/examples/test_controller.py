@@ -143,6 +143,9 @@ def test_trained_policy_controller_rebinds_across_airframes_and_records_policy_p
     policy_b = _make_stub_policy(run_b_dir)
 
     ctrl = TrainedPolicyController(policy_path=policy_a, goal_w=(0.0, 0.0, 1.5), policy_dt=0.02)
+    orig_setpoint = ctrl.setpoint
+    orig_estimate = ctrl.estimate
+    orig_controls = ctrl.controls
 
     with nx.Sim(
         "quad",
@@ -151,6 +154,7 @@ def test_trained_policy_controller_rebinds_across_airframes_and_records_policy_p
         device="cpu",
         log=False,
     ) as sim1:
+        assert ctrl.setpoint is orig_setpoint and ctrl.estimate is orig_estimate and ctrl.controls is orig_controls
         sim1.start()
         quad_weight = ctrl._ctbr_params.weight
         quad_mixer = ctrl._rotor_mixer
@@ -167,6 +171,7 @@ def test_trained_policy_controller_rebinds_across_airframes_and_records_policy_p
         device="cpu",
         log=False,
     ) as sim2:
+        assert ctrl.setpoint is orig_setpoint and ctrl.estimate is orig_estimate and ctrl.controls is orig_controls
         assert ctrl._rotor_mixer is not quad_mixer
         assert ctrl._ctbr_params.weight != pytest.approx(quad_weight, rel=0.1)
         assert ctrl.policy_period == 5

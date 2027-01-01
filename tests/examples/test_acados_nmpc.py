@@ -136,6 +136,8 @@ def test_acados_nmpc_controller_rebinds_across_runs_and_records_receipt_config(t
     q1 = str(quad.author(tmp_path / "acados_q1.usda"))
     q2 = str(quad.author(tmp_path / "acados_q2.usda", odd_ct=2 * quad.LIFT_CT))
     ctrl = AcadosNMPCController(horizon=16, tf=0.8, pre_spin_hover=True)
+    orig_setpoint = ctrl.setpoint
+    orig_estimate = ctrl.estimate
 
     with nx.Sim(
         q1,
@@ -144,9 +146,11 @@ def test_acados_nmpc_controller_rebinds_across_runs_and_records_receipt_config(t
         device="cpu",
         log=False,
     ) as sim1:
+        assert ctrl.setpoint is orig_setpoint and ctrl.estimate is orig_estimate
         sim1.start()
         kf1 = ctrl.kf.copy()
         solver1 = ctrl._solver
+        controls1 = ctrl.controls
         rotors1 = single_controller_rotors(sim1._orch.physics.vehicle_usd.stage_source(), consumer="test")
         dofs1 = vehicle_rotors(sim1._orch.physics.model, [r.joint for r in rotors1])[0][0]
         assert float(np.abs(sim1._orch.physics.state0.joint_qd.numpy()[dofs1]).min()) > 10.0
@@ -162,6 +166,7 @@ def test_acados_nmpc_controller_rebinds_across_runs_and_records_receipt_config(t
         device="cpu",
         log=False,
     ) as sim2:
+        assert ctrl.setpoint is orig_setpoint and ctrl.estimate is orig_estimate and ctrl.controls is controls1
         assert ctrl._solver is not solver1
         assert len(built_solvers) == 2
         assert not np.allclose(ctrl.kf, kf1)

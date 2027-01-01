@@ -120,6 +120,14 @@ class TrainedPolicyController(Component):
         self.controls = Signal("controls", wp.float32, shape=(1, width))
         self._cmd = np.zeros((1, width), dtype=np.float32)
 
+    def _reset_controls(self, width: int) -> None:
+        if self.controls is not None and self.controls.shape == (1, width):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, width))
+        self._cmd = np.zeros((1, width), dtype=np.float32)
+
     def bind(self, ctx) -> None:
         """Bind the airframe CTBR mixer, inertia parameters, and inference period from the build context."""
         from nexus_uav._src.core import logger
@@ -127,8 +135,11 @@ class TrainedPolicyController(Component):
         from nexus_uav.examples._lib import CtbrParams, build_rotor_mixer_from_model
 
         self.goal_w[:] = self._init_goal_w
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[tuple(self._init_goal_w)])
-        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
         self._prev_action[:] = 0.0
         self._tick = 0
         self._mixer = None
@@ -144,16 +155,13 @@ class TrainedPolicyController(Component):
         if self._init_mixer is not None:
             self._rotor_mixer = self._init_mixer
             self._ctbr_params = self._init_ctbr_params
-            width = int(self._init_mixer.nr)
-            self.controls = Signal("controls", wp.float32, shape=(1, width))
-            self._cmd = np.zeros((1, width), dtype=np.float32)
+            self._reset_controls(int(self._init_mixer.nr))
             return
 
         if ctx.model is None or ctx.stage is None:
             self._rotor_mixer = None
             self._ctbr_params = self._init_ctbr_params
-            self.controls = Signal("controls", wp.float32, shape=(1, ACTION_DIM))
-            self._cmd = np.zeros((1, ACTION_DIM), dtype=np.float32)
+            self._reset_controls(ACTION_DIM)
             return
 
         declared_rotors = single_controller_rotors(ctx.stage, consumer="TrainedPolicyController")
@@ -175,8 +183,7 @@ class TrainedPolicyController(Component):
         ctbr_params.inertia = wp.vec3(*inertia_diag)
         ctbr_params.gyro_ff = 0.0
         self._ctbr_params = ctbr_params
-        self.controls = Signal("controls", wp.float32, shape=(1, self._rotor_mixer.nr))
-        self._cmd = np.zeros((1, self._rotor_mixer.nr), dtype=np.float32)
+        self._reset_controls(int(self._rotor_mixer.nr))
 
     def receipt_config(self) -> dict[str, Any]:
         """Return non-sensitive policy controller settings for ``TestedConfig`` receipts."""

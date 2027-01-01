@@ -104,53 +104,74 @@ def test_pid_controller_rebinds_across_runs_and_records_gains_in_tested_config()
     pytest.importorskip("pxr")
 
     import nexus_uav as nx
+    from nexus_uav._src.guidance import MissionGuidance
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
     from nexus_uav._src.vehicle.rotors import single_controller_rotors, vehicle_rotors
     from nexus_uav.examples._lib.observation import WarpObservationSensor
 
     ctrl = PidController(goal_w=(0.0, 0.0, 1.5), pre_spin_hover=True)
+    orig_setpoint = ctrl.setpoint
+    orig_observation = ctrl.observation
 
-    # Run 1: quad.
+    # Run 1: quad with WarpObservationSensor holding ctrl.setpoint before Sim calls bind() (matches pid/flight.py).
+    obs1 = WarpObservationSensor(goal_w=(0.0, 0.0, 1.5), setpoint=ctrl.setpoint)
+    guidance1 = MissionGuidance(reached_m=0.3, final_hold_s=0.0)
     with nx.Sim(
         "quad",
         scene="empty",
-        components=[WarpObservationSensor(), ctrl],
+        components=[GroundTruthEstimator(), guidance1, obs1, ctrl],
         device="cpu",
         log=False,
     ) as sim1:
+        assert ctrl.setpoint is orig_setpoint
+        assert ctrl.observation is orig_observation
+        assert obs1._setpoint is ctrl.setpoint
+        guidance1.set_mission([(1.0, 0.0, 1.5)])
         sim1.start()
+        assert obs1._setpoint.buffer is not None
         quad_weight = ctrl.weight
         quad_twr = ctrl.thrust_to_weight
         quad_mixer = ctrl._rotor_mixer
+        quad_controls = ctrl.controls
         rotors1 = single_controller_rotors(sim1._orch.physics.vehicle_usd.stage_source(), consumer="test")
         dofs1 = vehicle_rotors(sim1._orch.physics.model, [r.joint for r in rotors1])[0][0]
         assert float(np.abs(sim1._orch.physics.state0.joint_qd.numpy()[dofs1]).min()) > 10.0
         ctrl.goal_w[:] = (9.0, 9.0, 9.0)
         sim1.step()
 
-    # Run 2: same controller reused on quad still re-applies hover pre-spin and resets goal_w.
+    # Run 2: same controller reused on quad still re-applies hover pre-spin, resets goal_w, and keeps Signal identity.
+    obs2 = WarpObservationSensor(goal_w=(0.0, 0.0, 1.5), setpoint=ctrl.setpoint)
     with nx.Sim(
         "quad",
         scene="empty",
-        components=[WarpObservationSensor(), ctrl],
+        components=[obs2, ctrl],
         device="cpu",
         log=False,
     ) as sim2:
+        assert ctrl.setpoint is orig_setpoint
+        assert ctrl.observation is orig_observation
+        assert ctrl.controls is quad_controls
         sim2.start()
+        assert obs2._setpoint.buffer is not None
         np.testing.assert_allclose(ctrl.goal_w, (0.0, 0.0, 1.5))
         rotors2 = single_controller_rotors(sim2._orch.physics.vehicle_usd.stage_source(), consumer="test")
         dofs2 = vehicle_rotors(sim2._orch.physics.model, [r.joint for r in rotors2])[0][0]
         assert float(np.abs(sim2._orch.physics.state0.joint_qd.numpy()[dofs2]).min()) > 10.0
         sim2.step()
 
-    # Run 3: same controller reused on astro_max_base rebuilds mixer, weight, T/W, and pre-spin.
+    # Run 3: same controller reused on astro_max_base rebuilds mixer, weight, T/W, and pre-spin while keeping Signals.
+    obs3 = WarpObservationSensor(goal_w=(0.0, 0.0, 1.5), setpoint=ctrl.setpoint)
     with nx.Sim(
         "astro_max_base",
         scene="empty",
-        components=[WarpObservationSensor(), ctrl],
+        components=[obs3, ctrl],
         device="cpu",
         log=False,
     ) as sim3:
+        assert ctrl.setpoint is orig_setpoint
+        assert ctrl.observation is orig_observation
         sim3.start()
+        assert obs3._setpoint.buffer is not None
         assert ctrl._rotor_mixer is not quad_mixer
         assert ctrl.weight != pytest.approx(quad_weight, rel=0.1)
         assert ctrl.thrust_to_weight != pytest.approx(quad_twr, rel=0.05)
@@ -187,13 +208,17 @@ def test_sampling_mpc_controller_rebinds_across_runs_and_records_receipt_config(
     from tests.vehicle import quad
 
     ctrl = SamplingMPCController(num_rollouts=2, control_points=2, point_step=2, optim_steps=1, pre_spin_hover=True)
+    orig_setpoint = ctrl.setpoint
+    orig_estimate = ctrl.estimate
     q1 = str(quad.author(tmp_path / "mpc_q1.usda"))
     q2 = str(quad.author(tmp_path / "mpc_q2.usda", odd_ct=2 * quad.LIFT_CT))
 
     with nx.Sim(q1, scene="empty", components=[GroundTruthEstimator(), ctrl], device="cpu", log=False) as sim1:
+        assert ctrl.setpoint is orig_setpoint and ctrl.estimate is orig_estimate
         sim1.start()
         model1 = ctrl.model
         hover1 = ctrl.hover.copy()
+        controls1 = ctrl.controls
         ctrl._k = 3
         ctrl._step = 9
         rotors1 = single_controller_rotors(sim1._orch.physics.vehicle_usd.stage_source(), consumer="test")
@@ -201,6 +226,7 @@ def test_sampling_mpc_controller_rebinds_across_runs_and_records_receipt_config(
         assert float(np.abs(sim1._orch.physics.state0.joint_qd.numpy()[dofs1]).min()) > 10.0
 
     with nx.Sim(q2, scene="empty", components=[GroundTruthEstimator(), ctrl], device="cpu", log=False) as sim2:
+        assert ctrl.setpoint is orig_setpoint and ctrl.estimate is orig_estimate and ctrl.controls is controls1
         assert ctrl.model is not model1
         assert not np.allclose(ctrl.hover, hover1)
         assert ctrl._k == 0 and ctrl._step == 0

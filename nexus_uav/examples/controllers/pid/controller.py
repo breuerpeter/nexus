@@ -106,6 +106,15 @@ class PidController(Component):
         self.gains_wp = None
         self._action_wp = None
 
+    def _reset_controls(self, nr: int | None) -> None:
+        if nr is None:
+            self.controls = None
+        elif self.controls is not None and self.controls.shape == (1, nr):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, nr))
+
     def bind(self, ctx) -> None:
         """Bind airframe mixer, weight, thrust-to-weight, and optional hover pre-spin from the build context."""
         from nexus_uav._src.core import logger
@@ -113,8 +122,11 @@ class PidController(Component):
         from nexus_uav.examples._lib import build_rotor_mixer_from_model
 
         self.goal_w[:] = self._init_goal_w
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[tuple(self._init_goal_w)])
-        self.observation = Signal("observation", wp.float32, shape=(1, OBS_DIM))
+        # Preserve Signal object identities: callers such as WarpObservationSensor hold ctrl.setpoint before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.observation.buffer = None
+        self.observation.writers = ()
         self._moment_mixer = None
         self._action_wp = None
         self.gains_wp = None
@@ -128,9 +140,7 @@ class PidController(Component):
             self.weight = self._init_weight
             self.thrust_to_weight = self._init_thrust_to_weight
             self.hover = hover_action(self.thrust_to_weight) if self.thrust_to_weight is not None else 0.0
-            self.controls = (
-                Signal("controls", wp.float32, shape=(1, self._init_mixer.nr)) if self._init_mixer is not None else None
-            )
+            self._reset_controls(self._init_mixer.nr if self._init_mixer is not None else None)
             return
 
         declared_rotors = single_controller_rotors(ctx.stage, consumer="PidController")
@@ -142,7 +152,7 @@ class PidController(Component):
             self.weight = self._init_weight
             self.thrust_to_weight = self._init_thrust_to_weight
             self.hover = hover_action(self.thrust_to_weight) if self.thrust_to_weight is not None else 0.0
-            self.controls = Signal("controls", wp.float32, shape=(1, self._init_mixer.nr))
+            self._reset_controls(self._init_mixer.nr)
             return
 
         robot_mass = float(np.sum(ctx.model.body_mass.numpy()))
@@ -155,7 +165,7 @@ class PidController(Component):
             else self._rotor_mixer.thrust_to_weight(robot_mass)
         )
         self.hover = hover_action(self.thrust_to_weight)
-        self.controls = Signal("controls", wp.float32, shape=(1, self._rotor_mixer.nr))
+        self._reset_controls(self._rotor_mixer.nr)
         logger.info(
             f"pid-loop: robot_mass={robot_mass:.4f} kg, goal={tuple(self.goal_w)}, t2w={self.thrust_to_weight:.3f}"
         )
