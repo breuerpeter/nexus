@@ -785,11 +785,14 @@ class Catalog(_Base):
 
         Raises:
             pydantic.ValidationError: If the parsed document fails validation.
+            CatalogFileNotFoundError: If the catalog file at *path* doesn't exist.
             CatalogError: If a compact ref has no ``assets.base`` or a relative ``path:`` is missing.
         """
         resolved_path = (pathlib.Path(path) if path is not None else _DEFAULT_CATALOG).resolve()
         try:
             raw = load_yaml_unique(resolved_path.read_text())
+        except FileNotFoundError as exc:
+            raise CatalogFileNotFoundError(f"catalog file not found: {resolved_path}") from exc
         except YamlGraphError as exc:
             raise CatalogValueError(str(exc)) from exc
         catalog = cls.from_dict(raw, base_dir=resolved_path.parent)

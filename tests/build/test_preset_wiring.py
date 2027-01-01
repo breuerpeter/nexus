@@ -6791,3 +6791,196 @@ def test_external_px4_controller_keeps_instance_zero_when_another_peer_claims_in
             assert xrce2.instance == 1
             assert explicit_ctrl.instance == 2
             assert explicit_ctrl.port == 4562
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_mounted_physical_gimbal_payload_builds_and_steps_across_distinct_vehicle_roots(tmp_path, monkeypatch):
+    """A reusable gimbal payload mounted under ``PayloadMount`` builds and steps across distinct vehicle roots."""
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.actuators.torque_motor import TorqueMotor
+    from nexus_uav._src.vehicle.controllers.gimbal import GimbalController
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "mounted_gimbal_proj"
+    proj.mkdir()
+
+    def _write_vehicle(path: Path, *, root_name: str, body_name: str) -> Path:
+        path.write_text(
+            "#usda 1.0\n"
+            "(\n"
+            f'    defaultPrim = "{root_name}"\n'
+            "    metersPerUnit = 1\n"
+            '    upAxis = "Z"\n'
+            ")\n\n"
+            f'def Xform "{root_name}" (\n'
+            '    prepend apiSchemas = ["PhysicsArticulationRootAPI"]\n'
+            ")\n"
+            "{\n"
+            f'    def Xform "{body_name}" (\n'
+            '        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]\n'
+            "    )\n"
+            "    {\n"
+            "        float physics:mass = 2.0\n"
+            "        float3 physics:diagonalInertia = (0.05, 0.05, 0.08)\n"
+            '        def Cube "hull" (\n'
+            '            prepend apiSchemas = ["PhysicsCollisionAPI"]\n'
+            "        )\n"
+            "        {\n"
+            "            double size = 0.2\n"
+            "        }\n"
+            '        def Xform "PayloadMount"\n'
+            "        {\n"
+            "            double3 xformOp:translate = (0.0, 0.0, 0.12)\n"
+            '            uniform token[] xformOpOrder = ["xformOp:translate"]\n'
+            "        }\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def _write_gimbal_pod(path: Path, *, controller_prim_type: str = "Scope") -> Path:
+        path.write_text(
+            "#usda 1.0\n"
+            "(\n"
+            '    defaultPrim = "GimbalPod"\n'
+            "    metersPerUnit = 1\n"
+            '    upAxis = "Z"\n'
+            ")\n\n"
+            'def Xform "GimbalPod"\n'
+            "{\n"
+            '    def Xform "base" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"])\n'
+            "    {\n"
+            "        float physics:mass = 0.05\n"
+            "        float3 physics:diagonalInertia = (1e-4, 1e-4, 1e-4)\n"
+            "    }\n"
+            '    def Xform "link_0" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"])\n'
+            "    {\n"
+            "        float physics:mass = 0.02\n"
+            "        float3 physics:diagonalInertia = (5e-5, 5e-5, 5e-5)\n"
+            "    }\n"
+            '    def Xform "link_1" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"])\n'
+            "    {\n"
+            "        float physics:mass = 0.02\n"
+            "        float3 physics:diagonalInertia = (5e-5, 5e-5, 5e-5)\n"
+            "    }\n"
+            '    def Xform "camera" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"])\n'
+            "    {\n"
+            "        float physics:mass = 0.1\n"
+            "        float3 physics:diagonalInertia = (1e-3, 1e-3, 1e-3)\n"
+            "        point3f physics:centerOfMass = (0.014, 0.014, 0.014)\n"
+            "    }\n"
+            '    def PhysicsRevoluteJoint "yaw_joint" (prepend apiSchemas = ["NexusTorqueMotorAPI"])\n'
+            "    {\n"
+            '        uniform token physics:axis = "Z"\n'
+            "        rel physics:body0 = </GimbalPod/base>\n"
+            "        rel physics:body1 = </GimbalPod/link_0>\n"
+            "        int nexus:channel = 0\n"
+            "        float nexus:torqueConstant = 0.05\n"
+            "        float nexus:currentLimit = 1.0\n"
+            "        rel nexus:inputs:controls = </GimbalPod/Gimbal>\n"
+            "    }\n"
+            '    def PhysicsRevoluteJoint "roll_joint" (prepend apiSchemas = ["NexusTorqueMotorAPI"])\n'
+            "    {\n"
+            '        uniform token physics:axis = "X"\n'
+            "        rel physics:body0 = </GimbalPod/link_0>\n"
+            "        rel physics:body1 = </GimbalPod/link_1>\n"
+            "        int nexus:channel = 1\n"
+            "        float nexus:torqueConstant = 0.05\n"
+            "        float nexus:currentLimit = 1.0\n"
+            "        rel nexus:inputs:controls = </GimbalPod/Gimbal>\n"
+            "    }\n"
+            '    def PhysicsRevoluteJoint "pitch_joint" (prepend apiSchemas = ["NexusTorqueMotorAPI"])\n'
+            "    {\n"
+            '        uniform token physics:axis = "Y"\n'
+            "        rel physics:body0 = </GimbalPod/link_1>\n"
+            "        rel physics:body1 = </GimbalPod/camera>\n"
+            "        int nexus:channel = 2\n"
+            "        float nexus:torqueConstant = 0.05\n"
+            "        float nexus:currentLimit = 1.0\n"
+            "        rel nexus:inputs:controls = </GimbalPod/Gimbal>\n"
+            "    }\n"
+            f'    def {controller_prim_type} "Gimbal" (prepend apiSchemas = ["NexusGimbalControllerAPI"])\n'
+            "    {\n"
+            "        float nexus:attitudeGain = 6.0\n"
+            "        float nexus:rateLimit = 5.0\n"
+            "        float3 nexus:rateGain = (0.1, 0.1, 0.1)\n"
+            "        float3 nexus:integralGain = (0.0, 0.0, 0.0)\n"
+            "        rel nexus:inputs:camera = </GimbalPod/camera>\n"
+            "        rel nexus:inputs:joints = [</GimbalPod/yaw_joint>, </GimbalPod/roll_joint>, </GimbalPod/pitch_joint>]\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        return path
+
+    alpha = _write_vehicle(proj / "alpha.usda", root_name="Alpha", body_name="body")
+    beta = _write_vehicle(proj / "beta.usda", root_name="Beta", body_name="chassis")
+    _write_gimbal_pod(proj / "gimbal_pod.usda")
+    _write_gimbal_pod(proj / "bad_gimbal_pod.usda", controller_prim_type="Xform")
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        f"  alpha:\n    usd: {{ path: {alpha.name!r} }}\n"
+        f"  beta:\n    usd: {{ path: {beta.name!r} }}\n"
+        "layers:\n"
+        "  gimbal_pod:\n"
+        "    path: gimbal_pod.usda\n"
+        "    mount: PayloadMount\n"
+        "  bad_gimbal_pod:\n"
+        "    path: bad_gimbal_pod.usda\n"
+        "    mount: PayloadMount\n"
+        "scenes:\n"
+        f"  flat:\n    usd: {{ path: {sv.SCENE!r} }}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+
+    class _NoopFlightController(Component):
+        role = "controller"
+        name = "noop_fc"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act", "host", lambda _t: None, writes=(self.controls,))]
+
+    expectations = [
+        ("alpha", "/Alpha/body/PayloadMount/GimbalPod/Gimbal"),
+        ("beta", "/Beta/chassis/PayloadMount/GimbalPod/Gimbal"),
+    ]
+    for vehicle_name, expected_gimbal_path in expectations:
+        with nx.Sim(
+            vehicle_name,
+            scene="flat",
+            layers=["gimbal_pod"],
+            device="cpu",
+            components=[_NoopFlightController()],
+            run_dir=tmp_path / f"run_{vehicle_name}",
+        ) as sim:
+            assert sim._orch is not None
+            gimbals = [c for c in sim._orch.engine.controllers if isinstance(c, GimbalController)]
+            motors = [a for a in sim._orch.engine.actuators if isinstance(a, TorqueMotor)]
+            assert len(gimbals) == 1
+            assert gimbals[0]._path == expected_gimbal_path
+            assert len(motors) == 3
+            gimbals[0].write((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), False)
+            assert sim.step() is True
+            assert sim.step() is True
+
+    # Non-Scope prim carrying NexusGimbalControllerAPI inside a mounted payload still fails loudly.
+    with pytest.raises(ValueError, match="Scope"):
+        build_from_launch(
+            LaunchConfig(
+                vehicle="alpha",
+                scene="flat",
+                layers=["bad_gimbal_pod"],
+                runtime={"device": "cpu"},
+            ),
+            extra_components=[_NoopFlightController()],
+            run_dir=tmp_path / "run_bad_gimbal",
+        )

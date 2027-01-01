@@ -1812,7 +1812,8 @@ def required(
     as the render stage the RTX sensors require, for an assembly that builds its own loop.
 
     The assembly hands the loop the first value as its ``links`` and the second among its ``peers``, which the
-    loop stops when the run ends. The examples build through the one builder once #35 lands, and this goes.
+    loop stops when the run ends. This helper supports hand-built :class:`~nexus_uav._src.core.Loop` tests and
+    custom assemblies.
 
     Args:
         vehicle_usd: The vehicle's ``VehicleUsd``, whose file declares the sensors.

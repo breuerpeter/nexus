@@ -489,6 +489,28 @@ def _build_rollout_elements(
                 by_prim.setdefault(effective_prim, []).append(comp)
         return replaced_prim_set
 
+    def _filtered_conns(
+        by_prim: dict[str, list[Any]],
+        replaced_prim_set: set[str],
+    ) -> dict[str, dict[str, list[str]]]:
+        conns: dict[str, dict[str, list[str]]] = {}
+        for p, ins in stage_data.connections.items():
+            if p not in by_prim:
+                continue
+            kept: dict[str, list[str]] = {}
+            for sig, targets in ins.items():
+                if sig == "controls":
+                    continue
+                if has_bus_override and sig in ("bus_voltage", "bus_current"):
+                    continue
+                # Skip authored inputs on a replaced prim when the replacement component doesn't read them.
+                if p in replaced_prim_set and not any(assembly._reads(c, sig) for c in by_prim[p]):
+                    continue
+                kept[sig] = targets
+            if kept:
+                conns[p] = kept
+        return conns
+
     if use_modular:
         mod_entries = [
             (
@@ -523,22 +545,7 @@ def _build_rollout_elements(
                 mod_slots.setdefault(spec.role, []).append(orig_slot)
         by_prim = assembly._by_prim((s.prim, c) for s, c in built)
         replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=mod_slots)
-        conns: dict[str, dict[str, list[str]]] = {}
-        for p, ins in stage_data.connections.items():
-            if p not in by_prim:
-                continue
-            kept: dict[str, list[str]] = {}
-            for sig, targets in ins.items():
-                if sig == "controls":
-                    continue
-                if has_bus_override and sig in ("bus_voltage", "bus_current"):
-                    continue
-                # Skip authored inputs on a replaced prim when the replacement component doesn't read them.
-                if p in replaced_prim_set and not any(assembly._reads(c, sig) for c in by_prim[p]):
-                    continue
-                kept[sig] = targets
-            if kept:
-                conns[p] = kept
+        conns = _filtered_conns(by_prim, replaced_prim_set)
         comp_conns = _resolve_component_inputs(by_prim)
         connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
         links = (
@@ -577,12 +584,15 @@ def _build_rollout_elements(
             orig_slot_by_spec_id[id(s)] for s in drag_specs if orig_slot_by_spec_id and id(s) in orig_slot_by_spec_id
         ]
     }
-    _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=drag_slots)
+    replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=drag_slots)
+    conns = _filtered_conns(by_prim, replaced_prim_set)
     comp_conns = _resolve_component_inputs(by_prim)
     connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
-    links = assembly.same_prim_links(
-        by_prim, None, connected_readers=connected_readers
-    ) + assembly._resolve_component_links(by_prim, comp_conns, physics)
+    links = (
+        assembly.same_prim_links(by_prim, conns, connected_readers=connected_readers)
+        + assembly._resolve_authored_links(by_prim, conns, physics, skip_readers=connected_readers)
+        + assembly._resolve_component_links(by_prim, comp_conns, physics)
+    )
     return (
         cmd_els,
         act_els,
@@ -748,11 +758,9 @@ def rollout_open_loop(
     stage_data = read_stage(vehicle_usd.stage_source(), cache_dir=resolved_cache)
     vehicle_usd.stage = stage_data.stage
     vehicle_usd.stage_data = stage_data
-    unsupported = [
-        f"{spec.prim} ({spec.schema})"
-        for spec in resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
-        if spec.schema not in _SUPPORTED_SCHEMAS
-    ]
+    plan_specs = resolve_components(stage_data, only_roles=frozenset((*assembly.ELEMENT_ROLES, "sensor", "estimator")))
+    elem_specs = [spec for spec in plan_specs if spec.role in assembly.ELEMENT_ROLES]
+    unsupported = [f"{spec.prim} ({spec.schema})" for spec in elem_specs if spec.schema not in _SUPPORTED_SCHEMAS]
     if unsupported:
         raise ValueError(
             "rollout_open_loop supports rotor propulsion, airframe drag, and batteries only; "
@@ -786,16 +794,16 @@ def rollout_open_loop(
     if omega is not None and omega.shape[1] != num_rotors:
         raise ValueError(f"initial.rotor_speeds has {omega.shape[1]} columns, expected {num_rotors} declared rotors")
 
-    elem_specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
     orig_slot_by_spec_id: dict[int, int] = {}
     _role_counts: dict[str, int] = {}
-    for _spec in elem_specs:
+    for _spec in plan_specs:
         _slot = _role_counts.get(_spec.role, 0)
         orig_slot_by_spec_id[id(_spec)] = _slot
         _role_counts[_spec.role] = _slot + 1
-    effective_elem_specs, replaced_extra_prims, replaced_extra_slots = _plan_extra_replacements(
-        elem_specs, extra_components
+    effective_plan_specs, replaced_extra_prims, replaced_extra_slots = _plan_extra_replacements(
+        plan_specs, extra_components
     )
+    effective_elem_specs = [spec for spec in effective_plan_specs if spec.role in assembly.ELEMENT_ROLES]
     all_battery_prims = [s.prim for s in elem_specs if s.schema == "NexusBatteryAPI"]
     surviving_battery_prims = [s.prim for s in effective_elem_specs if s.schema == "NexusBatteryAPI"]
     surviving_set = set(surviving_battery_prims)

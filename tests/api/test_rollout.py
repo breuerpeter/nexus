@@ -1516,3 +1516,81 @@ def test_rollout_open_loop_rejects_guidance_component_before_building_physics(tm
     monkeypatch.setattr(rollout_mod, "NewtonPhysics", _boom_physics)
     with pytest.raises(ValueError, match=r"guidance.*Sim"):
         _roll(usd, init, cmds, components=[_DummyGuidance()])
+
+
+def test_rollout_open_loop_sensor_replacement_receives_usd_prim_seed_and_authored_inputs(tmp_path, monkeypatch) -> None:
+    """Replacing a declared sensor in ``rollout_open_loop`` hands the real prim path, seed, and authored inputs to ``bind``."""
+    from pxr import Sdf, Usd, UsdGeom
+
+    from nexus_uav._src.api import rollout as rollout_mod
+    from nexus_uav._src.core import SeedTree
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.physics.outputs import PoseTwist
+    from nexus_uav._src.usd.reader import StageData, resolve_enclosing_body
+    from nexus_uav._src.vehicle.sensors import BaroSensor, ImuSensor
+
+    usd = _quad_usd(tmp_path, "sensor_replace.usda")
+    stage = Usd.Stage.Open(str(usd))
+    imu_prim = UsdGeom.Sphere.Define(stage, f"{quad.ROOT}/body/Imu").GetPrim()
+    imu_prim.AddAppliedSchema("NexusImuAPI")
+    imu_prim.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(250.0)
+    baro_prim = UsdGeom.Sphere.Define(stage, f"{quad.ROOT}/body/Baro").GetPrim()
+    baro_prim.AddAppliedSchema("NexusBaroAPI")
+    baro_prim.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(50.0)
+    stage.GetRootLayer().Save()
+
+    def _forbid_from_usd(*args, **kwargs):
+        raise AssertionError("rollout_open_loop must not construct USD sensors")
+
+    monkeypatch.setattr(ImuSensor, "from_usd", classmethod(_forbid_from_usd))
+    monkeypatch.setattr(BaroSensor, "from_usd", classmethod(_forbid_from_usd))
+
+    orig_read_stage = rollout_mod.read_stage
+    expected_prim = f"{quad.ROOT}/body/Imu"
+
+    def _read_stage_with_authored_input(source, *, cache_dir=None):
+        sd = orig_read_stage(source, cache_dir=cache_dir)
+        conns = {**sd.connections, expected_prim: {"body": [f"{quad.ROOT}/body"]}}
+        return StageData(stage=sd.stage, declarations=sd.declarations, connections=conns)
+
+    monkeypatch.setattr(rollout_mod, "read_stage", _read_stage_with_authored_input)
+
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.5, dtype=np.float32)
+
+    class _ImuReplacement(Component):
+        role = "sensor"
+        name = "imu"
+
+        def __init__(self) -> None:
+            self.bound_prim: str | None = None
+            self.bound_seed: int = 0
+            self.bound_inputs: dict[str, tuple[str, ...]] = {}
+            self.body_indices: list[int] = []
+            self.body_label: str | None = None
+            self.body = Signal("body", PoseTwist, shape=(1,))
+            self.seen_z: list[float] = []
+
+        def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
+            self.bound_seed = ctx.seed
+            self.bound_inputs = dict(ctx.inputs)
+            assert ctx.prim_path is not None
+            self.body_label, self.body_indices = resolve_enclosing_body(ctx.prim_path, ctx.model.body_label)
+
+        def _read_body(self, _tick) -> None:
+            pose = self.body.read()
+            self.seen_z.append(float(pose.position[2]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("read_imu_body", "host", self._read_body, reads=(self.body,))]
+
+    repl = _ImuReplacement()
+    res = _roll(usd, init, cmds, components=[repl])
+    assert res.position.shape == (1, 6, 3)
+    assert repl.bound_prim == expected_prim
+    assert repl.bound_seed == SeedTree(42).seed_for(expected_prim)
+    assert repl.bound_inputs == {"body": (f"{quad.ROOT}/body",)}
+    assert len(repl.body_indices) == 1 and repl.body_indices[0] >= 0 and repl.body_label == f"{quad.ROOT}/body"
+    assert len(repl.seen_z) == 5 and all(abs(z - 10.0) < 0.5 for z in repl.seen_z)

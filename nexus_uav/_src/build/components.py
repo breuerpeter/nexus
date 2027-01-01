@@ -1,9 +1,11 @@
 """Resolve the components a vehicle Universal Scene Description (USD) file declares through nexus schemas.
 
 Each component class declares its ``role``, which places the component: a sensor under the body it
-rides, and any USD-declared controller, estimator, or guidance on a ``Scope`` under the vehicle's
-root prim. Pure-plant vehicles declare physical hardware only, while controllers, estimators, and
-guidances join the run through presets or ``Sim(components=[...])``.
+rides, a primary controller, estimator, or guidance on a ``Scope`` under the vehicle's root prim,
+and physical auxiliary controllers (``auto_wire_controls = False``, such as ``NexusGimbalControllerAPI``)
+on a ``Scope`` anywhere beneath the vehicle's root prim (including inside a mounted payload). Pure-plant
+vehicles declare physical hardware only, while flight controllers, estimators, and guidances join the run
+through presets or ``Sim(components=[...])``.
 """
 
 from __future__ import annotations
@@ -37,9 +39,10 @@ def scope_specs(
     :func:`~nexus_uav._src.core.components.resolve_components` call avoids re-resolving.
 
     Raises:
-        ValueError: A component of `role` sits off a `Scope` whose parent is the root prim, the file's default
-            prim, or two share one `Scope`, or the vehicle declares no controller; the message names the prim and
-            its schemas and says where a component of `role` sits, or names the root prim.
+        ValueError: A component of `role` sits off a `Scope` whose parent is the root prim (or beneath the root
+            prim for physical auxiliary controllers with ``auto_wire_controls = False``), or two share one `Scope`,
+            or the vehicle declares no controller; the message names the prim and its schemas and says where a
+            component of `role` sits, or names the root prim.
     """
     from pxr import Sdf, UsdGeom
 
@@ -52,8 +55,18 @@ def scope_specs(
     on: dict[str, str] = {}  # the schema of `role` each prim applies
     for spec in role_specs:
         path = Sdf.Path(spec.prim)
-        on_root = default.isEmpty or path.GetParentPath() == default
+        allow_nested = role == "controller" and not getattr(spec.cls, "auto_wire_controls", True)
+        on_root = (
+            default.isEmpty
+            or path.GetParentPath() == default
+            or (allow_nested and path.HasPrefix(default) and path != default)
+        )
         if not (on_root and stage.GetPrimAtPath(path).IsA(UsdGeom.Scope)):
+            if allow_nested:
+                raise ValueError(
+                    f"{spec.prim}: {spec.schema} declares an auxiliary {role}, which sits on a Scope of its own "
+                    f"under the vehicle's root prim {root}; put its Scope under {root}"
+                )
             raise ValueError(
                 f"{spec.prim}: {spec.schema} declares a {role}, and a {role} sits on a Scope of its own whose "
                 f"parent is the vehicle's root prim {root}; put its Scope there"

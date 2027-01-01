@@ -1389,3 +1389,36 @@ def test_cli_invalid_github_cache_filename_exits_cleanly_without_traceback(tmp_p
     assert msg.startswith("nexus: "), msg
     assert "models/quad" in msg
     assert exc.value.__cause__ is None
+
+
+def test_cli_missing_catalog_flag_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """Passing a missing file to ``--catalog`` raises ``CatalogFileNotFoundError`` and exits cleanly."""
+    from nexus_uav._src.config.catalog import Catalog, CatalogError, CatalogFileNotFoundError
+
+    missing = tmp_path / "missing.yaml"
+    with pytest.raises(CatalogFileNotFoundError, match="catalog file not found") as direct_exc:
+        Catalog.from_yaml(missing)
+    assert isinstance(direct_exc.value, (CatalogError, FileNotFoundError))
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(
+            [
+                "run",
+                "--vehicle",
+                "quad",
+                "--scene",
+                "empty",
+                "--preset",
+                "sitl",
+                "--catalog",
+                str(missing),
+                "--device",
+                "cpu",
+            ]
+        )
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "missing.yaml" in msg
+    assert exc.value.__cause__ is None

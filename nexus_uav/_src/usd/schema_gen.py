@@ -650,9 +650,16 @@ def _load_module_from_source(
         except AttributeError as exc:
             raise ValueError(f"module {mod_name!r} has no attribute {attr!r}") from exc
         if isinstance(val, ModuleType):
-            return val, mod_dir, None
+            val_file = getattr(val, "__file__", None)
+            val_dir = pathlib.Path(val_file).resolve().parent if val_file else mod_dir
+            return val, val_dir, None
         wrapper = ModuleType(f"{mod_name}.{attr}")
-        wrapper.SCHEMAS = val  # type: ignore[attr-defined]
+        wrapper.SCHEMAS = (  # type: ignore[attr-defined]
+            [val] if isinstance(val, SchemaSpec) or (isinstance(val, type) and issubclass(val, Schema)) else val
+        )
+        for meta_attr in ("PLUGIN_NAME", "LAYER_DOC", "RETIRED_SCHEMAS", "BUILTIN_SCHEMAS"):
+            if hasattr(mod, meta_attr):
+                setattr(wrapper, meta_attr, getattr(mod, meta_attr))
         return wrapper, mod_dir, None
     return mod, mod_dir, None
 
@@ -735,10 +742,12 @@ def validate_schema_dir(
     expected_props: dict[str, list[str]] = {}
     expected_types: dict[str, dict[str, str]] = {}
     expected_defaults: dict[str, dict[str, list[Any]]] = {}
+    expected_builtins: dict[str, list[str]] = {}
     if schemas is not None:
         specs = _to_specs(schemas)
         expected_ids = [spec.schema_id for spec in specs]
         expected_props = {spec.schema_id: [prop.name for prop in spec.properties] for spec in specs}
+        expected_builtins = {spec.schema_id: list(spec.builtin_schemas) for spec in specs if spec.builtin_schemas}
         for spec in specs:
             prop_types: dict[str, str] = {}
             prop_defaults: dict[str, list[Any]] = {}
@@ -768,6 +777,7 @@ def validate_schema_dir(
         expected_props = json.loads(sys.argv[3])
         expected_types = json.loads(sys.argv[4])
         expected_defaults = json.loads(sys.argv[5])
+        expected_builtins = json.loads(sys.argv[6])
 
         _VEC = {
             "float2": ("float", 2), "float3": ("float", 3), "float4": ("float", 4),
@@ -847,6 +857,30 @@ def validate_schema_dir(
             spec = layer.GetPrimAtPath(f"/{sid}")
             if spec is None:
                 raise SystemExit(f"{sid}: missing class prim in generatedSchema.usda")
+            declared_builtins = list(expected_builtins.get(sid, []))
+            api_op = spec.GetInfo("apiSchemas")
+            if api_op is not None:
+                for items in (
+                    api_op.explicitItems,
+                    api_op.prependedItems,
+                    api_op.appendedItems,
+                    api_op.addedItems,
+                    api_op.orderedItems,
+                ):
+                    for token in items:
+                        name = str(token)
+                        if name not in declared_builtins:
+                            declared_builtins.append(name)
+            applied_schemas = list(defn.GetAppliedAPISchemas())
+            for bname in declared_builtins:
+                if reg.FindAppliedAPIPrimDefinition(bname) is None:
+                    raise SystemExit(
+                        f"{sid}: builtin schema {bname!r} is not a registered OpenUSD applied API schema"
+                    )
+                if bname not in applied_schemas:
+                    raise SystemExit(
+                        f"{sid}: builtin schema {bname!r} did not resolve onto {sid} (resolved: {applied_schemas})"
+                    )
             sid_types = expected_types.get(sid, {})
             sid_defaults = expected_defaults.get(sid, {})
             for prop in spec.properties:
@@ -896,6 +930,7 @@ def validate_schema_dir(
             json.dumps(expected_props),
             json.dumps(expected_types),
             json.dumps(expected_defaults),
+            json.dumps(expected_builtins),
         ],
         check=False,
         capture_output=True,

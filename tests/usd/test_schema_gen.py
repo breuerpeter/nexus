@@ -521,3 +521,51 @@ def test_schema_rejects_non_nexus_namespace_foreign_attr_and_propertyless_schema
     usda_path.write_text(usda_path.read_text(encoding="utf-8").replace("nexus:gain", "acme:gain"), encoding="utf-8")
     with pytest.raises(ValueError, match="defines no 'nexus:' properties"):
         validate_schema_dir(out_dir)
+
+
+def test_schema_gen_rejects_unknown_builtin_schema_and_preserves_existing_files(tmp_path: Path):
+    """Misspelled ``builtin_schemas`` fail OpenUSD validation loudly and leave existing generated files untouched."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class _GoodSiteAPI(Schema):
+        schema_id = "GoodSiteAPI"
+        applies_to = ("Gprim",)
+        builtin_schemas = ("NewtonSiteAPI",)
+        rate: float = Attr(100.0, doc="Sample rate.")
+
+    class _TypoBuiltinAPI(Schema):
+        schema_id = "TypoBuiltinAPI"
+        applies_to = ("Gprim",)
+        builtin_schemas = ("NewtonSietAPI",)
+        rate: float = Attr(100.0, doc="Sample rate.")
+
+    out_dir = tmp_path / "ext_builtin_plug"
+    plug_path, usda_path = generate_schema_files([_GoodSiteAPI], out_dir, plugin_name="ext_builtin_plug", validate=True)
+    orig_plug = plug_path.read_bytes()
+    orig_usda = usda_path.read_bytes()
+
+    with pytest.raises(ValueError, match="NewtonSietAPI"):
+        generate_schema_files([_TypoBuiltinAPI], out_dir, plugin_name="ext_builtin_plug", validate=True)
+    assert plug_path.read_bytes() == orig_plug
+    assert usda_path.read_bytes() == orig_usda
+
+    # Standalone validate_schema_dir (with schemas=None) also rejects misspelled apiSchemas in generatedSchema.usda.
+    usda_path.write_text(
+        usda_path.read_text(encoding="utf-8").replace("NewtonSiteAPI", "NewtonSietAPI"), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="NewtonSietAPI"):
+        validate_schema_dir(out_dir)
+
+
+def test_schema_gen_module_attr_preserves_plugin_metadata_byte_for_byte(tmp_path: Path):
+    """``module:attr`` schema sources preserve ``PLUGIN_NAME``, ``LAYER_DOC``, and ``RETIRED_SCHEMAS``."""
+    dir_mod = tmp_path / "from_mod"
+    dir_attr = tmp_path / "from_attr"
+    mod_plug, mod_usda = generate_schema_files("nexus_uav._src.usd.schemas", dir_mod, validate=False)
+    attr_plug, attr_usda = generate_schema_files("nexus_uav._src.usd.schemas:SCHEMAS", dir_attr, validate=True)
+
+    assert attr_plug.read_bytes() == mod_plug.read_bytes()
+    assert attr_usda.read_bytes() == mod_usda.read_bytes()
+    plug_json = json.loads(attr_plug.read_text(encoding="utf-8"))
+    assert plug_json["Plugins"][0]["Name"] == "nexus"
+    assert "NexusPx4API_1" in plug_json["Plugins"][0]["Info"]["NexusRetiredSchemas"]
