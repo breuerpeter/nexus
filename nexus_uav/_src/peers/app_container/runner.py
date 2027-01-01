@@ -84,7 +84,7 @@ def _layer_dir(raw_path: str | os.PathLike[str] | None, ctx: Any) -> Path | None
 
 
 def _authoring_dir(ctx: Any) -> Path | None:
-    """Return the parent directory of the local Universal Scene Description (USD) file authoring ``nexus:image``, or ``None``."""
+    """Return the local directory outside the asset cache for *ctx*'s vehicle or layer file, or ``None``."""
     stage, prim_path = getattr(ctx, "stage", None), getattr(ctx, "prim_path", None)
     if stage is not None and prim_path:
         prim = stage.GetPrimAtPath(prim_path)
@@ -243,12 +243,12 @@ class AppContainerPeer(ContainerPeer):
 
     Receives live post-proxy sibling ports via :meth:`set_peer_ports` before :meth:`start`, injects
     ``NEXUS_INSTANCE``, ``NEXUS_PORTS_JSON``, ``NEXUS_PORT_<name>``, ``NEXUS_HOST_<name>``, and optional
-    ``NEXUS_OUT_DIR``, and applies Universal Scene Description (USD) ``nexus:env`` overrides last.
-    Wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) normalize to loopback connect hosts (``127.0.0.1`` or
-    ``::1``) in ``NEXUS_HOST_<name>`` while ``NEXUS_PORTS_JSON`` preserves the raw endpoint entries.
-    USD-authored relative ``Dockerfile`` paths anchor to the authoring USD file's directory when on disk
-    outside the asset cache, falling back to the current working directory for catalog-cached assets,
-    anonymous stages, launch pins, or direct construction.
+    ``NEXUS_OUT_DIR``, and applies configured ``env`` overrides (from ``--preset``, ``--peer``, or
+    ``Sim(peers=[AppContainerPeer(...)])``) last. Wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) normalize
+    to loopback connect hosts (``127.0.0.1`` or ``::1``) in ``NEXUS_HOST_<name>`` while ``NEXUS_PORTS_JSON``
+    preserves the raw endpoint entries. Relative ``Dockerfile`` paths supplied through ``--preset``,
+    ``--peer``, launch pins, or direct ``Sim(peers=[AppContainerPeer(...)])`` construction anchor to the
+    current working directory (or an explicit ``image_base_dir``).
 
     Args:
         image: OCI image reference (explicit registry ports in ``1..65535``) or local ``Dockerfile`` directory.
@@ -258,7 +258,7 @@ class AppContainerPeer(ContainerPeer):
         network: Container networking mode; only ``"host"`` works today.
         mount_run_dir: Mount ``<run_dir>/app_container/out`` at ``/nexus/out`` and export ``NEXUS_OUT_DIR``.
         pin: Optional resolved peer pin overriding ``image`` (relative pin paths resolve from the current directory).
-        image_base_dir: Optional directory anchoring relative ``image`` paths authored in USD.
+        image_base_dir: Optional directory anchoring relative ``image`` paths.
         instance: Run instance index claimed for this run.
         log_dir: Run output directory holding ``app_container/console.log`` and optional ``out/``.
         **run: Extra run context values ignored by this peer.

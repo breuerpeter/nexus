@@ -706,6 +706,65 @@ def discover_schemas(
             sys.modules.pop(temp_mod_name, None)
 
 
+def _plug_info_identity(plug_info_path: pathlib.Path) -> tuple[set[str], set[str]]:
+    """Return ``(plugin_names, type_and_schema_ids)`` declared by *plug_info_path*."""
+    try:
+        data = json.loads(plug_info_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set(), set()
+    plugins = data.get("Plugins")
+    if not isinstance(plugins, list):
+        return set(), set()
+    names: set[str] = set()
+    ids: set[str] = set()
+    for plugin in plugins:
+        if not isinstance(plugin, dict):
+            continue
+        pname = plugin.get("Name")
+        if pname:
+            names.add(str(pname))
+        types = (plugin.get("Info") or {}).get("Types") or {}
+        if isinstance(types, dict):
+            for type_name, info in types.items():
+                ids.add(str(type_name))
+                if isinstance(info, dict) and info.get("schemaIdentifier"):
+                    ids.add(str(info["schemaIdentifier"]))
+    return names, ids
+
+
+def _dependency_schema_dirs(target_root: pathlib.Path, target_plug_info: pathlib.Path) -> list[str]:
+    """Return core nexus and installed ``nexus.plugins`` schema directories that don't collide with *target_root*."""
+    from importlib.metadata import entry_points
+
+    from . import PLUGIN_ENTRY_POINT_GROUP, _package_dirs
+
+    target_resolved = target_root.resolve()
+    target_names, target_ids = _plug_info_identity(target_plug_info)
+    core_dir = pathlib.Path(__file__).resolve().parent
+    candidates: list[pathlib.Path] = [core_dir]
+    for entry in entry_points(group=PLUGIN_ENTRY_POINT_GROUP):
+        for location in _package_dirs(entry.module):
+            if (location / "plugInfo.json").is_file():
+                candidates.append(location)
+    dep_dirs: list[str] = []
+    seen: set[pathlib.Path] = {target_resolved}
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        cand_plug = resolved / "plugInfo.json"
+        if not cand_plug.is_file():
+            continue
+        cand_names, cand_ids = _plug_info_identity(cand_plug)
+        if not cand_names and not cand_ids:
+            continue
+        if (cand_names & target_names) or (cand_ids & target_ids):
+            continue
+        dep_dirs.append(str(resolved))
+    return dep_dirs
+
+
 def validate_schema_dir(
     schema_dir: str | pathlib.Path,
     *,
@@ -762,6 +821,8 @@ def validate_schema_dir(
             if prop_defaults:
                 expected_defaults[spec.schema_id] = prop_defaults
 
+    dep_dirs = _dependency_schema_dirs(root, plug_info_path)
+
     script = textwrap.dedent(
         """
         import json, math, struct, sys
@@ -778,6 +839,7 @@ def validate_schema_dir(
         expected_types = json.loads(sys.argv[4])
         expected_defaults = json.loads(sys.argv[5])
         expected_builtins = json.loads(sys.argv[6])
+        dep_dirs = json.loads(sys.argv[7])
 
         _VEC = {
             "float2": ("float", 2), "float3": ("float", 3), "float4": ("float", 4),
@@ -837,7 +899,7 @@ def validate_schema_dir(
         if layer is None:
             raise SystemExit(f"failed to parse {root / 'generatedSchema.usda'}")
 
-        Plug.Registry().RegisterPlugins([str(root)])
+        Plug.Registry().RegisterPlugins([*dep_dirs, str(root)])
         reg = Usd.SchemaRegistry()
         validated = []
         for sid in expected_ids:
@@ -931,6 +993,7 @@ def validate_schema_dir(
             json.dumps(expected_types),
             json.dumps(expected_defaults),
             json.dumps(expected_builtins),
+            json.dumps(dep_dirs),
         ],
         check=False,
         capture_output=True,

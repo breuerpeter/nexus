@@ -6984,3 +6984,91 @@ def test_mounted_physical_gimbal_payload_builds_and_steps_across_distinct_vehicl
             extra_components=[_NoopFlightController()],
             run_dir=tmp_path / "run_bad_gimbal",
         )
+
+
+def test_multi_schema_same_role_prim_replacement_rejected_loudly_in_sim(tmp_path, monkeypatch):
+    """Targeting a prim declaring two force schemas (propeller and drag) fails loudly instead of dropping one."""
+    from pxr import Gf, Sdf, Usd
+
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from tests.vehicle import quad
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    usd_path = quad.author(tmp_path / "rotor_drag.usda", diagonal=True)
+    stage = Usd.Stage.Open(str(usd_path))
+    rotor0 = stage.GetPrimAtPath(f"{quad.ROOT}/rotor_0")
+    rotor0.AddAppliedSchema("NexusDragAPI")
+    rotor0.CreateAttribute("nexus:linearDrag", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.1, 0.1, 0.1))
+    rotor0.CreateAttribute("nexus:dragArea", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.01, 0.01, 0.01))
+    stage.GetRootLayer().Save()
+
+    class _NoopCtrl(Component):
+        role = "controller"
+        name = "noop_ctrl"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act", "host", lambda _t: None, writes=(self.controls,))]
+
+    class _ForceReplacement(Component):
+        role = "force"
+
+        def __init__(self, *, name: str | None = None, prim_path: str | None = None) -> None:
+            self.name = name
+            self.prim_path = prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("custom_force", "host", lambda _t: None)]
+
+    for comp in (
+        _ForceReplacement(name="custom_prop", prim_path=f"{quad.ROOT}/rotor_0"),
+        _ForceReplacement(name="rotor_0"),
+    ):
+        with pytest.raises(ValueError, match=r"ambiguous replacement.*rotor_0.*NexusPropellerAPI.*NexusDragAPI"):
+            with nx.Sim(
+                str(usd_path),
+                scene=sv.SCENE,
+                device="cpu",
+                components=[_NoopCtrl(), comp],
+                run_dir=tmp_path / f"run_{comp.name}",
+            ):
+                pass
+
+
+def test_replacement_matches_effective_prim_leaf_not_usd_name_attr(tmp_path, monkeypatch):
+    """Replacement name matching uses the effective prim leaf name, ignoring unrelated ``name`` schema kwargs."""
+    from nexus_uav._src.build.launch import _plan_extra_replacements
+    from nexus_uav._src.core.components import ComponentSpec
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.vehicle.sensors import ImuSensor
+
+    class _PyImu(Component):
+        role = "sensor"
+        name = "imu"
+
+        def stages(self) -> list[Stage]:
+            return [Stage("py_imu", "host", lambda _t: None)]
+
+    # 1) BackupImu with kwargs={"name": "imu"} beside Imu: replacing "imu" replaces only /Vehicle/body/Imu.
+    spec_imu = ComponentSpec("/Vehicle/body/Imu", "NexusImuAPI", ImuSensor, {"rate": 250.0}, "sensor")
+    spec_backup = ComponentSpec(
+        "/Vehicle/body/BackupImu", "NexusImuAPI", ImuSensor, {"rate": 250.0, "name": "imu"}, "sensor"
+    )
+    py_imu = _PyImu()
+    effective, replaced_prims, replaced_slots = _plan_extra_replacements(
+        [spec_imu, spec_backup], [(py_imu, "sensor", "imu")]
+    )
+    assert [s.prim for s in effective] == ["/Vehicle/body/BackupImu"]
+    assert replaced_prims == {id(py_imu): "/Vehicle/body/Imu"}
+    assert replaced_slots == {id(py_imu): 0}
+
+    # 2) Only BackupImu with kwargs={"name": "imu"}: passing "imu" adds alongside it instead of removing BackupImu.
+    py_imu2 = _PyImu()
+    effective2, replaced_prims2, replaced_slots2 = _plan_extra_replacements([spec_backup], [(py_imu2, "sensor", "imu")])
+    assert [s.prim for s in effective2] == ["/Vehicle/body/BackupImu"]
+    assert replaced_prims2 == {}
+    assert replaced_slots2 == {}

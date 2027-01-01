@@ -1594,3 +1594,38 @@ def test_rollout_open_loop_sensor_replacement_receives_usd_prim_seed_and_authore
     assert repl.bound_inputs == {"body": (f"{quad.ROOT}/body",)}
     assert len(repl.body_indices) == 1 and repl.body_indices[0] >= 0 and repl.body_label == f"{quad.ROOT}/body"
     assert len(repl.seen_z) == 5 and all(abs(z - 10.0) < 0.5 for z in repl.seen_z)
+
+
+def test_rollout_open_loop_rejects_ambiguous_multi_schema_same_role_prim_replacement(tmp_path) -> None:
+    """``rollout_open_loop`` rejects force replacements targeting a rotor declaring both propeller and drag schemas."""
+    from pxr import Gf, Sdf, Usd
+
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "rotor_multi_force.usda")
+    stage = Usd.Stage.Open(str(usd))
+    rotor0 = stage.GetPrimAtPath(f"{quad.ROOT}/rotor_0")
+    rotor0.AddAppliedSchema("NexusDragAPI")
+    rotor0.CreateAttribute("nexus:linearDrag", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.1, 0.1, 0.1))
+    rotor0.CreateAttribute("nexus:dragArea", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.01, 0.01, 0.01))
+    stage.GetRootLayer().Save()
+
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.4, dtype=np.float32)
+
+    class _ForceReplacement(Component):
+        role = "force"
+
+        def __init__(self, *, name: str | None = None, prim_path: str | None = None) -> None:
+            self.name = name
+            self.prim_path = prim_path
+
+        def stages(self) -> list[Stage]:
+            return [Stage("custom_force", "host", lambda _t: None)]
+
+    for comp in (
+        _ForceReplacement(name="custom_prop", prim_path=f"{quad.ROOT}/rotor_0"),
+        _ForceReplacement(name="rotor_0"),
+    ):
+        with pytest.raises(ValueError, match=r"ambiguous replacement.*rotor_0.*NexusPropellerAPI.*NexusDragAPI"):
+            _roll(usd, init, cmds, components=[comp])

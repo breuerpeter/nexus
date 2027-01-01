@@ -427,11 +427,15 @@ def _build_rollout_elements(
             matched_prim: str | None = None
             if planned_prim is None:
                 if isinstance(explicit_prim, str) and explicit_prim in by_prim:
-                    for idx, existing in enumerate(bucket):
-                        if existing in by_prim[explicit_prim]:
-                            replaced_idx = idx
-                            matched_prim = explicit_prim
-                            break
+                    prim_matches = [idx for idx, existing in enumerate(bucket) if existing in by_prim[explicit_prim]]
+                    if len(prim_matches) > 1:
+                        raise ValueError(
+                            f"ambiguous replacement for {role!r} at {explicit_prim!r}: "
+                            f"prim holds {len(prim_matches)} {role!r} components"
+                        )
+                    if len(prim_matches) == 1:
+                        replaced_idx = prim_matches[0]
+                        matched_prim = explicit_prim
                 if replaced_idx is None and comp.name is not None:
                     want = comp.name.lower()
                     name_matches = [

@@ -306,6 +306,25 @@ def _camera_info_entry(advertiser: Advertiser, camera: Camera, *, local_host: st
     }
 
 
+def _parse_cameras(raw: Any) -> tuple[str, ...]:
+    """Check a companion ``cameras`` selector (``None``, non-empty ``str``, or sequence of non-empty ``str``)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        value = raw.strip()
+        if not value:
+            raise ValueError("cameras must be a non-empty string or sequence of non-empty strings, got ''")
+        return (value,)
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        out: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"cameras entries must be non-empty strings, got {item!r} in {raw!r}")
+            out.append(item.strip())
+        return tuple(out)
+    raise ValueError(f"cameras must be a non-empty string, sequence of non-empty strings, or None; got {raw!r}")
+
+
 class Companion:
     """Host MAVLink router, RTSP camera service, and HTTP server on the :class:`~nexus_uav._src.peers.Peer` contract.
 
@@ -346,15 +365,15 @@ class Companion:
     def default_serial_links(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, str]:
         """Return requested serial links for a preset or command-line companion peer."""
         target = dict(attrs or {}).get("autopilot", "px4_sitl")
-        return {LINE: str(target)} if target else {}
+        if target is not None and not isinstance(target, str):
+            raise ValueError(f"autopilot must be a string or None, got {target!r}")
+        target_name = target.strip() if isinstance(target, str) else ""
+        return {LINE: target_name} if target_name else {}
 
     @classmethod
     def default_sensor_inputs(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, tuple[str, ...]]:
         """Return requested sensor inputs (camera prim names/paths) for a preset or command-line companion peer."""
-        raw = dict(attrs or {}).get("cameras", ())
-        if isinstance(raw, str):
-            raw = (raw,)
-        cams = tuple(str(c) for c in (raw or ()))
+        cams = _parse_cameras(dict(attrs or {}).get("cameras"))
         return {SIGNAL: cams} if cams else {}
 
     @classmethod
@@ -412,7 +431,7 @@ class Companion:
         log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
-        cameras: Sequence[str] | str = (),
+        cameras: Sequence[str] | str | None = (),
         autopilot: str | None = "px4_sitl",
         label: str | None = None,
         device: str | None = None,
@@ -430,9 +449,13 @@ class Companion:
             raise ValueError(f"codec must be a string or None, got {codec!r}")
         if advertise_host is not None and not isinstance(advertise_host, str):
             raise ValueError(f"advertise_host must be a string or None, got {advertise_host!r}")
-        self.cameras: tuple[str, ...] = (cameras,) if isinstance(cameras, str) else tuple(str(c) for c in cameras)
-        self.autopilot: str | None = None if autopilot is None else str(autopilot).strip() or None
-        self.label: str | None = None if label is None else (str(label).strip() or None)
+        if autopilot is not None and not isinstance(autopilot, str):
+            raise ValueError(f"autopilot must be a string or None, got {autopilot!r}")
+        if label is not None and not isinstance(label, str):
+            raise ValueError(f"label must be a string or None, got {label!r}")
+        self.cameras: tuple[str, ...] = _parse_cameras(cameras)
+        self.autopilot: str | None = None if autopilot is None else autopilot.strip() or None
+        self.label: str | None = None if label is None else (label.strip() or None)
         self._init_pin = pin
         self._init_device = device
         self._init_serial = dict(serial) if serial is not None else None

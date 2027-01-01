@@ -363,11 +363,22 @@ def _resolve_component_inputs(
             fn = getattr(comp, "component_inputs", None)
             if not callable(fn):
                 continue
-            requests = fn()
+            try:
+                requests = fn()
+            except (ValueError, TypeError) as exc:
+                if prim in preset_prims and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             if not requests:
                 continue
             owner_label = f"component {getattr(comp, 'name', None) or type(comp).__name__!r}"
-            for signal, targets in requests.items():
+            try:
+                items = list(requests.items())
+            except (AttributeError, TypeError) as exc:
+                if prim in preset_prims:
+                    raise CatalogValueError(f"{owner_label} component_inputs() must return a mapping") from exc
+                raise
+            for signal, targets in items:
                 sig_name = str(signal)
                 writers = [
                     (w_prim, w_comp)
@@ -389,7 +400,7 @@ def _resolve_component_inputs(
                             f"{owner_label} on {prim} connects {sig_name!r} to {chosen_prims}: "
                             "a connection on an input of one value names one writer, and a list input takes several"
                         )
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     if prim in preset_prims and not isinstance(exc, CatalogValueError):
                         raise CatalogValueError(str(exc)) from exc
                     raise
@@ -436,10 +447,16 @@ def _plan_extra_replacements(
         comp_label = comp.name or type(comp).__name__
         matched_idx: int | None = None
         if isinstance(explicit_prim, str) and explicit_prim:
-            for idx, spec in enumerate(specs):
-                if spec.role == role and spec.prim == explicit_prim:
-                    matched_idx = idx
-                    break
+            prim_matches = [idx for idx, spec in enumerate(specs) if spec.role == role and spec.prim == explicit_prim]
+            if len(prim_matches) > 1:
+                schemas = ", ".join(specs[i].schema for i in prim_matches)
+                raise ValueError(
+                    f"ambiguous replacement for {role!r} at {explicit_prim!r}: "
+                    f"prim declares multiple {role!r} schemas ({schemas}); "
+                    "split declarations onto distinct prims before replacing one"
+                )
+            if len(prim_matches) == 1:
+                matched_idx = prim_matches[0]
         if matched_idx is None and comp.name is not None:
             want = comp.name.lower()
             matches: list[int] = []
@@ -447,10 +464,18 @@ def _plan_extra_replacements(
                 if spec.role != role:
                     continue
                 leaf = spec.prim.rsplit("/", 1)[-1].lower()
-                kw_name = str(spec.kwargs.get("name", "") or "").lower()
-                if want == leaf or (kw_name and want == kw_name):
+                if want == leaf:
                     matches.append(idx)
             if len(matches) > 1:
+                unique_prims = {specs[i].prim for i in matches}
+                if len(unique_prims) == 1:
+                    prim = next(iter(unique_prims))
+                    schemas = ", ".join(specs[i].schema for i in matches)
+                    raise ValueError(
+                        f"ambiguous replacement for {role!r} component name {comp.name!r} at {prim!r}: "
+                        f"prim declares multiple {role!r} schemas ({schemas}); "
+                        "split declarations onto distinct prims before replacing one"
+                    )
                 prims = ", ".join(specs[i].prim for i in matches)
                 raise ValueError(
                     f"ambiguous replacement for {role!r} component name {comp.name!r}: "
@@ -524,11 +549,15 @@ def _apply_extra_components(
         replaced_prim: str | None = None
         if planned_prim is None:
             if isinstance(explicit_prim, str) and explicit_prim in by_prim:
-                for idx, existing in enumerate(target_list):
-                    if existing in by_prim[explicit_prim]:
-                        replaced_idx = idx
-                        replaced_prim = explicit_prim
-                        break
+                prim_matches = [idx for idx, existing in enumerate(target_list) if existing in by_prim[explicit_prim]]
+                if len(prim_matches) > 1:
+                    raise ValueError(
+                        f"ambiguous replacement for {role!r} at {explicit_prim!r}: "
+                        f"prim holds {len(prim_matches)} {role!r} components"
+                    )
+                if len(prim_matches) == 1:
+                    replaced_idx = prim_matches[0]
+                    replaced_prim = explicit_prim
             if replaced_idx is None and comp.name is not None:
                 want = comp.name.lower()
                 name_matches = [
@@ -1182,17 +1211,17 @@ def build_from_launch(
             # 2. Resolve explicit component inputs, peer serial links, and peer sensor inputs against built components.
             try:
                 links, serial_ends = _serial_links(active_peers)
-            except ValueError as exc:
-                if (effective_preset_disabled or preset_peer_keys or catalog_peer_keys) and not isinstance(
-                    exc, CatalogValueError
-                ):
+            except (ValueError, TypeError) as exc:
+                if (
+                    effective_preset_disabled or preset_peer_keys or catalog_peer_keys or launch_overrides
+                ) and not isinstance(exc, CatalogValueError):
                     raise CatalogValueError(str(exc)) from exc
                 raise
             preset_comp_prims = {prim for prim, _ in preset_controller_keys}
             comp_connections = _resolve_component_inputs(by_prim, preset_prims=preset_comp_prims)
             try:
                 peer_connections, peer_target_connections = _resolve_peer_sensor_inputs(active_peers, by_prim)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 if (preset_spec is not None or catalog_peer_keys or launch_overrides) and not isinstance(
                     exc, CatalogValueError
                 ):
@@ -2612,11 +2641,13 @@ def _make_or_bind_peer(spec: PeerSpec, ctx: BuildContext, *, from_catalog: bool 
         if callable(bind_run):
             try:
                 bound = bind_run(ctx)
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 msg = f"{spec.prim}: {exc}"
                 if from_catalog and not isinstance(exc, CatalogValueError):
                     raise CatalogValueError(msg) from exc
-                raise ValueError(msg) from exc
+                if isinstance(exc, ValueError):
+                    raise ValueError(msg) from exc
+                raise
             return spec.instance if bound is None else bound
         return spec.instance
     return _make_peer(spec.cls, ctx, spec.kwargs, from_catalog=from_catalog)

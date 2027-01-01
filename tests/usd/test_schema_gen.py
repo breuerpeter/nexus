@@ -569,3 +569,28 @@ def test_schema_gen_module_attr_preserves_plugin_metadata_byte_for_byte(tmp_path
     plug_json = json.loads(attr_plug.read_text(encoding="utf-8"))
     assert plug_json["Plugins"][0]["Name"] == "nexus"
     assert "NexusPx4API_1" in plug_json["Plugins"][0]["Info"]["NexusRetiredSchemas"]
+
+
+def test_schema_gen_external_package_resolves_core_nexus_builtin_schema(tmp_path: Path):
+    """External package schemas referencing core nexus schemas in ``builtin_schemas`` pass OpenUSD validation."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class _ResidualAeroExtAPI(Schema):
+        schema_id = "ResidualAeroExtAPI"
+        applies_to = ("Xformable",)
+        builtin_schemas = ("NexusDragAPI",)
+        residual_gain: float = Attr(0.0, doc="Residual aerodynamic gain.")
+
+    class _BadTypoExtAPI(Schema):
+        schema_id = "BadTypoExtAPI"
+        applies_to = ("Xformable",)
+        builtin_schemas = ("NewtonSietAPI",)
+        residual_gain: float = Attr(0.0, doc="Residual aerodynamic gain.")
+
+    out_dir = tmp_path / "ext_aero_plug"
+    plug_path, usda_path = generate_schema_files([_ResidualAeroExtAPI], out_dir, plugin_name="ext_aero", validate=True)
+    assert plug_path.is_file() and usda_path.is_file()
+    assert validate_schema_dir(out_dir) == ["ResidualAeroExtAPI"]
+
+    with pytest.raises(ValueError, match="NewtonSietAPI"):
+        generate_schema_files([_BadTypoExtAPI], tmp_path / "bad_typo_plug", plugin_name="bad_typo", validate=True)

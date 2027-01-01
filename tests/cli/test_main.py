@@ -1422,3 +1422,72 @@ def test_cli_missing_catalog_flag_exits_cleanly_without_traceback(tmp_path, monk
     assert msg.startswith("nexus: "), msg
     assert "missing.yaml" in msg
     assert exc.value.__cause__ is None
+
+
+def test_cli_preset_invalid_companion_cameras_type_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """Non-string ``companion`` ``cameras`` selectors raise ``ValueError`` and exit cleanly without tracebacks."""
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import NexusPlugin
+    from nexus_uav._src.peers.companion.runner import Companion
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    for bad in (True, 123, "", ["cam0", ""], ["cam0", 42]):
+        with pytest.raises(ValueError, match="cameras"):
+            Companion(cameras=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="cameras"):
+            Companion.default_sensor_inputs({"cameras": bad})
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    proj = tmp_path / "proj_bad_companion_cams"
+    proj.mkdir()
+    veh = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  bad_cams:\n"
+        "    controllers: [px4]\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+        "      companion:\n"
+        "        kwargs:\n"
+        "          cameras: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+
+    class _FakePx4EP:
+        name = "fake_px4_cams"
+        value = "fake_px4_cams.plugin:PLUGIN"
+        module = "fake_px4_cams.plugin"
+
+        class dist:
+            name = "fake-px4-cams"
+
+        def load(self):
+            return NexusPlugin(name="fake_px4_cams", peers={"px4_sitl": Px4Fake})
+
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_FakePx4EP()])
+    try:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "run",
+                    "--vehicle",
+                    str(veh),
+                    "--scene",
+                    sv.SCENE,
+                    "--preset",
+                    "bad_cams",
+                    "--device",
+                    "cpu",
+                ]
+            )
+    finally:
+        plugins_mod.clear_plugin_cache()
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "cameras" in msg
+    assert exc.value.__cause__ is None
