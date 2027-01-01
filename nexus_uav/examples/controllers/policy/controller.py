@@ -28,7 +28,7 @@ train↔deploy parity surface. The rate loop needs only the body-frame rate ``ω
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import warp as wp
@@ -79,18 +79,22 @@ class TrainedPolicyController(Component):
         thrust_sign: float = -1.0,
     ):
         self.policy_path = str(policy_path)
+        self._init_goal_w = np.array(goal_w, dtype=np.float64)
+        self._init_policy_period = int(policy_period)
+        self._init_mixer = mixer
+        self._init_ctbr_params = ctbr_params
         # The goal the goal-relative observation reads, an owned, mutable buffer: `np.array`, not asarray.
         # In the loop each exchange copies it from the setpoint, which a guidance writes, `goal_w` until
         # one does.
-        self.goal_w = np.array(goal_w, dtype=np.float64)
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[goal_w])
+        self.goal_w = self._init_goal_w.copy()
+        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[tuple(self._init_goal_w)])
         # The vehicle's estimate, the base body's pose and twist an estimator writes: the observation's source.
         self.estimate = Signal("estimate", PoseTwist, shape=(1,))
         self.action_clip = float(action_clip)
         self.device = device
         self._explicit_body_index = body_index
         self.body_index = 0 if body_index is None else int(body_index)
-        self.policy_period = int(policy_period)
+        self.policy_period = self._init_policy_period
         self._policy_dt = None if policy_dt is None else float(policy_dt)
         self._thrust_to_weight = float(thrust_to_weight)
         self._omega_max = float(omega_max)
@@ -122,12 +126,36 @@ class TrainedPolicyController(Component):
         from nexus_uav._src.vehicle.rotors import single_controller_rotors
         from nexus_uav.examples._lib import CtbrParams, build_rotor_mixer_from_model
 
-        if self._explicit_body_index is None and ctx.physics is not None:
-            self.body_index = int(ctx.physics.base_index)
+        self.goal_w[:] = self._init_goal_w
+        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[tuple(self._init_goal_w)])
+        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        self._prev_action[:] = 0.0
+        self._tick = 0
+        self._mixer = None
+        if self._explicit_body_index is None:
+            self.body_index = int(ctx.physics.base_index) if ctx.physics is not None else 0
+        else:
+            self.body_index = int(self._explicit_body_index)
         if self._policy_dt is not None and ctx.dt > 0:
             self.policy_period = max(1, round(self._policy_dt / ctx.dt))
-        if self._rotor_mixer is not None or ctx.model is None or ctx.stage is None:
+        else:
+            self.policy_period = self._init_policy_period
+
+        if self._init_mixer is not None:
+            self._rotor_mixer = self._init_mixer
+            self._ctbr_params = self._init_ctbr_params
+            width = int(self._init_mixer.nr)
+            self.controls = Signal("controls", wp.float32, shape=(1, width))
+            self._cmd = np.zeros((1, width), dtype=np.float32)
             return
+
+        if ctx.model is None or ctx.stage is None:
+            self._rotor_mixer = None
+            self._ctbr_params = self._init_ctbr_params
+            self.controls = Signal("controls", wp.float32, shape=(1, ACTION_DIM))
+            self._cmd = np.zeros((1, ACTION_DIM), dtype=np.float32)
+            return
+
         declared_rotors = single_controller_rotors(ctx.stage, consumer="TrainedPolicyController")
         robot_mass = float(np.sum(ctx.model.body_mass.numpy()))
         base_idx = ctx.physics.base_index if ctx.physics is not None else self.body_index
@@ -150,6 +178,25 @@ class TrainedPolicyController(Component):
         self.controls = Signal("controls", wp.float32, shape=(1, self._rotor_mixer.nr))
         self._cmd = np.zeros((1, self._rotor_mixer.nr), dtype=np.float32)
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive policy controller settings for ``TestedConfig`` receipts."""
+        cfg: dict[str, Any] = {
+            "policy_path": self.policy_path,
+            "goal_w": [float(x) for x in self._init_goal_w.reshape(-1)],
+            "action_clip": float(self.action_clip),
+            "device": str(self.device),
+            "policy_period": int(self.policy_period),
+            "thrust_to_weight": float(self._thrust_to_weight),
+            "omega_max": float(self._omega_max),
+            "rate_gain": float(self._rate_gain),
+            "thrust_sign": float(self._thrust_sign),
+        }
+        if self._policy_dt is not None:
+            cfg["policy_dt"] = float(self._policy_dt)
+        if self._explicit_body_index is not None:
+            cfg["body_index"] = int(self._explicit_body_index)
+        return cfg
+
     # -- lifecycle ---------------------------------------------------------------
     def connect(self, links) -> None:
         import torch  # lazy: keep obs/actuator import-light and CPU-testable
@@ -166,6 +213,7 @@ class TrainedPolicyController(Component):
 
     def close(self) -> None:
         self._policy = None
+        self._mixer = None
 
     def stages(self):
         """The ``exchange`` host stage: inference runs on the host between replays, over the

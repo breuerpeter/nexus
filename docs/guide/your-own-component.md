@@ -166,9 +166,12 @@ PLUGIN = NexusPlugin(
 ```
 
 `import nexus_uav` registers your package's `plugInfo.json` with OpenUSD without importing heavy runtime
-code, and the [registry](../design/concepts.md#registry) resolves each schema lazily. A script that
-defines a schema class without installing a package can call `register("RangeSensorAPI", RangeSensor)`,
-or pass a scoped `Registry({"RangeSensorAPI": StandIn})` into `Sim(..., registry=...)` in tests.
+code, and the [registry](../design/concepts.md#registry) resolves each schema lazily. Calling
+`register("RangeSensorAPI", RangeSensor)` or passing a scoped `Registry({"RangeSensorAPI": StandIn})`
+into `Sim(..., registry=...)` binds the Python `Component` class for an already-registered schema, for
+example to swap a built-in schema in tests. For a new custom schema outside an installed `NexusPlugin`
+package, register its `plugInfo.json` directory with `pxr.Plug.Registry().RegisterPlugins(...)` before
+opening the stage.
 
 ## Explicit peers and peer fakes
 

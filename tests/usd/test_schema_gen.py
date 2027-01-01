@@ -594,3 +594,68 @@ def test_schema_gen_external_package_resolves_core_nexus_builtin_schema(tmp_path
 
     with pytest.raises(ValueError, match="NewtonSietAPI"):
         generate_schema_files([_BadTypoExtAPI], tmp_path / "bad_typo_plug", plugin_name="bad_typo", validate=True)
+
+
+def test_schema_gen_rejects_plugin_name_and_schema_collisions_with_core_and_installed_plugins(
+    tmp_path: Path, monkeypatch
+):
+    """External schema generation fails loudly on ``Plugin.Name`` or schema collisions with core or other plugins."""
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    import nexus_uav._src.usd as usd_pkg
+    from nexus_uav.sdk import Attr, Schema
+
+    class _AcmeWinchAPI(Schema):
+        schema_id = "AcmeWinchAPI"
+        applies_to = ("Xformable",)
+        max_load: float = Attr(10.0, doc="Maximum winch load.")
+
+    class _CoreDragCollisionAPI(Schema):
+        schema_id = "NexusDragAPI"
+        applies_to = ("Xformable",)
+        gain: float = Attr(1.0, doc="Colliding schema identifier.")
+
+    # 1) External package colliding on core's Plugin.Name ("nexus") fails loudly.
+    hijack_name_dir = tmp_path / "hijack_core_name"
+    with pytest.raises(ValueError, match=r"plugin name collision.*nexus"):
+        generate_schema_files([_AcmeWinchAPI], hijack_name_dir, plugin_name="nexus", validate=True)
+    generate_schema_files([_AcmeWinchAPI], hijack_name_dir, plugin_name="nexus", validate=False)
+    with pytest.raises(ValueError, match=r"plugin name collision.*nexus"):
+        validate_schema_dir(hijack_name_dir)
+
+    # 2) External package redefining an existing core schema identifier ("NexusDragAPI") fails loudly.
+    hijack_schema_dir = tmp_path / "hijack_core_schema"
+    with pytest.raises(ValueError, match=r"collision.*NexusDragAPI"):
+        generate_schema_files([_CoreDragCollisionAPI], hijack_schema_dir, plugin_name="acme_plug", validate=True)
+    generate_schema_files([_CoreDragCollisionAPI], hijack_schema_dir, plugin_name="acme_plug", validate=False)
+    with pytest.raises(ValueError, match=r"collision.*NexusDragAPI"):
+        validate_schema_dir(hijack_schema_dir)
+
+    # 3) Regenerating core nexus_uav/_src/usd itself passes cleanly.
+    generate_schema_files("nexus_uav._src.usd.schemas", PLUGIN_DIR, check=True, validate=True)
+    assert "NexusDragAPI" in validate_schema_dir(PLUGIN_DIR)
+
+    # 4) Colliding with an unrelated installed plugin fails loudly, while regenerating that plugin in place passes.
+    installed_alpha_dir = tmp_path / "installed_alpha"
+    generate_schema_files([_AcmeWinchAPI], installed_alpha_dir, plugin_name="alpha_plug", validate=True)
+
+    fake_ep = SimpleNamespace(module="alpha_pkg.plugin")
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group=None: [fake_ep])
+    monkeypatch.setattr(
+        usd_pkg, "_package_dirs", lambda mod: [installed_alpha_dir] if mod == "alpha_pkg.plugin" else []
+    )
+
+    class _OtherSchemaAPI(Schema):
+        schema_id = "BetaBeaconAPI"
+        applies_to = ("Xformable",)
+        rate: float = Attr(5.0, doc="Beacon rate.")
+
+    with pytest.raises(ValueError, match=r"plugin name collision.*alpha_plug"):
+        generate_schema_files([_OtherSchemaAPI], tmp_path / "beta_name_clash", plugin_name="alpha_plug", validate=True)
+    with pytest.raises(ValueError, match=r"collision.*AcmeWinchAPI"):
+        generate_schema_files([_AcmeWinchAPI], tmp_path / "beta_schema_clash", plugin_name="beta_plug", validate=True)
+
+    # Regenerating installed_alpha_dir in place excludes itself and succeeds cleanly.
+    generate_schema_files([_AcmeWinchAPI], installed_alpha_dir, plugin_name="alpha_plug", validate=True)
+    assert validate_schema_dir(installed_alpha_dir) == ["AcmeWinchAPI"]

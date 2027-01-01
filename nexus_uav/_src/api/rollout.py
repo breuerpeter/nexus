@@ -27,16 +27,23 @@ from nexus_uav._src.config import Catalog, LaunchConfig
 from nexus_uav._src.core import BuildContext, Clock, SeedTree, TickEngine
 from nexus_uav._src.core.components import ComponentSpec, is_peer, resolve_components
 from nexus_uav._src.core.interfaces import TICK_ROLES, Component, Stage, component_role
+from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.usd.reader import StageData, read_stage
-from nexus_uav._src.vehicle.commands.esc import check_esc_throttle_mode
-from nexus_uav._src.vehicle.forces.propellers import check_propeller_coeffs
+from nexus_uav._src.vehicle.actuators.motor import Motor
+from nexus_uav._src.vehicle.commands.esc import Esc, check_esc_throttle_mode
+from nexus_uav._src.vehicle.forces.propellers import Propeller, check_propeller_coeffs
 from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import Rotor, base_body_index, single_controller_rotors, vehicle_rotors
 
 _SUPPORTED_SCHEMAS = frozenset({"NexusEscAPI", "NexusMotorAPI", "NexusPropellerAPI", "NexusDragAPI", "NexusBatteryAPI"})
+_DEFAULT_ROTOR_CLASSES: dict[str, type[Component]] = {
+    "NexusEscAPI": Esc,
+    "NexusMotorAPI": Motor,
+    "NexusPropellerAPI": Propeller,
+}
 _ROTOR_SIGNALS = frozenset({"voltage", "bus_current", "esc", "torque", "current", "thrust", "rpm", "omega"})
 
 
@@ -57,7 +64,7 @@ def _needs_modular_rotors(extra_components: Sequence[tuple[Component, str, str]]
                     return True
                 for tgt in targets:
                     target = str(tgt)
-                    if target == "*" or target in rotor_prims or target.rsplit("/", 1)[-1].lower() in rotor_leaves:
+                    if target in rotor_prims or target.rsplit("/", 1)[-1].lower() in rotor_leaves:
                         return True
     return False
 
@@ -302,12 +309,14 @@ def _build_rollout_elements(
     *,
     specs: list[ComponentSpec],
     use_battery: bool,
-    has_bus_override: bool,
+    commands: np.ndarray,
+    bus_voltage: np.ndarray | None,
     soc_overrides: dict[str, float],
     extra_components: Sequence[tuple[Component, str, str]] = (),
     rollout_ctx: BuildContext | None = None,
     seedtree: SeedTree | None = None,
 ) -> tuple[
+    _TraceController,
     list[Component],
     list[Component],
     list[Component],
@@ -319,7 +328,8 @@ def _build_rollout_elements(
     np.ndarray,
     bool,
 ]:
-    """Build rollout command, actuator, force, and added Python components before link resolution."""
+    """Build rollout controller, command, actuator, force, and added Python components before link resolution."""
+    has_bus_override = bus_voltage is not None
     extra_sensors: list[Component] = []
     extra_estimators: list[Component] = []
     extra_guidances: list[Component] = []
@@ -352,7 +362,17 @@ def _build_rollout_elements(
         assembly._output(comp, "bus_voltage") is not None for comp, _, _ in active_extra
     )
     python_requests_rotor_signal = _needs_modular_rotors(active_extra, declared)
-    use_modular = use_battery or python_supplies_bus_voltage or python_requests_rotor_signal
+    custom_rotor_class = any(
+        s.schema in _DEFAULT_ROTOR_CLASSES and s.cls is not _DEFAULT_ROTOR_CLASSES[s.schema] for s in specs
+    )
+    use_modular = use_battery or python_supplies_bus_voltage or python_requests_rotor_signal or custom_rotor_class
+
+    for r in declared:
+        v_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
+        if any(t != r.body for t in v_targets):
+            raise ValueError(f"{r.body}: rollout_open_loop rejects cross-wired nexus:inputs:voltage ({v_targets})")
+
+    controller = _TraceController(commands, bus_voltage, per_rotor_bus=bool(has_bus_override and use_modular))
 
     def _add_extra(
         cmd_els: list[Component],
@@ -411,6 +431,7 @@ def _build_rollout_elements(
         cmd_els, act_els, force_els = ([c for s, c in built if s.role == role] for role in assembly.ELEMENT_ROLES)
         by_prim = assembly._by_prim((s.prim, c) for s, c in built)
         _add_extra(cmd_els, act_els, force_els, by_prim)
+        by_prim.setdefault("/Python/controller/trace", []).append(controller)
         conns = {
             p: {
                 sig: targets
@@ -429,6 +450,7 @@ def _build_rollout_elements(
             + assembly._resolve_component_links(by_prim, comp_conns, physics)
         )
         return (
+            controller,
             cmd_els,
             act_els,
             force_els,
@@ -442,9 +464,6 @@ def _build_rollout_elements(
         )
 
     for r in declared:
-        v_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
-        if any(t != r.body for t in v_targets):
-            raise ValueError(f"{r.body}: rollout_open_loop rejects cross-wired nexus:inputs:voltage ({v_targets})")
         if not has_bus_override and (bv := stage_data.connections.get(r.body, {}).get("bus_voltage", ())):
             raise ValueError(f"{r.body}: nexus:inputs:bus_voltage targets {bv}, which declares no battery")
     prop = RotorPropulsion(physics.model, declared)
@@ -455,12 +474,14 @@ def _build_rollout_elements(
     force_els = [c for _, c in built_drags]
     by_prim = assembly._by_prim([(s.prim, c) for s, c in built_drags])
     _add_extra(cmd_els, act_els, force_els, by_prim)
+    by_prim.setdefault("/Python/controller/trace", []).append(controller)
     comp_conns = _resolve_component_inputs(by_prim)
     connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
     links = assembly.same_prim_links(
         by_prim, None, connected_readers=connected_readers
     ) + assembly._resolve_component_links(by_prim, comp_conns, physics)
     return (
+        controller,
         cmd_els,
         act_els,
         force_els,
@@ -493,6 +514,7 @@ def rollout_open_loop(
     bus_voltage: float | np.ndarray | None = None,
     initial_soc: float | Mapping[str, float] | None = None,
     components: Sequence[Component] | None = None,
+    registry: Registry | None = None,
 ) -> RolloutResult:
     """Roll ``N >= 1`` initial vehicle states forward under recorded actuator commands with no controller or peers.
 
@@ -536,6 +558,8 @@ def rollout_open_loop(
             entries raise :class:`ValueError`. Rollouts reject ``"controller"`` and ``"guidance"``
             components, plus components declaring ``requires``; use :class:`~nexus_uav.Sim` for
             closed-loop or peer-backed runs.
+        registry: Optional :class:`~nexus_uav.Registry` overriding USD schema bindings (such as a custom
+            ``NexusMotorAPI`` or ``NexusEscAPI`` implementation) for this rollout.
 
     Returns:
         :class:`RolloutResult` holding batch-first ``(N, T + 1, ...)`` trajectories and
@@ -553,6 +577,8 @@ def rollout_open_loop(
         raise ValueError(f"substeps must be an integer >= 1, got {substeps!r}")
     if solver != "mujoco":
         raise ValueError(f"rollout_open_loop supports only solver='mujoco', got {solver!r}")
+    if registry is not None and not isinstance(registry, Registry):
+        raise TypeError(f"rollout_open_loop(registry=): expected a Registry instance, got {type(registry).__name__}")
     extra_components: list[tuple[Component, str, str]] = []
     if components is not None:
         if isinstance(components, (str, bytes)) or not isinstance(components, Sequence):
@@ -626,7 +652,9 @@ def rollout_open_loop(
     vehicle_usd.stage = stage_data.stage
     vehicle_usd.stage_data = stage_data
     all_usd_specs = resolve_components(
-        stage_data, only_roles=frozenset((*assembly.ELEMENT_ROLES, "sensor", "estimator"))
+        stage_data,
+        registry,
+        only_roles=frozenset((*assembly.ELEMENT_ROLES, "sensor", "estimator")),
     )
     elem_specs = [spec for spec in all_usd_specs if spec.role in assembly.ELEMENT_ROLES]
     unsupported = [f"{spec.prim} ({spec.schema})" for spec in elem_specs if spec.schema not in _SUPPORTED_SCHEMAS]
@@ -702,6 +730,7 @@ def rollout_open_loop(
             )
             seedtree = SeedTree(cfg.get("seed", 42))
             (
+                controller,
                 cmd_els,
                 act_els,
                 force_els,
@@ -718,7 +747,8 @@ def rollout_open_loop(
                 declared,
                 specs=elem_specs,
                 use_battery=use_battery,
-                has_bus_override=bus_v is not None,
+                commands=cmd,
+                bus_voltage=bus_v,
                 soc_overrides=soc_overrides,
                 extra_components=extra_components,
                 rollout_ctx=rollout_ctx,
@@ -735,7 +765,6 @@ def rollout_open_loop(
             ]
 
             use_per_rotor_bus = bus_v is not None and used_modular
-            controller = _TraceController(cmd, bus_v, per_rotor_bus=use_per_rotor_bus)
             if use_per_rotor_bus:
                 channel_to_idx = {r.channel: idx for idx, r in enumerate(declared)}
                 prim_to_idx = {r.body: idx for idx, r in enumerate(declared)}

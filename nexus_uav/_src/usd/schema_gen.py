@@ -706,17 +706,18 @@ def discover_schemas(
             sys.modules.pop(temp_mod_name, None)
 
 
-def _plug_info_identity(plug_info_path: pathlib.Path) -> tuple[set[str], set[str]]:
-    """Return ``(plugin_names, type_and_schema_ids)`` declared by *plug_info_path*."""
+def _plug_info_identity(plug_info_path: pathlib.Path) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(plugin_names, type_names, schema_ids)`` declared by *plug_info_path*."""
     try:
         data = json.loads(plug_info_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return set(), set()
+        return set(), set(), set()
     plugins = data.get("Plugins")
     if not isinstance(plugins, list):
-        return set(), set()
+        return set(), set(), set()
     names: set[str] = set()
-    ids: set[str] = set()
+    type_names: set[str] = set()
+    schema_ids: set[str] = set()
     for plugin in plugins:
         if not isinstance(plugin, dict):
             continue
@@ -726,20 +727,28 @@ def _plug_info_identity(plug_info_path: pathlib.Path) -> tuple[set[str], set[str
         types = (plugin.get("Info") or {}).get("Types") or {}
         if isinstance(types, dict):
             for type_name, info in types.items():
-                ids.add(str(type_name))
+                type_names.add(str(type_name))
                 if isinstance(info, dict) and info.get("schemaIdentifier"):
-                    ids.add(str(info["schemaIdentifier"]))
-    return names, ids
+                    schema_ids.add(str(info["schemaIdentifier"]))
+    return names, type_names, schema_ids
 
 
-def _dependency_schema_dirs(target_root: pathlib.Path, target_plug_info: pathlib.Path) -> list[str]:
-    """Return core nexus and installed ``nexus.plugins`` schema directories that don't collide with *target_root*."""
+def _dependency_schema_dirs(
+    target_root: pathlib.Path,
+    target_plug_info: pathlib.Path,
+    *,
+    exclude_dirs: Sequence[str | pathlib.Path] = (),
+) -> list[str]:
+    """Return core nexus and installed ``nexus.plugins`` schema directories, rejecting collisions loudly."""
     from importlib.metadata import entry_points
 
     from . import PLUGIN_ENTRY_POINT_GROUP, _package_dirs
 
     target_resolved = target_root.resolve()
-    target_names, target_ids = _plug_info_identity(target_plug_info)
+    excluded: set[pathlib.Path] = {target_resolved}
+    excluded.update(pathlib.Path(d).resolve() for d in exclude_dirs)
+    target_names, target_types, target_ids = _plug_info_identity(target_plug_info)
+    target_all_ids = target_types | target_ids
     core_dir = pathlib.Path(__file__).resolve().parent
     candidates: list[pathlib.Path] = [core_dir]
     for entry in entry_points(group=PLUGIN_ENTRY_POINT_GROUP):
@@ -747,7 +756,7 @@ def _dependency_schema_dirs(target_root: pathlib.Path, target_plug_info: pathlib
             if (location / "plugInfo.json").is_file():
                 candidates.append(location)
     dep_dirs: list[str] = []
-    seen: set[pathlib.Path] = {target_resolved}
+    seen: set[pathlib.Path] = set(excluded)
     for cand in candidates:
         resolved = cand.resolve()
         if resolved in seen:
@@ -756,11 +765,17 @@ def _dependency_schema_dirs(target_root: pathlib.Path, target_plug_info: pathlib
         cand_plug = resolved / "plugInfo.json"
         if not cand_plug.is_file():
             continue
-        cand_names, cand_ids = _plug_info_identity(cand_plug)
-        if not cand_names and not cand_ids:
+        cand_names, cand_types, cand_ids = _plug_info_identity(cand_plug)
+        if not cand_names and not cand_types and not cand_ids:
             continue
-        if (cand_names & target_names) or (cand_ids & target_ids):
-            continue
+        if overlap := sorted(cand_names & target_names):
+            raise ValueError(f"OpenUSD plugin name collision with {cand_plug}: {', '.join(overlap)}")
+        if overlap := sorted(cand_types & target_types):
+            raise ValueError(f"OpenUSD schema type collision with {cand_plug}: {', '.join(overlap)}")
+        if overlap := sorted(cand_ids & target_ids):
+            raise ValueError(f"OpenUSD schema identifier collision with {cand_plug}: {', '.join(overlap)}")
+        if overlap := sorted((cand_types | cand_ids) & target_all_ids):
+            raise ValueError(f"OpenUSD schema collision with {cand_plug}: {', '.join(overlap)}")
         dep_dirs.append(str(resolved))
     return dep_dirs
 
@@ -769,6 +784,7 @@ def validate_schema_dir(
     schema_dir: str | pathlib.Path,
     *,
     schemas: Sequence[type[Schema] | SchemaSpec] | None = None,
+    exclude_dirs: Sequence[str | pathlib.Path] = (),
 ) -> list[str]:
     """Check ``plugInfo.json`` and ``generatedSchema.usda`` in a fresh OpenUSD child process.
 
@@ -821,7 +837,7 @@ def validate_schema_dir(
             if prop_defaults:
                 expected_defaults[spec.schema_id] = prop_defaults
 
-    dep_dirs = _dependency_schema_dirs(root, plug_info_path)
+    dep_dirs = _dependency_schema_dirs(root, plug_info_path, exclude_dirs=exclude_dirs)
 
     script = textwrap.dedent(
         """
@@ -1049,6 +1065,7 @@ def generate_schema_files(
     plug_path = target_dir / "plugInfo.json"
     usda_path = target_dir / "generatedSchema.usda"
 
+    own_dirs = tuple(d for d in (target_dir, meta.get("module_dir")) if d is not None)
     if check:
         drift: list[str] = []
         for path, expected in ((plug_path, plug_text), (usda_path, usda_text)):
@@ -1061,7 +1078,7 @@ def generate_schema_files(
                 f"generated OpenUSD schema files are out of date ({', '.join(drift)}); run `nexus gen-schema`"
             )
         if validate:
-            validate_schema_dir(target_dir, schemas=specs)
+            validate_schema_dir(target_dir, schemas=specs, exclude_dirs=own_dirs)
     else:
         plug_bytes = plug_text.encode("utf-8")
         usda_bytes = usda_text.encode("utf-8")
@@ -1070,7 +1087,7 @@ def generate_schema_files(
                 staging_dir = pathlib.Path(stage_tmp)
                 (staging_dir / "plugInfo.json").write_bytes(plug_bytes)
                 (staging_dir / "generatedSchema.usda").write_bytes(usda_bytes)
-                validate_schema_dir(staging_dir, schemas=specs)
+                validate_schema_dir(staging_dir, schemas=specs, exclude_dirs=own_dirs)
         target_dir.mkdir(parents=True, exist_ok=True)
         for dest, data in ((plug_path, plug_bytes), (usda_path, usda_bytes)):
             fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{dest.name}.", suffix=".tmp")

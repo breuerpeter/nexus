@@ -124,3 +124,77 @@ def test_the_policy_acts_at_its_training_rate_and_holds_its_action_between(tmp_p
     actions = [float(ctrl.act(np.r_[tick / 100.0, np.zeros(11)]).command[0]) for tick in range(10)]
 
     np.testing.assert_allclose(actions, [0.0] * 5 + [0.1] * 5, atol=1e-6)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_trained_policy_controller_rebinds_across_airframes_and_records_policy_path(tmp_path):
+    """Reusing ``TrainedPolicyController`` rebuilds CTBR mixer across airframes, and receipts record ``policy_path``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav as nx
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+
+    run_a_dir = tmp_path / "run_a"
+    run_b_dir = tmp_path / "run_b"
+    run_a_dir.mkdir()
+    run_b_dir.mkdir()
+    policy_a = _make_stub_policy(run_a_dir)
+    policy_b = _make_stub_policy(run_b_dir)
+
+    ctrl = TrainedPolicyController(policy_path=policy_a, goal_w=(0.0, 0.0, 1.5), policy_dt=0.02)
+
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim1:
+        sim1.start()
+        quad_weight = ctrl._ctbr_params.weight
+        quad_mixer = ctrl._rotor_mixer
+        assert ctrl.policy_period == 5
+        sim1.step()
+        assert ctrl._tick > 0
+        ctrl.policy_period = 99
+        ctrl.goal_w[:] = (9.0, 9.0, 9.0)
+
+    with nx.Sim(
+        "astro_max_base",
+        scene="empty",
+        components=[GroundTruthEstimator(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim2:
+        assert ctrl._rotor_mixer is not quad_mixer
+        assert ctrl._ctbr_params.weight != pytest.approx(quad_weight, rel=0.1)
+        assert ctrl.policy_period == 5
+        assert ctrl._tick == 0
+        np.testing.assert_allclose(ctrl.goal_w, (0.0, 0.0, 1.5))
+        np.testing.assert_allclose(ctrl._prev_action, 0.0)
+        sim2.start()
+        sim2.step()
+
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), TrainedPolicyController(policy_path=policy_a)],
+        device="cpu",
+        log=False,
+    ) as sim_a:
+        decl_a = sim_a._orch.settings["declarations"]
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), TrainedPolicyController(policy_path=policy_b)],
+        device="cpu",
+        log=False,
+    ) as sim_b:
+        decl_b = sim_b._orch.settings["declarations"]
+
+    assert decl_a != decl_b
+    pol_a = next(d for d in decl_a if d.get("schema") == "python:controller")
+    pol_b = next(d for d in decl_b if d.get("schema") == "python:controller")
+    assert pol_a["values"]["policy_path"] == policy_a
+    assert pol_b["values"]["policy_path"] == policy_b

@@ -95,3 +95,104 @@ def test_build_acados_loop_passes_declared_rotor_list_and_hover_spin(tmp_path, m
             assert jqd[dof] == pytest.approx(expected, rel=1e-5)
     finally:
         loop.close()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_acados_nmpc_controller_rebinds_across_runs_and_records_receipt_config(tmp_path, monkeypatch):
+    """Reusing one ``AcadosNMPCController`` rebuilds plant/solver state, re-applies pre-spin, and records tunables."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import numpy as np
+
+    import nexus_uav as nx
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.schema import ReferenceTrajectory
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors, vehicle_rotors
+    from nexus_uav.examples.controllers.acados_nmpc.controller import AcadosNMPCController
+    from tests.vehicle import quad
+
+    class _NullRefGuidance(Component):
+        role = "guidance"
+        name = "null_ref"
+
+        def __init__(self) -> None:
+            self.setpoint = Signal("setpoint", ReferenceTrajectory)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("guide", "host", lambda _t: self.setpoint.write(None), writes=(self.setpoint,))]
+
+    built_solvers: list[dict] = []
+
+    def _stub_solver(self, **kwargs):
+        solver = {"call": len(built_solvers), **kwargs}
+        built_solvers.append(solver)
+        return solver
+
+    monkeypatch.setattr(AcadosNMPCController, "_build_solver", _stub_solver)
+
+    q1 = str(quad.author(tmp_path / "acados_q1.usda"))
+    q2 = str(quad.author(tmp_path / "acados_q2.usda", odd_ct=2 * quad.LIFT_CT))
+    ctrl = AcadosNMPCController(horizon=16, tf=0.8, pre_spin_hover=True)
+
+    with nx.Sim(
+        q1,
+        scene="empty",
+        components=[GroundTruthEstimator(), _NullRefGuidance(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim1:
+        sim1.start()
+        kf1 = ctrl.kf.copy()
+        solver1 = ctrl._solver
+        rotors1 = single_controller_rotors(sim1._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs1 = vehicle_rotors(sim1._orch.physics.model, [r.joint for r in rotors1])[0][0]
+        assert float(np.abs(sim1._orch.physics.state0.joint_qd.numpy()[dofs1]).min()) > 10.0
+        ctrl._step = 11
+        ctrl._first = False
+        ctrl.track_err.append(0.42)
+        ctrl.solve_time_total = 0.25
+
+    with nx.Sim(
+        q2,
+        scene="empty",
+        components=[GroundTruthEstimator(), _NullRefGuidance(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim2:
+        assert ctrl._solver is not solver1
+        assert len(built_solvers) == 2
+        assert not np.allclose(ctrl.kf, kf1)
+        assert ctrl._step == 0 and ctrl._first is True
+        assert ctrl.track_err == [] and ctrl.solve_time_total == 0.0
+        sim2.start()
+        rotors2 = single_controller_rotors(sim2._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs2 = vehicle_rotors(sim2._orch.physics.model, [r.joint for r in rotors2])[0][0]
+        assert float(np.abs(sim2._orch.physics.state0.joint_qd.numpy()[dofs2]).min()) > 10.0
+
+    ctrl_a = AcadosNMPCController(horizon=16, tf=0.8)
+    ctrl_b = AcadosNMPCController(horizon=24, tf=1.2)
+    with nx.Sim(
+        q1,
+        scene="empty",
+        components=[GroundTruthEstimator(), _NullRefGuidance(), ctrl_a],
+        device="cpu",
+        log=False,
+    ) as sim_a:
+        decl_a = sim_a._orch.settings["declarations"]
+    with nx.Sim(
+        q1,
+        scene="empty",
+        components=[GroundTruthEstimator(), _NullRefGuidance(), ctrl_b],
+        device="cpu",
+        log=False,
+    ) as sim_b:
+        decl_b = sim_b._orch.settings["declarations"]
+
+    assert decl_a != decl_b
+    nmpc_a = next(d for d in decl_a if d.get("schema") == "python:controller")
+    nmpc_b = next(d for d in decl_b if d.get("schema") == "python:controller")
+    assert nmpc_a["values"]["horizon"] == 16 and nmpc_a["values"]["tf"] == pytest.approx(0.8)
+    assert nmpc_b["values"]["horizon"] == 24 and nmpc_b["values"]["tf"] == pytest.approx(1.2)

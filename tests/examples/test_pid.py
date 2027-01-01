@@ -95,3 +95,130 @@ def test_law_warp_matches_numpy():
         out = wp.zeros(4, dtype=float)
         wp.launch(pid_law, dim=1, inputs=(obs_wp, g_wp, hover), outputs=(out,))
         np.testing.assert_allclose(out.numpy(), ref, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_pid_controller_rebinds_across_runs_and_records_gains_in_tested_config():
+    """Reusing one ``PidController`` re-applies hover pre-spin, switches airframes cleanly, and records gains."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav as nx
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors, vehicle_rotors
+    from nexus_uav.examples._lib.observation import WarpObservationSensor
+
+    ctrl = PidController(goal_w=(0.0, 0.0, 1.5), pre_spin_hover=True)
+
+    # Run 1: quad.
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[WarpObservationSensor(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim1:
+        sim1.start()
+        quad_weight = ctrl.weight
+        quad_twr = ctrl.thrust_to_weight
+        quad_mixer = ctrl._rotor_mixer
+        rotors1 = single_controller_rotors(sim1._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs1 = vehicle_rotors(sim1._orch.physics.model, [r.joint for r in rotors1])[0][0]
+        assert float(np.abs(sim1._orch.physics.state0.joint_qd.numpy()[dofs1]).min()) > 10.0
+        ctrl.goal_w[:] = (9.0, 9.0, 9.0)
+        sim1.step()
+
+    # Run 2: same controller reused on quad still re-applies hover pre-spin and resets goal_w.
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[WarpObservationSensor(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim2:
+        sim2.start()
+        np.testing.assert_allclose(ctrl.goal_w, (0.0, 0.0, 1.5))
+        rotors2 = single_controller_rotors(sim2._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs2 = vehicle_rotors(sim2._orch.physics.model, [r.joint for r in rotors2])[0][0]
+        assert float(np.abs(sim2._orch.physics.state0.joint_qd.numpy()[dofs2]).min()) > 10.0
+        sim2.step()
+
+    # Run 3: same controller reused on astro_max_base rebuilds mixer, weight, T/W, and pre-spin.
+    with nx.Sim(
+        "astro_max_base",
+        scene="empty",
+        components=[WarpObservationSensor(), ctrl],
+        device="cpu",
+        log=False,
+    ) as sim3:
+        sim3.start()
+        assert ctrl._rotor_mixer is not quad_mixer
+        assert ctrl.weight != pytest.approx(quad_weight, rel=0.1)
+        assert ctrl.thrust_to_weight != pytest.approx(quad_twr, rel=0.05)
+        rotors3 = single_controller_rotors(sim3._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs3 = vehicle_rotors(sim3._orch.physics.model, [r.joint for r in rotors3])[0][0]
+        assert float(np.abs(sim3._orch.physics.state0.joint_qd.numpy()[dofs3]).min()) > 10.0
+        sim3.step()
+
+    # TestedConfig distinguishes two runs differing only in PID gains.
+    ctrl_a = PidController(gains=DEFAULT_GAINS)
+    ctrl_b = PidController(gains=DEFAULT_GAINS * 1.25)
+    with nx.Sim("quad", scene="empty", components=[WarpObservationSensor(), ctrl_a], device="cpu", log=False) as sim_a:
+        decl_a = sim_a._orch.settings["declarations"]
+    with nx.Sim("quad", scene="empty", components=[WarpObservationSensor(), ctrl_b], device="cpu", log=False) as sim_b:
+        decl_b = sim_b._orch.settings["declarations"]
+
+    assert decl_a != decl_b
+    pid_a = next(d for d in decl_a if d.get("schema") == "python:controller")
+    pid_b = next(d for d in decl_b if d.get("schema") == "python:controller")
+    assert pid_a["values"]["gains"] != pid_b["values"]["gains"]
+    assert pid_a["values"]["moment_scale"] == pytest.approx(0.01)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_sampling_mpc_controller_rebinds_across_runs_and_records_receipt_config(tmp_path):
+    """Reusing one ``SamplingMPCController`` rebuilds its planner model and pre-spin, and receipts record settings."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import nexus_uav as nx
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors, vehicle_rotors
+    from nexus_uav.examples.controllers.sampling_mpc.controller import SamplingMPCController
+    from tests.vehicle import quad
+
+    ctrl = SamplingMPCController(num_rollouts=2, control_points=2, point_step=2, optim_steps=1, pre_spin_hover=True)
+    q1 = str(quad.author(tmp_path / "mpc_q1.usda"))
+    q2 = str(quad.author(tmp_path / "mpc_q2.usda", odd_ct=2 * quad.LIFT_CT))
+
+    with nx.Sim(q1, scene="empty", components=[GroundTruthEstimator(), ctrl], device="cpu", log=False) as sim1:
+        sim1.start()
+        model1 = ctrl.model
+        hover1 = ctrl.hover.copy()
+        ctrl._k = 3
+        ctrl._step = 9
+        rotors1 = single_controller_rotors(sim1._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs1 = vehicle_rotors(sim1._orch.physics.model, [r.joint for r in rotors1])[0][0]
+        assert float(np.abs(sim1._orch.physics.state0.joint_qd.numpy()[dofs1]).min()) > 10.0
+
+    with nx.Sim(q2, scene="empty", components=[GroundTruthEstimator(), ctrl], device="cpu", log=False) as sim2:
+        assert ctrl.model is not model1
+        assert not np.allclose(ctrl.hover, hover1)
+        assert ctrl._k == 0 and ctrl._step == 0
+        sim2.start()
+        rotors2 = single_controller_rotors(sim2._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        dofs2 = vehicle_rotors(sim2._orch.physics.model, [r.joint for r in rotors2])[0][0]
+        assert float(np.abs(sim2._orch.physics.state0.joint_qd.numpy()[dofs2]).min()) > 10.0
+
+    ctrl_a = SamplingMPCController(num_rollouts=2, control_points=2, point_step=2, optim_steps=1)
+    ctrl_b = SamplingMPCController(num_rollouts=2, control_points=3, point_step=2, optim_steps=2)
+    with nx.Sim(q1, scene="empty", components=[GroundTruthEstimator(), ctrl_a], device="cpu", log=False) as sim_a:
+        decl_a = sim_a._orch.settings["declarations"]
+    with nx.Sim(q1, scene="empty", components=[GroundTruthEstimator(), ctrl_b], device="cpu", log=False) as sim_b:
+        decl_b = sim_b._orch.settings["declarations"]
+    assert decl_a != decl_b
+    mpc_a = next(d for d in decl_a if d.get("schema") == "python:controller")
+    mpc_b = next(d for d in decl_b if d.get("schema") == "python:controller")
+    assert mpc_a["values"]["horizon"] == 4
+    assert mpc_b["values"]["horizon"] == 6
+    assert mpc_a["values"]["optim_steps"] == 1
+    assert mpc_b["values"]["optim_steps"] == 2

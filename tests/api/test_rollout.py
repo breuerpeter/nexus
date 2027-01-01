@@ -1234,3 +1234,146 @@ def test_rollout_open_loop_rejects_guidance_component_before_building_physics(tm
     monkeypatch.setattr(rollout_mod, "NewtonPhysics", _boom_physics)
     with pytest.raises(ValueError, match=r"guidance.*Sim"):
         _roll(usd, init, cmds, components=[_DummyGuidance()])
+
+
+def test_rollout_open_loop_custom_rotor_class_uses_modular_propulsion_with_or_without_probe(
+    tmp_path, monkeypatch
+) -> None:
+    """Overriding ``NexusMotorAPI`` selects modular propulsion unconditionally so probes never alter dynamics."""
+    from nexus_uav._src.core import registry as reg_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.actuators.motor import Motor
+
+    class _HighResistanceMotor(Motor):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            scaled = {**attrs, "resistance": float(attrs.get("resistance", 0.1)) * 5.0}
+            return super().from_usd(ctx, scaled)
+
+    class _VoltageProbe(Component):
+        role = "sensor"
+        name = "volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def stages(self) -> list[Stage]:
+            return [Stage("probe", "host", lambda _t: None, reads=(self.voltage,))]
+
+    usd = _quad_usd(tmp_path, "custom_motor_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((30, 4), 0.7, dtype=np.float32)
+
+    default_res = _roll(usd, init, cmds)
+    custom_no_probe = _roll(usd, init, cmds, registry=Registry({"NexusMotorAPI": _HighResistanceMotor}))
+    custom_with_probe = _roll(
+        usd,
+        init,
+        cmds,
+        registry=Registry({"NexusMotorAPI": _HighResistanceMotor}),
+        components=[_VoltageProbe()],
+    )
+
+    # Custom motor must actually run (higher resistance => noticeably slower rotor spin than default fused propulsion).
+    assert float(default_res.rotor_speeds[0, -1].mean()) > float(custom_no_probe.rotor_speeds[0, -1].mean()) + 25.0
+    # Adding a passive voltage probe must not change simulated dynamics.
+    np.testing.assert_allclose(custom_no_probe.rotor_speeds, custom_with_probe.rotor_speeds, atol=1e-4)
+    np.testing.assert_allclose(custom_no_probe.position, custom_with_probe.position, atol=1e-5)
+
+    # Process-level register() override selects modular propulsion identically too.
+    monkeypatch.setitem(reg_mod._CUSTOM_ENTRIES, "NexusMotorAPI", _HighResistanceMotor)
+    registered_res = _roll(usd, init, cmds)
+    np.testing.assert_allclose(registered_res.rotor_speeds, custom_no_probe.rotor_speeds, atol=1e-4)
+    np.testing.assert_allclose(registered_res.position, custom_no_probe.position, atol=1e-5)
+
+
+def test_rollout_open_loop_rejects_cross_wired_voltage_even_with_voltage_probe(tmp_path) -> None:
+    """Cross-wired ``nexus:inputs:voltage`` fails loudly even when a passive voltage probe triggers modular mode."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    class _VoltageProbe(Component):
+        role = "sensor"
+        name = "volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def stages(self) -> list[Stage]:
+            return [Stage("probe", "host", lambda _t: None, reads=(self.voltage,))]
+
+    usd = _quad_usd(
+        tmp_path,
+        "cross_wired_with_probe.usda",
+        edit=lambda s: s.GetPrimAtPath(f"{quad.ROOT}/rotor_1")
+        .CreateRelationship("nexus:inputs:voltage")
+        .SetTargets([f"{quad.ROOT}/rotor_0"]),
+    )
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+
+    with pytest.raises(ValueError, match="cross-wired nexus:inputs:voltage"):
+        _roll(usd, init, cmds, components=[_VoltageProbe()])
+
+
+def test_rollout_open_loop_sensor_receives_trace_controls_on_fused_and_modular_paths(tmp_path) -> None:
+    """A Python sensor requesting ``controls`` via ``component_inputs`` resolves ``_TraceController`` on both paths."""
+    from nexus_uav._src.api.rollout import _needs_modular_rotors
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.usd.reader import read_stage
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors
+
+    class _ControlsProbe(Component):
+        role = "sensor"
+        name = "controls_probe"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+            self.seen: list[np.ndarray] = []
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"controls": ("*",)}
+
+        def _sense(self, _tick) -> None:
+            self.seen.append(np.asarray(self.controls.read(), dtype=np.float32).reshape(4).copy())
+
+        def stages(self) -> list[Stage]:
+            return [Stage("controls_probe", "host", self._sense, reads=(self.controls,))]
+
+    init = _state([[0, 0, 10]])
+    cmds = np.array(
+        [
+            [0.20, 0.30, 0.40, 0.50],
+            [0.25, 0.35, 0.45, 0.55],
+            [0.30, 0.40, 0.50, 0.60],
+            [0.35, 0.45, 0.55, 0.65],
+            [0.40, 0.50, 0.60, 0.70],
+        ],
+        dtype=np.float32,
+    )
+
+    # 1) Battery-free vehicle (fused path).
+    usd_fused = _quad_usd(tmp_path, "controls_probe_fused.usda")
+    probe_fused = _ControlsProbe()
+    declared_fused = single_controller_rotors(read_stage(usd_fused), consumer="test")
+    assert not _needs_modular_rotors([(probe_fused, "sensor", "controls_probe")], declared_fused)
+    _roll(usd_fused, init, cmds, components=[probe_fused])
+    assert len(probe_fused.seen) == len(cmds)
+    np.testing.assert_allclose(np.stack(probe_fused.seen, axis=0), cmds, atol=1e-6)
+
+    # 2) Battery-backed vehicle (modular path).
+    bat = {"name": "Battery", "capacity": 1.0, "resistance": 0.05, "initial_charge": 0.8}
+    usd_mod = _quad_usd(tmp_path, "controls_probe_mod.usda", batteries=[bat])
+    probe_mod = _ControlsProbe()
+    _roll(usd_mod, init, cmds, components=[probe_mod])
+    assert len(probe_mod.seen) == len(cmds)
+    np.testing.assert_allclose(np.stack(probe_mod.seen, axis=0), cmds, atol=1e-6)
