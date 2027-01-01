@@ -286,7 +286,13 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
                 "(HTTP 404; verify repository, tag, and token access)"
             ) from exc
         raise AssetError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, http.client.HTTPException, json.JSONDecodeError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        OSError,
+    ) as exc:
         raise AssetError(f"fetching {url} failed: {exc}") from exc
 
     assets = release.get("assets") if isinstance(release, dict) else None

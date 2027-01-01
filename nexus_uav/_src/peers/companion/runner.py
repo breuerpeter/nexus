@@ -75,11 +75,11 @@ from .media import burn_clock
 NAME = "companion"
 """Peer folder name, pin key under ``pins:``, and environment variable token."""
 LINE = "autopilot"
-"""Serial line name declared by ``nexus:serial:autopilot`` toward the flight controller."""
+"""Serial line name requested toward the flight controller via ``default_serial_links`` / ``peer_serial_links``."""
 BAUD = 921600
 """Baud rate passed to ``mavp2p`` for the serial endpoint (ignored by pseudo-terminals)."""
 SIGNAL = "camera"
-"""Input signal name declared by ``nexus:inputs:camera`` for streamed cameras."""
+"""Input signal name requested for streamed cameras via ``default_sensor_inputs`` / ``peer_sensor_inputs``."""
 HOST = "0.0.0.0"
 """Bind address for the Ground Control Station (GCS), RTSP, and HTTP servers on all interfaces."""
 PUSH_HOST = "127.0.0.1"
@@ -330,8 +330,8 @@ class Companion:
         ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``max_captures`` is negative.
         RunError: ``advertise_host`` (or ``NEXUS_COMPANION_HOST``) leaves no room in the MAVLink URI field, the
             selected ``codec`` (or ``NEXUS_COMPANION_ENCODER``) isn't supported, ``NEXUS_COMPANION_CLOCK`` is
-            invalid, or the vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from
-            ``PATH`` or can't encode with the selected codec.
+            invalid, or cameras wired via ``cameras=`` (presets, ``--peer``, or ``Sim(peers=[...])``) need
+            ``ffmpeg``, which is missing from ``PATH`` or can't encode with the selected codec.
     """
 
     name = NAME

@@ -6300,3 +6300,209 @@ def test_custom_controller_with_instance_and_target_system_does_not_conflict_wit
         assert sim.step() is True
         assert fake_peer.instance == 0
         assert ctrl.instance == 5
+
+
+def test_receipt_redacts_camelcase_secret_keys_in_vehicle_metadata(tmp_path, monkeypatch):
+    """Mixed-case secret keys such as ``privateKey`` and ``accessKey`` stay out of ``TestedConfig``."""
+    import json
+
+    from nexus_uav._src.config.receipt import is_sensitive_key, redact_sensitive_value, sanitize_receipt_value
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    for key in ("privateKey", "accessKey", "apiKey", "APIKey", "clientSecret", "authToken", "bearerToken"):
+        assert is_sensitive_key(key), f"expected sensitive: {key}"
+    for key in ("safeMode", "cameraName", "maxCaptures", "batteryRate", "geodeticOrigin"):
+        assert not is_sensitive_key(key), f"unexpected sensitive: {key}"
+
+    nested = {
+        "telemetry": {
+            "privateKey": "pk_secret_value",
+            "accessKey": "ak_secret_value",
+            "apiKey": "api_secret_value",
+            "safeMode": "nominal",
+        }
+    }
+    assert sanitize_receipt_value(nested) == {"telemetry": {"safeMode": "nominal"}}
+    assert redact_sensitive_value(nested) == {
+        "telemetry": {
+            "accessKey": "<redacted>",
+            "apiKey": "<redacted>",
+            "privateKey": "<redacted>",
+            "safeMode": "nominal",
+        }
+    }
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "camel_meta_quad.usda"))
+    cat = tmp_path / "catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  camel_quad:\n"
+        f"    usd: {{ path: {veh} }}\n"
+        "    metadata:\n"
+        "      telemetry:\n"
+        "        privateKey: pk_secret_val\n"
+        "        accessKey: ak_secret_val\n"
+        "        safeMode: ok\n",
+        encoding="utf-8",
+    )
+    with nx.Sim(
+        "camel_quad",
+        scene=sv.SCENE,
+        device="cpu",
+        catalog=str(cat),
+        components=[sv.Controller()],
+        run_dir=tmp_path / "r_camel_meta",
+    ) as sim:
+        assert sim._orch is not None
+        receipt_json = json.dumps(sim._orch.settings)
+        assert "pk_secret_val" not in receipt_json
+        assert "ak_secret_val" not in receipt_json
+        assert sim._orch.settings["vehicle_metadata"] == {"telemetry": {"safeMode": "ok"}}
+
+
+def test_reused_px4_controller_resets_battery_and_freshness_state_across_runs():
+    """Reusing one ``Px4MavlinkController`` from a 60 s run into a 30 s run still emits battery packets."""
+    import socket
+
+    import numpy as np
+    import warp as wp
+
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.core.schema import SimTime
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    rx.settimeout(0.5)
+    rx_port = rx.getsockname()[1]
+    try:
+        ctrl = Px4MavlinkController(battery_rate=1.0, battery_host="127.0.0.1", battery_port=rx_port)
+        volts = wp.array([22.2], dtype=wp.float32, device="cpu")
+        cur = wp.array([10.0], dtype=wp.float32, device="cpu")
+        soc = wp.array([0.85], dtype=wp.float32, device="cpu")
+        mah = wp.array([500.0], dtype=wp.float32, device="cpu")
+        writer = object()
+        ctrl.bus_voltage.writers = [writer]
+        ctrl.bus_voltage.buffer = [volts]
+        ctrl.pack_current.writers = [writer]
+        ctrl.pack_current.buffer = [cur]
+        ctrl.state_of_charge.writers = [writer]
+        ctrl.state_of_charge.buffer = [soc]
+        ctrl.discharged_mah.writers = [writer]
+        ctrl.discharged_mah.buffer = [mah]
+
+        # Run 1 advances to 60 s, populating battery decimation, sensor freshness, and pending queues.
+        ctrl.bind(BuildContext(run_instance=0))
+        ctrl._bat_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        from pymavlink import mavutil
+
+        ctrl._bat_mav = mavutil.mavlink.MAVLink(None, srcSystem=1, srcComponent=mavutil.mavlink.MAV_COMP_ID_BATTERY)
+        batch1 = ctrl._battery_packets(SimTime(time_ns=0, step_index=0), "ctrl")
+        assert batch1 is not None
+        ctrl._bat_start = 0
+        ctrl._bat_sent = 61
+        ctrl._bat_cells[0] = 6
+        ctrl._sent["imu"] = 60.0
+        ctrl._range_sent[0] = 60.0
+        ctrl._esc_sent[0] = 60.0
+        ctrl._obs_sent[("lidar", 0)] = 60.0
+        ctrl._esc_counter = 99
+        ctrl._prev_t = 60.0
+        ctrl._prev_vel = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+        ctrl.close()
+
+        # Run 2 binds cleanly and ticks at 0 s..30 s (well below run 1's 60 s timestamp).
+        ctrl.bind(BuildContext(run_instance=0))
+        assert ctrl._bat_start is None and ctrl._bat_sent == 0 and ctrl._bat_cells == {}
+        assert ctrl._range_sent == {} and ctrl._esc_sent == {} and ctrl._obs_sent == {} and ctrl._esc_counter == 0
+        assert ctrl._prev_t is None and ctrl._prev_vel is None
+        ctrl._bat_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ctrl._bat_mav = mavutil.mavlink.MAVLink(None, srcSystem=1, srcComponent=mavutil.mavlink.MAV_COMP_ID_BATTERY)
+        sent_count = 0
+        for sec in (0, 1, 15, 30):
+            batch = ctrl._battery_packets(SimTime(time_ns=sec * 1_000_000_000, step_index=sec), "ctrl")
+            assert batch is not None
+            packets, cells = batch
+            if ctrl._bat_start is None:
+                ctrl._bat_start = sec * 1_000_000_000
+            ctrl._bat_sent += 1
+            ctrl._bat_cells.update(cells)
+            for pkt in packets:
+                ctrl._bat_sock.sendto(pkt, ("127.0.0.1", rx_port))
+            data, _ = rx.recvfrom(512)
+            assert data
+            sent_count += 1
+        assert sent_count == 4
+        ctrl.close()
+    finally:
+        rx.close()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_replacing_first_battery_preserves_role_bucket_order_and_mavlink_battery_ids(tmp_path, monkeypatch):
+    """Replacing ``BatteryA`` in ``[BatteryA, BatteryB]`` keeps ``[BatteryA', BatteryB]`` order for MAVLink IDs."""
+    import numpy as np
+    import warp as wp
+    from pxr import Gf, Sdf, Usd, UsdGeom
+
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = quad_author.author(tmp_path / "dual_bat_order.usda")
+    st = Usd.Stage.Open(str(veh))
+    for name, ocv, rotor_ids in (("BatteryA", 22.0, (0, 1)), ("BatteryB", 25.0, (2, 3))):
+        bat_path = f"{quad_author.BODY_PATH}/{name}"
+        bat = UsdGeom.Scope.Define(st, bat_path).GetPrim()
+        bat.ApplyAPI("NexusBatteryAPI")
+        bat.GetAttribute("nexus:capacity").Set(5.0)
+        bat.GetAttribute("nexus:internalResistance").Set(0.02)
+        bat.GetAttribute("nexus:ocvCurve").Set([Gf.Vec2f(0.0, ocv), Gf.Vec2f(1.0, ocv)])
+        bat.GetAttribute("nexus:initialCharge").Set(1.0)
+        rps = [Sdf.Path(f"{quad_author.BODY_PATH}/rotor_{k}") for k in rotor_ids]
+        bat.GetRelationship("nexus:inputs:bus_current").SetTargets(rps)
+        for rp in rps:
+            st.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path(bat_path)])
+    st.GetRootLayer().Save()
+
+    class _PyBatteryA(Component):
+        role = "command"
+        name = "BatteryA"
+
+        def __init__(self, volts: float) -> None:
+            self._volts = float(volts)
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat_a", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    ctrl = Px4MavlinkController()
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[ctrl, _PyBatteryA(18.0)],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_dual_bat_order",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert sim._orch is not None
+        bat_cmds = [c for c in sim._orch.engine.commands if c.name in ("BatteryA", "batterya", "batteryb", "BatteryB")]
+        assert [c.name.lower() for c in bat_cmds] == ["batterya", "batteryb"]
+        # MAVLink battery ID 0 is the replaced BatteryA (18 V), and ID 1 remains BatteryB (25 V).
+        wired_volts = [float(np.asarray(buf).reshape(-1)[0]) for buf in ctrl.bus_voltage.read()]
+        assert len(wired_volts) == 2
+        assert abs(wired_volts[0] - 18.0) < 0.2
+        assert abs(wired_volts[1] - 25.0) < 0.2

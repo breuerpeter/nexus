@@ -83,6 +83,18 @@ def _check_usd_identifier(value: str, *, kind: str, owner: str = "") -> str:
     return value
 
 
+def _check_identifier_sequence(raw: Any, *, field: str, owner: str) -> tuple[str, ...]:
+    """Check that sequence metadata isn't a bare string and holds valid OpenUSD identifiers."""
+    if isinstance(raw, str):
+        raise TypeError(
+            f"{owner}: {field} must be a sequence of OpenUSD identifiers, not str {raw!r} "
+            f"(for one entry write ({raw!r},))"
+        )
+    if isinstance(raw, bytes) or not isinstance(raw, Sequence):
+        raise TypeError(f"{owner}: {field} must be a sequence of OpenUSD identifiers, got {type(raw).__name__}")
+    return tuple(_check_usd_identifier(item, kind=field, owner=owner) for item in raw)
+
+
 def _check_usd_property_name(value: str, *, owner: str = "") -> str:
     """Validate a colon-namespaced OpenUSD attribute or relationship identifier."""
     prefix = f"{owner}: " if owner else ""
@@ -279,8 +291,12 @@ class Schema:
                 f"{cls.__name__}: nexus supports 'singleApplyAPI' schemas only, got {schema_kind!r}; "
                 "mount separate instances on separate child prims or Scopes"
             )
-        applies_to = tuple(cls.__dict__.get("applies_to", ()))
-        builtin_schemas = tuple(cls.__dict__.get("builtin_schemas", ()))
+        applies_to = _check_identifier_sequence(
+            cls.__dict__.get("applies_to", ()), field="applies_to", owner=cls.__name__
+        )
+        builtin_schemas = _check_identifier_sequence(
+            cls.__dict__.get("builtin_schemas", ()), field="builtin_schemas", owner=cls.__name__
+        )
         namespace = cls.__dict__.get("namespace", cls.namespace)
         raw_doc = cls.__dict__.get("doc")
         if raw_doc is None:
@@ -482,7 +498,8 @@ def render_plug_info(
 
     info: dict[str, Any] = {}
     if retired_schemas:
-        info["NexusRetiredSchemas"] = list(retired_schemas)
+        checked_retired = _check_identifier_sequence(retired_schemas, field="retired_schemas", owner=plugin_name)
+        info["NexusRetiredSchemas"] = list(checked_retired)
     info["Types"] = types
 
     payload = {
@@ -588,7 +605,10 @@ def _load_module_from_source(
     mod_file = getattr(mod, "__file__", None)
     mod_dir = pathlib.Path(mod_file).resolve().parent if mod_file else None
     if attr:
-        val = getattr(mod, attr)
+        try:
+            val = getattr(mod, attr)
+        except AttributeError as exc:
+            raise ValueError(f"module {mod_name!r} has no attribute {attr!r}") from exc
         if isinstance(val, ModuleType):
             return val, mod_dir, None
         wrapper = ModuleType(f"{mod_name}.{attr}")

@@ -1335,3 +1335,96 @@ def test_rollout_open_loop_component_inputs_on_rotor_prim_keeps_motor_wired_to_o
     # The probe received rotor 1's high voltage (~0.9 * bus) instead of rotor 0's low voltage (~0.1 * bus).
     assert len(seen_voltages) == 25
     assert all(v > 10.0 for v in seen_voltages)
+
+
+def test_rollout_open_loop_bus_voltage_wires_replacement_esc_without_channel_attribute(tmp_path) -> None:
+    """Replacing ``rotor_0``'s ESC with a component exposing no ``.channel`` still receives ``bus_voltage=``."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "esc_no_channel_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((6, 4), 0.5, dtype=np.float32)
+    rotor0 = f"{quad.ROOT}/rotor_0"
+    seen_bus: list[float] = []
+
+    class _NoChannelEsc(Component):
+        role = "command"
+        name = "custom_esc"
+
+        def __init__(self, prim_path: str) -> None:
+            self.prim_path = prim_path
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1,), default=24.0)
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+            self._v_out: wp.array | None = None
+
+        def bind(self, ctx) -> None:
+            self._v_out = wp.zeros((ctx.num_envs,), dtype=wp.float32)
+
+        def _run(self, _tick) -> None:
+            assert self._v_out is not None
+            bv = float(np.asarray(self.bus_voltage.read()).reshape(-1)[0])
+            seen_bus.append(bv)
+            self._v_out.fill_(0.5 * bv)
+            self.voltage.write(self._v_out)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("esc", "host", self._run, reads=(self.controls, self.bus_voltage), writes=(self.voltage,))]
+
+    esc = _NoChannelEsc(rotor0)
+    assert not hasattr(esc, "channel")
+    _roll(usd, init, cmds, bus_voltage=16.0, components=[esc])
+    assert len(seen_bus) == 6
+    assert all(abs(v - 16.0) < 1e-3 for v in seen_bus)
+
+
+def test_rollout_open_loop_replacing_first_battery_preserves_role_bucket_order(tmp_path) -> None:
+    """Replacing ``BatteryA`` in ``[BatteryA, BatteryB]`` keeps ``[BatteryA', BatteryB]`` signal order in rollout."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    bats = [
+        {"name": "BatteryA", "capacity": 5.0, "resistance": 0.02, "initial_charge": 1.0, "rotors": [0, 1]},
+        {"name": "BatteryB", "capacity": 5.0, "resistance": 0.02, "initial_charge": 1.0, "rotors": [2, 3]},
+    ]
+    usd = _quad_usd(tmp_path, "dual_bat_rollout_order.usda", batteries=bats, esc={"nexus:efficiency": 0.85})
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.1, dtype=np.float32)
+    observed: list[list[float]] = []
+
+    class _PyBatteryA(Component):
+        role = "command"
+        name = "BatteryA"
+
+        def __init__(self, volts: float) -> None:
+            self._volts = float(volts)
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat_a", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    class _BatteryOrderMonitor(Component):
+        role = "sensor"
+        name = "bat_order_mon"
+
+        def __init__(self) -> None:
+            self.bus_voltage = Signal("bus_voltage", list[wp.float32], shape=(1,), default=())
+
+        def _sense(self, _tick) -> None:
+            observed.append([float(np.asarray(buf).reshape(-1)[0]) for buf in self.bus_voltage.read()])
+
+        def stages(self) -> list[Stage]:
+            return [Stage("mon", "host", self._sense, reads=(self.bus_voltage,))]
+
+    _roll(usd, init, cmds, components=[_PyBatteryA(18.0), _BatteryOrderMonitor()])
+    assert observed
+    assert len(observed[-1]) == 2
+    assert abs(observed[-1][0] - 18.0) < 0.2
+    assert observed[-1][1] > 23.0

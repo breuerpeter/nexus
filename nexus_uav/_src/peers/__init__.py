@@ -130,25 +130,25 @@ class Peer(Protocol):
     implements :meth:`from_usd` by forwarding those fields
     as keyword arguments to ``__init__``.
 
-    A peer's schema can declare a serial line, a relationship ``nexus:serial:<line>`` whose target is the prim of
-    the peer at the line's other end, as a companion computer's line to the flight controller. The run owns the
-    link, :mod:`.serial`: it makes one per line before any peer starts and hands each of the two peers the path of
-    its end in ``ctx.serial``, the declaring peer by the line's name and the other by the declaring prim's
-    name. A peer with an end reads ``ctx.serial`` (or ``serial`` on :class:`~nexus_uav.ContainerPeer`) and opens
-    the path it names.
+    A peer can declare serial lines to sibling peers through ``default_serial_links(attrs)`` (for presets and
+    ``--peer``) or ``peer_serial_links()`` (for ``Sim(peers=[...])`` instances), such as a companion computer's
+    ``autopilot`` line to ``px4_sitl``. The run owns the link, :mod:`.serial`: it makes one per line before any
+    peer starts and hands each of the two peers the path of its end in ``ctx.serial``, the declaring peer by the
+    line's name and the target peer by the declaring peer's label. A peer with an end reads ``ctx.serial`` (or
+    ``serial`` on :class:`~nexus_uav.ContainerPeer`) and opens the path it names.
 
-    A peer's schema can declare an input, a relationship ``nexus:inputs:<signal>`` whose targets are the prims
-    whose components write that signal, one or more, as a camera's USB cable plugs into a companion computer. The
-    loop end of that link is the run's: once per tick, after the writers, it hands the peer each writer's value
-    through ``take(signal, writer, value)``, with the writer's instance name, which a peer with an input states.
-    The build hands such a peer ``ctx.inputs`` and ``ctx.input_names`` (forwarded as ``inputs`` on
-    :class:`~nexus_uav.ContainerPeer`), mapping each input's signal to the instance names of its
-    writers in the order the relationship targets them, so the peer knows each writer before it starts and before
-    any writer writes, as a companion computer knows which camera plugs into which port.
-    The peer decides what it makes of a value and how it carries it. The loop hands a host value once, on the
-    write that produced it, so a frame reaches the peer at the camera's rate, and a device value every tick,
-    since a kernel writes it every tick. A ``take`` that raises fails the run, and
-    the error names the peer.
+    A peer can declare sensor inputs through ``default_sensor_inputs(attrs)`` (for presets and ``--peer``) or
+    ``peer_sensor_inputs()`` (for ``Sim(peers=[...])`` instances), mapping each signal name to target sensor
+    names or prim paths, such as a companion computer streaming ``FpvCam``. The loop end of that link is the
+    run's: once per tick, after the writers, it hands the peer each writer's value through
+    ``take(signal, writer, value)``, with the writer's instance name, which a peer with an input states. The
+    build hands such a peer ``ctx.inputs`` and ``ctx.input_names`` (forwarded as ``inputs`` on
+    :class:`~nexus_uav.ContainerPeer`), mapping each input's signal to the instance names of its writers in the
+    requested order, so the peer knows each writer before it starts and before any writer writes, as a companion
+    computer knows which camera plugs into which port. The peer decides what it makes of a value and how it
+    carries it. The loop hands a host value once, on the write that produced it, so a frame reaches the peer at
+    the camera's rate, and a device value every tick, since a kernel writes it every tick. A ``take`` that
+    raises fails the run, and the error names the peer.
     """
 
     clock: ClassVar[Literal["stepped", "on_request", "free"]]

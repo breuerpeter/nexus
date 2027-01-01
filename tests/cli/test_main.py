@@ -1199,3 +1199,157 @@ def test_cli_direct_peer_app_container_without_image_exits_cleanly_without_trace
     assert msg.startswith("nexus: "), msg
     assert "app_container" in msg.lower() or "image" in msg.lower()
     assert exc.value.__cause__ is None
+
+
+def test_cli_list_redacts_camelcase_secrets(tmp_path, monkeypatch, capsys):
+    """``nexus list`` redacts mixed-case secrets such as ``privateKey`` and ``accessKey`` in preset options."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    proj = tmp_path / "proj_camel_list"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  camel_secret:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          telemetry:\n"
+        "            privateKey: pk_list_secret\n"
+        "            accessKey: ak_list_secret\n"
+        "            safeMode: nominal\n"
+        "    peers:\n"
+        "      app_container:\n"
+        "        kwargs:\n"
+        "          image: alpine:3.19\n"
+        "          options:\n"
+        "            privateKey: peer_pk_secret\n"
+        "            accessKey: peer_ak_secret\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+    cli.main(["list"])
+    out = capsys.readouterr().out
+    assert "pk_list_secret" not in out
+    assert "ak_list_secret" not in out
+    assert "peer_pk_secret" not in out
+    assert "peer_ak_secret" not in out
+    assert "<redacted>" in out
+
+
+def test_cli_gen_schema_missing_attribute_exits_cleanly_without_traceback():
+    """``nexus gen-schema mod:MISSING_ATTR`` exits cleanly with both names and no traceback."""
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["gen-schema", "nexus_uav._src.usd.schemas:MISSING_ATTR"])
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "nexus_uav._src.usd.schemas" in msg and "MISSING_ATTR" in msg
+    assert exc.value.__cause__ is None
+
+
+def test_cli_github_truncated_utf8_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """A truncated UTF-8 GitHub release metadata response exits cleanly in the command-line tool."""
+    import urllib.request
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")
+    proj = tmp_path / "proj_gh_utf8"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "assets:\n"
+        "  base: github://acme/drones/releases/v1.0.0\n"
+        "vehicles:\n"
+        "  gh_quad:\n"
+        "    usd:\n"
+        "      name: quad\n"
+        f"      sha256: {'a' * 64}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+
+    class _BadUtf8Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"assets":[{"name":"\xc3'
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            del req, timeout
+            return _BadUtf8Resp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _Opener())
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--vehicle", "gh_quad", "--scene", "empty", "--preset", "sitl", "--device", "cpu"])
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "fetching github://acme/drones/releases/v1.0.0/" in msg
+    assert exc.value.__cause__ is None
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_held_and_out_of_range_preset_instance_exit_cleanly_without_tracebacks(tmp_path, monkeypatch):
+    """A held requested instance raises ``RunError`` and an out-of-range preset instance exits cleanly."""
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.peers import instance as peer_instance
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+    proj = tmp_path / "proj_inst_cli"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  inst1:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          instance: 1\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+        "  inst_oob:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          instance: 999\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+
+    class _FakePx4EP:
+        name = "fake_px4"
+        value = "fake_px4.plugin:PLUGIN"
+        module = "fake_px4.plugin"
+
+        class dist:
+            name = "fake-px4"
+
+        def load(self):
+            return NexusPlugin(name="fake_px4", peers={"px4_sitl": Px4Fake})
+
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "entry_points", lambda *, group: [_FakePx4EP()])
+    try:
+        with peer_instance.claim_instance(instance=1):
+            with pytest.raises(SystemExit) as held_exc:
+                cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "inst1", "--device", "cpu"])
+        held_msg = str(held_exc.value.code)
+        assert held_msg.startswith("nexus: "), held_msg
+        assert "1" in held_msg and "already in use" in held_msg
+        assert held_exc.value.__cause__ is None
+
+        with pytest.raises(SystemExit) as oob_exc:
+            cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--preset", "inst_oob", "--device", "cpu"])
+        oob_msg = str(oob_exc.value.code)
+        assert oob_msg.startswith("nexus: "), oob_msg
+        assert "999" in oob_msg
+        assert oob_exc.value.__cause__ is None
+    finally:
+        plugins_mod.clear_plugin_cache()

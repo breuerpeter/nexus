@@ -2627,3 +2627,22 @@ def test_github_fetch_wraps_http_incomplete_read_as_asset_error(tmp_path, monkey
     with pytest.raises(AssetError, match=re.escape(f"fetching {url} failed")):
         fetch(url, "a" * 64, cache_dir=cache_body)
     assert not list(cache_body.rglob("*.tmp"))
+
+    class _TruncatedUtf8MetaResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"assets":[{"name":"\xc3'
+
+    class _Utf8Opener:
+        def open(self, req, timeout=None):
+            del req, timeout
+            return _TruncatedUtf8MetaResp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _Utf8Opener())
+    with pytest.raises(AssetError, match=re.escape(f"fetching {url} failed")):
+        fetch(url, "a" * 64, cache_dir=tmp_path / "cache_utf8")

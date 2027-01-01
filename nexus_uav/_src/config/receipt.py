@@ -9,6 +9,7 @@ run's ``.rrd`` or ``.ulg``. The *where* is the runtime's call; this module owns 
 from __future__ import annotations
 
 import pathlib
+import re
 from collections.abc import Mapping
 from importlib import metadata as _metadata
 from typing import Any, Literal
@@ -56,11 +57,21 @@ _SENSITIVE_KEY_PARTS: tuple[str, ...] = (
     "authorization",
 )
 _SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = ("_key", "_auth")
+_CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+
+def _normalize_key(key: str) -> str:
+    """Normalize mixed-case and hyphenated configuration keys to snake_case."""
+    text = key.strip()
+    text = _CAMEL_BOUNDARY_2.sub(r"\1_\2", text)
+    text = _CAMEL_BOUNDARY_1.sub(r"\1_\2", text)
+    return text.lower().replace("-", "_")
 
 
 def is_sensitive_key(key: str) -> bool:
     """Return whether a configuration key can carry credentials, tokens, or environment secrets."""
-    lower = key.strip().lower().replace("-", "_")
+    lower = _normalize_key(key)
     return (
         lower in _SENSITIVE_KEY_EXACT
         or any(part in lower for part in _SENSITIVE_KEY_PARTS)

@@ -333,6 +333,8 @@ def _build_rollout_elements(
     soc_overrides: dict[str, float],
     extra_components: Sequence[tuple[Component, str, str]] = (),
     replaced_prims: Mapping[int, str] | None = None,
+    replaced_slots: Mapping[int, int] | None = None,
+    orig_slot_by_spec_id: Mapping[int, int] | None = None,
     rollout_ctx: BuildContext | None = None,
     seedtree: SeedTree | None = None,
 ) -> tuple[
@@ -394,6 +396,7 @@ def _build_rollout_elements(
         act_els: list[Component],
         force_els: list[Component],
         by_prim: dict[str, list[Any]],
+        surviving_slots: Mapping[str, Sequence[int]] | None = None,
     ) -> set[str]:
         replaced_prim_set: set[str] = set()
         if not active_extra or rollout_ctx is None:
@@ -406,11 +409,20 @@ def _build_rollout_elements(
             "actuator": act_els,
             "force": force_els,
         }
+        slot_positions: dict[str, list[int | None]] = {}
+        for r_name, r_list in buckets.items():
+            raw_slots = (surviving_slots or {}).get(r_name)
+            if raw_slots is not None and len(raw_slots) == len(r_list):
+                slot_positions[r_name] = list(raw_slots)
+            else:
+                slot_positions[r_name] = [None] * len(r_list)
         seen_role_prims: dict[tuple[str, str], str] = {}
         for comp, role, key_name in active_extra:
             planned_prim = (replaced_prims or {}).get(id(comp))
+            planned_slot = (replaced_slots or {}).get(id(comp))
             explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
             bucket = buckets[role]
+            bucket_slots = slot_positions[role]
             replaced_idx: int | None = None
             matched_prim: str | None = None
             if planned_prim is None:
@@ -453,7 +465,16 @@ def _build_rollout_elements(
                 )
             seen_role_prims[role_prim_key] = comp_label
             if planned_prim is not None:
-                bucket.append(comp)
+                if planned_slot is not None:
+                    insert_at = next(
+                        (i for i, slot in enumerate(bucket_slots) if slot is None or slot > planned_slot),
+                        len(bucket),
+                    )
+                    bucket.insert(insert_at, comp)
+                    bucket_slots.insert(insert_at, planned_slot)
+                else:
+                    bucket.append(comp)
+                    bucket_slots.append(None)
                 by_prim.setdefault(planned_prim, []).append(comp)
                 replaced_prim_set.add(planned_prim)
             elif replaced_idx is not None:
@@ -464,17 +485,22 @@ def _build_rollout_elements(
                     replaced_prim_set.add(matched_prim)
             else:
                 bucket.append(comp)
+                bucket_slots.append(None)
                 by_prim.setdefault(effective_prim, []).append(comp)
         return replaced_prim_set
 
     if use_modular:
-        mod_specs = [
-            ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
-            if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
-            else s
+        mod_entries = [
+            (
+                ComponentSpec(s.prim, s.schema, s.cls, {**s.kwargs, "initial_charge": soc_overrides[s.prim]}, s.role)
+                if s.schema == "NexusBatteryAPI" and s.prim in soc_overrides
+                else s,
+                (orig_slot_by_spec_id or {}).get(id(s)),
+            )
             for s in specs
             if not (has_bus_override and s.schema == "NexusBatteryAPI")
         ]
+        mod_specs = [entry[0] for entry in mod_entries]
         built = assembly.declared_elements(physics, stage_data, None, 0, specs=mod_specs)
         for role in assembly.ELEMENT_ROLES:
             items = [(s, c) for s, c in built if s.role == role]
@@ -491,8 +517,12 @@ def _build_rollout_elements(
                     c.name = cand
                     used.add(cand)
         cmd_els, act_els, force_els = ([c for s, c in built if s.role == role] for role in assembly.ELEMENT_ROLES)
+        mod_slots: dict[str, list[int]] = {}
+        for (spec, orig_slot), _ in zip(mod_entries, built, strict=True):
+            if orig_slot is not None:
+                mod_slots.setdefault(spec.role, []).append(orig_slot)
         by_prim = assembly._by_prim((s.prim, c) for s, c in built)
-        replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim)
+        replaced_prim_set = _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=mod_slots)
         conns: dict[str, dict[str, list[str]]] = {}
         for p, ins in stage_data.connections.items():
             if p not in by_prim:
@@ -542,7 +572,12 @@ def _build_rollout_elements(
     act_els = [prop]
     force_els = [c for _, c in built_drags]
     by_prim = assembly._by_prim([(s.prim, c) for s, c in built_drags])
-    _merge_extra(cmd_els, act_els, force_els, by_prim)
+    drag_slots = {
+        "force": [
+            orig_slot_by_spec_id[id(s)] for s in drag_specs if orig_slot_by_spec_id and id(s) in orig_slot_by_spec_id
+        ]
+    }
+    _merge_extra(cmd_els, act_els, force_els, by_prim, surviving_slots=drag_slots)
     comp_conns = _resolve_component_inputs(by_prim)
     connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
     links = assembly.same_prim_links(
@@ -750,7 +785,15 @@ def rollout_open_loop(
         raise ValueError(f"initial.rotor_speeds has {omega.shape[1]} columns, expected {num_rotors} declared rotors")
 
     elem_specs = resolve_components(stage_data, only_roles=frozenset(assembly.ELEMENT_ROLES))
-    effective_elem_specs, replaced_extra_prims = _plan_extra_replacements(elem_specs, extra_components)
+    orig_slot_by_spec_id: dict[int, int] = {}
+    _role_counts: dict[str, int] = {}
+    for _spec in elem_specs:
+        _slot = _role_counts.get(_spec.role, 0)
+        orig_slot_by_spec_id[id(_spec)] = _slot
+        _role_counts[_spec.role] = _slot + 1
+    effective_elem_specs, replaced_extra_prims, replaced_extra_slots = _plan_extra_replacements(
+        elem_specs, extra_components
+    )
     all_battery_prims = [s.prim for s in elem_specs if s.schema == "NexusBatteryAPI"]
     surviving_battery_prims = [s.prim for s in effective_elem_specs if s.schema == "NexusBatteryAPI"]
     surviving_set = set(surviving_battery_prims)
@@ -802,7 +845,7 @@ def rollout_open_loop(
                 extra_sensors,
                 extra_estimators,
                 extra_guidances,
-                _by_prim,
+                by_prim,
                 links,
                 rotor_dofs,
                 used_modular,
@@ -817,6 +860,8 @@ def rollout_open_loop(
                 soc_overrides=soc_overrides,
                 extra_components=extra_components,
                 replaced_prims=replaced_extra_prims,
+                replaced_slots=replaced_extra_slots,
+                orig_slot_by_spec_id=orig_slot_by_spec_id,
                 rollout_ctx=rollout_ctx,
                 seedtree=seedtree,
             )
@@ -837,13 +882,18 @@ def rollout_open_loop(
             controller = _TraceController(cmd, bus_v, per_rotor_bus=use_per_rotor_bus)
             if use_per_rotor_bus:
                 channel_to_idx = {r.channel: idx for idx, r in enumerate(declared)}
-                bus_links = [
-                    (comp, "bus_voltage", controller, f"bus_voltage_{channel_to_idx[int(comp.channel)]}")
-                    for comp in cmd_els
-                    if assembly._reads(comp, "bus_voltage")
-                    and hasattr(comp, "channel")
-                    and int(comp.channel) in channel_to_idx
-                ]
+                prim_to_idx = {r.body: idx for idx, r in enumerate(declared)}
+                comp_to_prim = {id(c): p for p, comps in by_prim.items() for c in comps}
+                bus_links = []
+                for comp in cmd_els:
+                    if not assembly._reads(comp, "bus_voltage"):
+                        continue
+                    prim = comp_to_prim.get(id(comp))
+                    idx = prim_to_idx.get(prim) if prim is not None else None
+                    if idx is None and hasattr(comp, "channel"):
+                        idx = channel_to_idx.get(int(comp.channel))
+                    if idx is not None:
+                        bus_links.append((comp, "bus_voltage", controller, f"bus_voltage_{idx}"))
                 links = [*links, *bus_links]
             elif bus_v is not None:
                 fused_links = [

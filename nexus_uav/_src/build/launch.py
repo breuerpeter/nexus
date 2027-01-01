@@ -393,11 +393,12 @@ def _resolve_component_inputs(
 def _plan_extra_replacements(
     specs: list[ComponentSpec],
     validated_extra: list[tuple[Component, str, str]],
-) -> tuple[list[ComponentSpec], dict[int, str]]:
+) -> tuple[list[ComponentSpec], dict[int, str], dict[int, int]]:
     """Match Python ``components=`` replacements against USD/preset specs before computing required peers.
 
-    Returns ``(effective_specs, replaced_prims_by_comp_id)`` omitting replaced specs from
-    ``effective_specs`` so their ``requires`` (such as ``ovrtx`` on a replaced RTX camera) never trigger.
+    Returns ``(effective_specs, replaced_prims_by_comp_id, replaced_slots_by_comp_id)`` omitting replaced specs from
+    ``effective_specs`` so their ``requires`` (such as ``ovrtx`` on a replaced RTX camera) never trigger, while
+    preserving each replaced component's original 0-based slot index within its role bucket.
     """
     seen_explicit: dict[tuple[str, str], str] = {}
     for comp, role, _key_name in validated_extra:
@@ -412,8 +413,16 @@ def _plan_extra_replacements(
                 )
             seen_explicit[key] = label
 
+    role_counts: dict[str, int] = {}
+    spec_role_slots: list[int] = []
+    for spec in specs:
+        slot = role_counts.get(spec.role, 0)
+        spec_role_slots.append(slot)
+        role_counts[spec.role] = slot + 1
+
     replaced_by_idx: dict[int, str] = {}
     replaced_prims: dict[int, str] = {}
+    replaced_slots: dict[int, int] = {}
     for comp, role, _key_name in validated_extra:
         explicit_prim = getattr(comp, "prim_path", None) or getattr(comp, "path", None)
         comp_label = comp.name or type(comp).__name__
@@ -450,8 +459,9 @@ def _plan_extra_replacements(
                 )
             replaced_by_idx[matched_idx] = comp_label
             replaced_prims[id(comp)] = specs[matched_idx].prim
+            replaced_slots[id(comp)] = spec_role_slots[matched_idx]
     effective_specs = [spec for idx, spec in enumerate(specs) if idx not in replaced_by_idx]
-    return effective_specs, replaced_prims
+    return effective_specs, replaced_prims, replaced_slots
 
 
 def _apply_extra_components(
@@ -463,6 +473,8 @@ def _apply_extra_components(
     role_ctx: BuildContext,
     usd_controller_prims: frozenset[str] = frozenset(),
     replaced_prims: Mapping[int, str] | None = None,
+    replaced_slots: Mapping[int, int] | None = None,
+    surviving_slots: Mapping[str, Sequence[int]] | None = None,
     seedtree: SeedTree | None = None,
     usd_connections: Mapping[str, Mapping[str, list[str]]] | None = None,
 ) -> tuple[dict[str, list[Any]], dict[str, list[Any]], list[tuple[str, str, Component]], set[str]]:
@@ -483,14 +495,23 @@ def _apply_extra_components(
         "estimator": role_buckets["estimator"],
         "guidance": role_buckets["guidance"],
     }
+    slot_positions: dict[str, list[int | None]] = {}
+    for r_name, r_list in role_lists.items():
+        raw_slots = (surviving_slots or {}).get(r_name)
+        if raw_slots is not None and len(raw_slots) == len(r_list):
+            slot_positions[r_name] = list(raw_slots)
+        else:
+            slot_positions[r_name] = [None] * len(r_list)
     placed_extra: list[tuple[str, str, Component]] = []
     replaced_prim_set: set[str] = set()
     seen_role_prims: dict[tuple[str, str], str] = {}
 
     for comp, role, key_name in extra:
         planned_prim = (replaced_prims or {}).get(id(comp))
+        planned_slot = (replaced_slots or {}).get(id(comp))
         explicit_prim = planned_prim or getattr(comp, "prim_path", None) or getattr(comp, "path", None)
         target_list = role_lists[role]
+        target_slots = slot_positions[role]
 
         replaced_idx: int | None = None
         replaced_prim: str | None = None
@@ -566,7 +587,14 @@ def _apply_extra_components(
                     scope_prims[replaced_prim] = [comp if c is old_comp else c for c in scope_prims[replaced_prim]]
             placed_extra.append((final_prim, role, comp))
         else:
-            if role == "controller" and usd_controller_prims:
+            if planned_prim is not None and planned_slot is not None:
+                insert_at = next(
+                    (i for i, slot in enumerate(target_slots) if slot is None or slot > planned_slot),
+                    len(target_list),
+                )
+                target_list.insert(insert_at, comp)
+                target_slots.insert(insert_at, planned_slot)
+            elif role == "controller" and usd_controller_prims:
                 insert_at = next(
                     (
                         i
@@ -576,8 +604,10 @@ def _apply_extra_components(
                     len(target_list),
                 )
                 target_list.insert(insert_at, comp)
+                target_slots.insert(insert_at, None)
             else:
                 target_list.append(comp)
+                target_slots.append(None)
             if planned_prim is not None:
                 replaced_prim_set.add(planned_prim)
             by_prim.setdefault(effective_prim, []).append(comp)
@@ -698,12 +728,32 @@ def build_from_launch(
             (s.prim, s.schema) for s in added_preset_controllers
         }
         has_extra_controller = any(role == "controller" for _, role, _ in validated_extra)
-        effective_usd_specs, replaced_usd_prims = _plan_extra_replacements(specs, validated_extra)
+        orig_usd_specs = list(specs)
+        orig_usd_slots_by_id: dict[int, int] = {}
+        _role_slot_counts: dict[str, int] = {}
+        for _spec in orig_usd_specs:
+            _slot = _role_slot_counts.get(_spec.role, 0)
+            orig_usd_slots_by_id[id(_spec)] = _slot
+            _role_slot_counts[_spec.role] = _slot + 1
+        preset_ctrl_count = len(added_preset_controllers)
+        orig_preset_slots_by_id = {id(_spec): idx for idx, _spec in enumerate(added_preset_controllers)}
+
+        effective_usd_specs, replaced_usd_prims, replaced_usd_slots = _plan_extra_replacements(
+            orig_usd_specs, validated_extra
+        )
         remaining_extra = [item for item in validated_extra if id(item[0]) not in replaced_usd_prims]
-        effective_preset_controllers, replaced_preset_prims = _plan_extra_replacements(
+        effective_preset_controllers, replaced_preset_prims, replaced_preset_slots = _plan_extra_replacements(
             added_preset_controllers, remaining_extra
         )
         replaced_extra_prims = {**replaced_usd_prims, **replaced_preset_prims}
+        replaced_extra_slots: dict[int, int] = {}
+        for comp, role, _ in validated_extra:
+            cid = id(comp)
+            if cid in replaced_preset_slots:
+                replaced_extra_slots[cid] = replaced_preset_slots[cid]
+            elif cid in replaced_usd_slots:
+                offset = preset_ctrl_count if role == "controller" else 0
+                replaced_extra_slots[cid] = replaced_usd_slots[cid] + offset
         roles = {
             role: scope_specs(
                 stage_data,
@@ -720,6 +770,20 @@ def build_from_launch(
             specs = [*effective_usd_specs, *effective_preset_controllers]
         else:
             specs = effective_usd_specs
+        surviving_role_slots: dict[str, list[int]] = {}
+        for _spec in effective_usd_specs:
+            if _spec.role not in SCOPE_ROLES:
+                surviving_role_slots.setdefault(_spec.role, []).append(orig_usd_slots_by_id[id(_spec)])
+        for _role in SCOPE_ROLES:
+            if _role == "controller":
+                surviving_role_slots[_role] = [
+                    orig_preset_slots_by_id[id(_spec)]
+                    if id(_spec) in orig_preset_slots_by_id
+                    else orig_usd_slots_by_id[id(_spec)] + preset_ctrl_count
+                    for _spec in roles[_role]
+                ]
+            else:
+                surviving_role_slots[_role] = [orig_usd_slots_by_id[id(_spec)] for _spec in roles[_role]]
 
         # Launch ``--peer name`` / ``--peer name=ref`` entries add peers not already in preset or explicit instances.
         configured_peers = _apply_launch_peer_entries(
@@ -948,6 +1012,7 @@ def build_from_launch(
         # Coordinate explicit component-to-peer instance requirements before claiming locks
         # so managed peers share that exact instance or fail fast when busy.
         explicit_peer_instances: set[int] = set()
+        requested_from_preset = False
         for comp, _, _ in validated_extra:
             req_fn = getattr(comp, "peer_instance_requirement", None)
             if callable(req_fn) and (req := req_fn()) is not None:
@@ -967,10 +1032,14 @@ def build_from_launch(
                     req_peer, req_inst = req
                     if req_peer in specs_by_name:
                         explicit_peer_instances.add(int(req_inst))
+                        requested_from_preset = True
         if len(explicit_peer_instances) > 1:
-            err_cls = CatalogValueError if effective_preset_controllers else ValueError
+            err_cls = CatalogValueError if requested_from_preset else ValueError
             raise err_cls(f"conflicting explicit peer instance requirements: {sorted(explicit_peer_instances)}")
         requested_instance: int | None = next(iter(explicit_peer_instances), None)
+        if requested_instance is not None and not 0 <= requested_instance < instance.COUNT:
+            err_cls = CatalogValueError if requested_from_preset else ValueError
+            raise err_cls(f"instance must be an integer in 0..{instance.COUNT - 1}, got {requested_instance!r}")
 
         # Check stage rotor declarations, device selection, and run file paths BEFORE claiming an instance
         # lock or creating run folders so invalid vehicles fail fast without leaking locks.
@@ -997,7 +1066,16 @@ def build_from_launch(
                 continue
             probes.append(_instance_probe(req_spec, from_catalog=req_spec.prim in catalog_peer_keys))
         logs = run_folder(run_dir)
-        claim = instance.claim_instance(probes, instance=requested_instance) if probes else None
+        try:
+            claim = instance.claim_instance(probes, instance=requested_instance) if probes else None
+        except ValueError as exc:
+            if requested_from_preset and not isinstance(exc, CatalogValueError):
+                raise CatalogValueError(str(exc)) from exc
+            raise
+        except RuntimeError as exc:
+            if isinstance(exc, RunError):
+                raise
+            raise RunError(str(exc)) from exc
         started: list = []
         links: list = []
         try:
@@ -1088,6 +1166,8 @@ def build_from_launch(
                 role_ctx=role_ctx,
                 usd_controller_prims=usd_controller_prims,
                 replaced_prims=replaced_extra_prims,
+                replaced_slots=replaced_extra_slots,
+                surviving_slots=surviving_role_slots,
                 seedtree=seedtree,
                 usd_connections=usd_connections,
             )
@@ -1594,7 +1674,12 @@ def _run_required(
         for spec in req_specs_by_cls.values()
         if getattr(spec.cls, "uses_instance", True)
     ]
-    claim = instance.claim_instance(probes) if probes else None
+    try:
+        claim = instance.claim_instance(probes) if probes else None
+    except RuntimeError as exc:
+        if isinstance(exc, RunError):
+            raise
+        raise RunError(str(exc)) from exc
     run_instance = claim.instance if claim is not None else 0
     started: list = []
     needed: dict[str, Any] = {}

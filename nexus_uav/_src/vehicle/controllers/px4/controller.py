@@ -309,6 +309,9 @@ class Px4MavlinkController(Component):
 
     def bind(self, ctx) -> None:
         """Bind a Python-constructed PX4 controller to the run's instance, model origin/gravity, and active peers."""
+        self.mav = None
+        self.proto = None
+        self._reset_run_state()
         if not self._explicit_instance:
             self.instance = int(ctx.run_instance)
             self.port = HIL_PORT + self.instance
@@ -475,8 +478,6 @@ class Px4MavlinkController(Component):
             )
         self.esc_connection_type = int(esc_connection_type)
         self.gps_fix_type = 3
-        self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
-        self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
         if geodetic_origin is not None:
             if (
                 isinstance(geodetic_origin, (str, bytes))
@@ -513,18 +514,10 @@ class Px4MavlinkController(Component):
             self._gravity = np.asarray([float(x) for x in gravity], dtype=np.float64)
         else:
             self._gravity = np.asarray((0.0, 0.0, -9.81), dtype=np.float64)
-        self._true_lla: tuple[float, float, float] | None = None
-        self._true_vel_ned: tuple[float, float, float] | None = None
-        self._true_accel_body: tuple[float, float, float] | None = None
-        self._prev_vel: np.ndarray | None = None
-        self._prev_t: float | None = None
         self.mav = None
         self.proto = None
         self._bat_sock: socket.socket | None = None
         self._bat_mav = None
-        self._bat_start: int | None = None
-        self._bat_sent: int = 0
-        self._bat_cells: dict[int, int] = {}
         self._obs_sock: socket.socket | None = None
         self._obs_mav = None
         # The sensors' samples the exchange serializes, each a signal that holds its default when the vehicle
@@ -555,6 +548,21 @@ class Px4MavlinkController(Component):
         # 16 wide, and the command elements read the leading channels their rotors take.
         self.controls = Signal("controls", wp.float32, shape=(1, 16))
         self._cmd = np.zeros((1, 16), dtype=np.float32)
+        self._reset_run_state()
+
+    def _reset_run_state(self) -> None:
+        """Reset all per-run truth, timing, freshness, and pending telemetry state for clean reuse across runs."""
+        self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
+        self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
+        self._true_lla: tuple[float, float, float] | None = None
+        self._true_vel_ned: tuple[float, float, float] | None = None
+        self._true_accel_body: tuple[float, float, float] | None = None
+        self._prev_vel: np.ndarray | None = None
+        self._prev_t: float | None = None
+        self._bat_start: int | None = None
+        self._bat_sent: int = 0
+        self._bat_cells: dict[int, int] = {}
+        self._cmd.fill(0.0)
         # The time of the last sample of each sensor the exchange sent; a sample with another time is new.
         self._sent = dict.fromkeys(("imu", "mag", "baro", "gps"), math.nan)
         self._range_sent: dict[int, float] = {}
@@ -1221,3 +1229,4 @@ class Px4MavlinkController(Component):
             with suppress(Exception):
                 self._obs_sock.close()
         self._obs_sock = self._obs_mav = None
+        self._reset_run_state()

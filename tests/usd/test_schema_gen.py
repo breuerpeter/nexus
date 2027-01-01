@@ -429,3 +429,32 @@ def test_schema_rejects_unsupported_multiple_apply_api_kind():
         class _UnknownKindAPI(Schema):
             schema_kind = "typedSchema"  # type: ignore[assignment]
             gain: float = Attr(1.0, doc="Gain.")
+
+
+def test_schema_rejects_bare_string_and_invalid_identifiers_in_sequence_metadata():
+    """``applies_to`` and ``builtin_schemas`` reject bare strings and invalid OpenUSD identifiers."""
+    from nexus_uav.sdk import Attr, Schema
+
+    with pytest.raises(TypeError, match=r"applies_to.*not str"):
+
+        class _BareAppliesToAPI(Schema):
+            applies_to = "Xformable"  # type: ignore[assignment]
+            gain: float = Attr(1.0, doc="Gain.")
+
+    with pytest.raises(TypeError, match=r"builtin_schemas.*not str"):
+
+        class _BareBuiltinAPI(Schema):
+            builtin_schemas = "NewtonSiteAPI"  # type: ignore[assignment]
+            gain: float = Attr(1.0, doc="Gain.")
+
+    with pytest.raises(ValueError, match="invalid OpenUSD applies_to"):
+
+        class _BadAppliesToIdAPI(Schema):
+            applies_to = ("Bad-Target",)
+            gain: float = Attr(1.0, doc="Gain.")
+
+    with pytest.raises(ValueError, match="invalid OpenUSD builtin_schemas"):
+
+        class _BadBuiltinIdAPI(Schema):
+            builtin_schemas = ("123Invalid",)
+            gain: float = Attr(1.0, doc="Gain.")
