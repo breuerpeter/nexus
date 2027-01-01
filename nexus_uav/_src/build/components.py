@@ -1,8 +1,9 @@
 """Resolve the components a vehicle Universal Scene Description (USD) file declares through nexus schemas.
 
-Each component's schema states its role, which places the component: a sensor under the body it rides, and
-each controller, estimator and guidance on a `Scope` of its own whose parent is the vehicle's root prim. A
-vehicle declares one or more of each, and at least one controller.
+Each component class declares its ``role``, which places the component: a sensor under the body it
+rides, and any USD-declared controller, estimator, or guidance on a ``Scope`` under the vehicle's
+root prim. Pure-plant vehicles declare physical hardware only, while controllers, estimators, and
+guidances join the run through presets or ``Sim(components=[...])``.
 """
 
 from __future__ import annotations

@@ -412,3 +412,20 @@ def test_generate_schema_files_validates_identifiers_and_preserves_existing_file
         generate_schema_files([bad_no_default], out_dir, plugin_name="atomic_plug", validate=True)
     assert plug_path.read_bytes() == orig_plug
     assert usda_path.read_bytes() == orig_usda
+
+
+def test_schema_rejects_unsupported_multiple_apply_api_kind():
+    """``Schema`` rejects ``multipleApplyAPI`` and any unknown ``schema_kind``."""
+    from nexus_uav.sdk import Attr, Schema
+
+    with pytest.raises(ValueError, match="singleApplyAPI"):
+
+        class _MultiApplyAPI(Schema):
+            schema_kind = "multipleApplyAPI"  # type: ignore[assignment]
+            gain: float = Attr(1.0, doc="Gain.")
+
+    with pytest.raises(ValueError, match="singleApplyAPI"):
+
+        class _UnknownKindAPI(Schema):
+            schema_kind = "typedSchema"  # type: ignore[assignment]
+            gain: float = Attr(1.0, doc="Gain.")

@@ -89,7 +89,8 @@ class ProcessPeer(Peer):
     def bind_run(self, ctx: Any) -> None:
         """Bind the run's instance index, pin, and log directory when passed directly to ``Sim(peers=[...])``."""
         self.instance = ctx.run_instance
-        self.pin = self._init_pin if self._init_pin is not None else getattr(ctx, "pin", None)
+        ctx_pin = getattr(ctx, "pin", None)
+        self.pin = ctx_pin if ctx_pin is not None else self._init_pin
         if not self._explicit_log_dir and ctx.run_dir is not None:
             self._set_log_dir(ctx.run_dir)
 

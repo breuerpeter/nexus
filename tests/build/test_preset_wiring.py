@@ -6011,3 +6011,292 @@ def test_radio_container_peer_doc_snippet_constructs_and_binds_cleanly(tmp_path)
     assert peer.dir == tmp_path / "run_radio" / "radio"
     assert peer.log_path == tmp_path / "run_radio" / "radio" / "console.log"
     assert peer.container.endswith("-2")
+
+
+def test_component_inputs_preserves_requesting_component_identity_on_shared_rotor_prim(tmp_path, monkeypatch):
+    """A sensor on ``rotor_0`` requesting ``rotor_1`` voltage doesn't hijack ``rotor_0``'s motor link."""
+    import numpy as np
+    import warp as wp
+
+    from nexus_uav._src.core.signals import Signal
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "cross_volt_quad.usda"))
+    rotor0 = f"{quad_author.BODY_PATH}/rotor_0"
+    seen_voltages: list[float] = []
+
+    class _AsymmetricThrottleCtrl(Component):
+        role = "controller"
+        name = "asym_ctrl"
+
+        def __init__(self) -> None:
+            self._sig = Signal("controls", wp.float32, shape=(1, 16))
+            self._cmd = np.zeros((1, 16), dtype=np.float32)
+            self._cmd[0, 0] = 0.1
+            self._cmd[0, 1] = 0.9
+            self._cmd[0, 2] = 0.5
+            self._cmd[0, 3] = 0.5
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctrl", "host", lambda _t: self._sig.write(self._cmd), writes=(self._sig,))]
+
+    class _CrossRotorVoltageSensor(Component):
+        role = "sensor"
+        name = "rotor1_volt_probe"
+
+        def __init__(self, prim_path: str) -> None:
+            self.prim_path = prim_path
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_1",)}
+
+        def _sense(self, _tick) -> None:
+            seen_voltages.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
+
+    sensor = _CrossRotorVoltageSensor(rotor0)
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_AsymmetricThrottleCtrl(), sensor],
+        run_dir=tmp_path / "r_cross_volt",
+    ) as sim:
+        sim.start()
+        for _ in range(15):
+            assert sim.step() is True
+        assert sim._orch is not None
+        esc_by_ch = {int(c.channel): c for c in sim._orch.engine.commands if hasattr(c, "channel")}
+        v0 = float(np.asarray(esc_by_ch[0].voltage.read()).reshape(-1)[0])
+        v1 = float(np.asarray(esc_by_ch[1].voltage.read()).reshape(-1)[0])
+        assert v1 > v0 + 10.0
+        assert seen_voltages and abs(seen_voltages[-1] - v1) < 1e-3
+        # Rotor 0's motor kept rotor 0's low voltage rather than rotor 1's high voltage.
+        motor0 = next(a for a in sim._orch.engine.actuators if getattr(a, "name", "") == "rotor_0")
+        motor1 = next(a for a in sim._orch.engine.actuators if getattr(a, "name", "") == "rotor_1")
+        mv0 = float(np.asarray(motor0.voltage.read()).reshape(-1)[0])
+        mv1 = float(np.asarray(motor1.voltage.read()).reshape(-1)[0])
+        assert abs(mv0 - v0) < 1e-3
+        assert abs(mv1 - v1) < 1e-3
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_preset_px4_controller_merges_explicit_instance_gravity_and_origin_without_duplicates(tmp_path, monkeypatch):
+    """Preset kwargs for ``px4`` override context defaults cleanly and claim the requested instance."""
+    import numpy as np
+
+    from nexus_uav._src.config import CatalogValueError
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "preset_px4_quad.usda"))
+    cat = tmp_path / "catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  px4_inst1:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          instance: 1\n"
+        "          gravity: [0.0, 0.0, -9.8]\n"
+        "          geodetic_origin: [1.0, 2.0, 3.0]\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n"
+        "  px4_bad_gravity:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          gravity: 9.8\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n",
+        encoding="utf-8",
+    )
+
+    fake_peer = Px4Fake()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        catalog=str(cat),
+        preset="px4_inst1",
+        peers=[fake_peer],
+        run_dir=tmp_path / "r_px4_inst1",
+    ) as sim:
+        sim.start()
+        assert sim._orch is not None
+        ctrls = [c for c in sim._orch.engine.controllers if isinstance(c, Px4MavlinkController)]
+        assert len(ctrls) == 1
+        ctrl = ctrls[0]
+        assert ctrl.instance == 1
+        assert ctrl.port == 4561
+        assert ctrl._geodetic_origin == (1.0, 2.0, 3.0)
+        np.testing.assert_allclose(ctrl._gravity, [0.0, 0.0, -9.8])
+        assert fake_peer.instance == 1
+        ctrl_decl = next(d for d in sim._orch.settings["declarations"] if d["class"].endswith(":Px4MavlinkController"))
+        assert ctrl_decl["values"]["instance"] == 1
+        assert ctrl_decl["values"]["geodetic_origin"] == [1.0, 2.0, 3.0]
+        assert ctrl_decl["values"]["gravity"] == [0.0, 0.0, -9.8]
+
+    with pytest.raises(CatalogValueError, match="gravity must be a 3-number"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            catalog=str(cat),
+            preset="px4_bad_gravity",
+            peers=[Px4Fake()],
+            run_dir=tmp_path / "r_px4_bad_g",
+        ):
+            pass
+
+
+def test_process_peer_bind_run_uses_checked_ctx_pin_while_preserving_init_pin(tmp_path, monkeypatch):
+    """``ProcessPeer.bind_run`` uses the ``check_pin``-resolved pin across runs while keeping ``_init_pin`` intact."""
+    from nexus_uav.sdk import PeerPin, ProcessPeer
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "proc_pin_quad.usda"))
+    resolved_path = "/opt/tools/alias-v2"
+    seen_runtime_pins: list[str] = []
+
+    class _AliasProcessPeer(ProcessPeer):
+        name = "alias_tool"
+        clock = "on_request"
+        uses_instance = False
+
+        @staticmethod
+        def check_pin(pin: PeerPin) -> PeerPin:
+            if pin.ref != "v2":
+                raise ValueError(f"expected raw alias 'v2', got {pin.ref!r}")
+            return PeerPin(ref=resolved_path, source=pin.source)
+
+        def start(self) -> None:
+            assert self.pin is not None
+            seen_runtime_pins.append(self.pin.ref)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    peer = _AliasProcessPeer(pin=PeerPin(ref="v2", source="caller"))
+    for idx in range(2):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller()],
+            peers=[peer],
+            run_dir=tmp_path / f"r_alias_{idx}",
+        ) as sim:
+            sim.start()
+            assert sim._orch is not None
+            assert sim._orch.settings["peers"]["alias_tool"]["ref"] == resolved_path
+            assert peer.pin is not None and peer.pin.ref == resolved_path
+            assert peer._init_pin is not None and peer._init_pin.ref == "v2"
+    assert seen_runtime_pins == [resolved_path, resolved_path]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_px4_controller_receipt_distinguishes_explicit_instance_zero_and_one(tmp_path, monkeypatch):
+    """Explicit ``instance=0`` and ``instance=1`` produce distinct ``TestedConfig`` declarations."""
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "px4_inst_receipt.usda"))
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController(instance=0)],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_inst0",
+    ) as sim0:
+        assert sim0._orch is not None
+        decl0 = next(d for d in sim0._orch.settings["declarations"] if d["class"].endswith(":Px4MavlinkController"))
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController(instance=1)],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_inst1",
+    ) as sim1:
+        assert sim1._orch is not None
+        decl1 = next(d for d in sim1._orch.settings["declarations"] if d["class"].endswith(":Px4MavlinkController"))
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController()],
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r_default",
+    ) as sim_def:
+        assert sim_def._orch is not None
+        decl_def = next(
+            d for d in sim_def._orch.settings["declarations"] if d["class"].endswith(":Px4MavlinkController")
+        )
+
+    assert decl0["values"]["instance"] == 0
+    assert decl1["values"]["instance"] == 1
+    assert "instance" not in decl_def["values"]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_custom_controller_with_instance_and_target_system_does_not_conflict_with_px4_peer(tmp_path, monkeypatch):
+    """A custom controller defining ``instance`` and ``target_system`` doesn't falsely conflict with ``Px4Fake``."""
+    import numpy as np
+    import warp as wp
+
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = str(quad_author.author(tmp_path / "custom_ctrl_px4_peer.usda"))
+
+    class _IndependentController(Component):
+        role = "controller"
+        name = "independent_ctrl"
+
+        def __init__(self) -> None:
+            self.instance = 5
+            self.target_system = 2
+            self._sig = Signal("controls", wp.float32, shape=(1, 16))
+            self._zeros = np.zeros((1, 16), dtype=np.float32)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctrl", "host", lambda _t: self._sig.write(self._zeros), writes=(self._sig,))]
+
+    ctrl = _IndependentController()
+    fake_peer = Px4Fake()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[ctrl],
+        peers=[fake_peer],
+        run_dir=tmp_path / "r_indep_ctrl",
+    ) as sim:
+        sim.start()
+        assert sim.step() is True
+        assert fake_peer.instance == 0
+        assert ctrl.instance == 5

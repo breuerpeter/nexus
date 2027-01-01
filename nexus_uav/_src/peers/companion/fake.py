@@ -107,7 +107,7 @@ class CompanionFake:
     def bind_run(self, ctx: Any) -> CompanionFake:
         """Bind a Python-constructed :class:`CompanionFake` to the run's instance, serial links, and sensor inputs."""
         self.instance = int(ctx.run_instance)
-        self.pin = self._init_pin if self._init_pin is not None else ctx.pin
+        self.pin = ctx.pin if ctx.pin is not None else self._init_pin
         self.device = self._init_device if self._init_device is not None else getattr(ctx, "device", None)
         self.serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
         self.serial_end = self.serial.get("autopilot")

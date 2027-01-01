@@ -417,7 +417,7 @@ class Px4Sitl(ContainerPeer):
         )
         airframe = self._init_airframe or str(ctx.vehicle_metadata.get("px4_airframe") or "")
         params = self._init_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
-        pin = self._init_pin if self._init_pin is not None else ctx.pin
+        pin = ctx.pin if ctx.pin is not None else self._init_pin
         if pin is None:
             raise ValueError("px4_sitl peer has no resolved pin")
         clean = self._init_clean if self._init_clean is not None else bool(ctx.clean)

@@ -18,7 +18,7 @@ import nexus_uav as nx
 from nexus_uav.companion import Companion, CompanionFake
 from nexus_uav.px4 import Px4Fake
 
-# Live run with an explicit companion peer wired to PX4 and FpvCam:
+# Live run with an explicit companion peer wired to PX4 and FpvCam (requires nexus-uav[rtx] for RTX rendering):
 with nx.Sim(
     "astro_max_fpv",
     scene="empty",
@@ -28,11 +28,13 @@ with nx.Sim(
 ) as sim:
     sim.start()
 
-# Fast test run using in-process fakes with zero external binaries:
+# Fast CPU-only test run using in-process fakes and TestCameraSensor (no external binaries or GPU renderer):
 with nx.Sim(
     "astro_max_fpv",
     scene="empty",
+    device="cpu",
     preset="sitl",
+    registry=nx.Registry({"NexusCameraAPI": nx.TestCameraSensor}),
     peers=[Px4Fake(), CompanionFake(autopilot="px4_sitl", cameras=("FpvCam",))],
 ) as sim:
     sim.start()

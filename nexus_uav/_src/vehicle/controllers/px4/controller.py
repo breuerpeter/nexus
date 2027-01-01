@@ -13,11 +13,11 @@ fields updated in ``fields_updated`` only on a tick that brings a new sample of 
 the last one sent, as PX4's Gazebo Classic bridge does. HIL_GPS, and HIL_STATE_QUATERNION with it, goes out with
 each new GPS sample.
 
-The autopilot itself is a peer of the run, not of this controller: the build starts the PX4
-Software In The Loop (SITL) container, :class:`~nexus_uav._src.peers.px4_sitl.runner.Px4Sitl`,
-when the vehicle declares that peer, and starts nothing when a layer drops the declaration, for an
-autopilot started elsewhere that dials in. The build makes this controller the same way for both: it takes the run's
-Hardware In The Loop (HIL) port and PX4's system id, listens, and speaks to whatever dials in.
+The autopilot itself is an explicit peer of the run, not of this controller: the build starts
+:class:`~nexus_uav._src.peers.px4_sitl.runner.Px4Sitl` when the launch selects that peer (through a
+run preset, ``--peer``, or ``Sim(peers=[...])``), and starts no autopilot peer otherwise so an
+external autopilot can dial in. The build wires this controller the same way for both: it takes the
+run's Hardware In The Loop (HIL) port and PX4's system id, listens, and speaks to whatever dials in.
 """
 
 from __future__ import annotations
@@ -289,13 +289,23 @@ class Px4MavlinkController(Component):
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the PX4 controller from its :class:`~nexus_uav.BuildContext` and attributes."""
-        origin_arr = getattr(getattr(ctx.model, "nexus", None), "geodetic_origin", None)
-        gravity_arr = getattr(ctx.model, "gravity", None)
-        geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0]) if origin_arr is not None else None
-        gravity = tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81)
-        ctrl = cls(instance=ctx.run_instance, geodetic_origin=geodetic_origin, gravity=gravity, **attrs)
-        ctrl._has_px4_peer = "px4_sitl" in getattr(ctx, "peers", ())
+        ctrl = cls(**dict(attrs))
+        ctrl.bind(ctx)
         return ctrl
+
+    def peer_instance_requirement(self) -> tuple[str, int] | None:
+        """Require a managed ``px4_sitl`` peer to share an explicitly configured instance."""
+        return ("px4_sitl", self.instance) if self._explicit_instance else None
+
+    @classmethod
+    def preset_peer_instance_requirement(cls, attrs: Mapping[str, Any]) -> tuple[str, int] | None:
+        """Return an explicit ``px4_sitl`` instance match from preset controller kwargs."""
+        inst_val = attrs.get("instance")
+        if inst_val is None:
+            return None
+        if isinstance(inst_val, bool) or not isinstance(inst_val, int) or inst_val < 0:
+            raise ValueError(f"Px4MavlinkController: instance must be a non-negative integer, got {inst_val!r}")
+        return ("px4_sitl", inst_val)
 
     def bind(self, ctx) -> None:
         """Bind a Python-constructed PX4 controller to the run's instance, model origin/gravity, and active peers."""
@@ -330,6 +340,8 @@ class Px4MavlinkController(Component):
             "obstacle_distance": self.lidar_obstacle_distance,
             "esc_connection_type": self.esc_connection_type,
         }
+        if self._explicit_instance:
+            out["instance"] = self.instance
         if self._inputs:
             out["inputs"] = {sig: list(targets) for sig, targets in sorted(self._inputs.items())}
         if self._explicit_geodetic_origin and self._geodetic_origin is not None:
@@ -392,6 +404,8 @@ class Px4MavlinkController(Component):
             esc_connection_type: MAVLink ``ESC_CONNECTION_TYPE`` byte sent in ``ESC_INFO`` when
                 a vehicle wires ESC telemetry signals (default ``4``, Controller Area Network (CAN)).
         """
+        if instance is not None and (isinstance(instance, bool) or not isinstance(instance, int)):
+            raise ValueError(f"Px4MavlinkController: instance must be an integer, got {instance!r}")
         self._explicit_instance = instance is not None
         resolved_instance = 0 if instance is None else int(instance)
         self._explicit_battery_port = battery_port is not None
@@ -463,8 +477,42 @@ class Px4MavlinkController(Component):
         self.gps_fix_type = 3
         self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
         self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
-        self._geodetic_origin = geodetic_origin
-        self._gravity = np.asarray((0.0, 0.0, -9.81) if gravity is None else gravity, dtype=np.float64)
+        if geodetic_origin is not None:
+            if (
+                isinstance(geodetic_origin, (str, bytes))
+                or not hasattr(geodetic_origin, "__len__")
+                or len(geodetic_origin) != 3
+                or any(
+                    isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not math.isfinite(float(x))
+                    for x in geodetic_origin
+                )
+            ):
+                raise ValueError(
+                    f"Px4MavlinkController: geodetic_origin must be a 3-number (lat, lon, alt) sequence, got {geodetic_origin!r}"
+                )
+            self._geodetic_origin: tuple[float, float, float] | None = (
+                float(geodetic_origin[0]),
+                float(geodetic_origin[1]),
+                float(geodetic_origin[2]),
+            )
+        else:
+            self._geodetic_origin = None
+        if gravity is not None:
+            if (
+                isinstance(gravity, (str, bytes))
+                or not hasattr(gravity, "__len__")
+                or len(gravity) != 3
+                or any(
+                    isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not math.isfinite(float(x))
+                    for x in gravity
+                )
+            ):
+                raise ValueError(
+                    f"Px4MavlinkController: gravity must be a 3-number (gx, gy, gz) vector, got {gravity!r}"
+                )
+            self._gravity = np.asarray([float(x) for x in gravity], dtype=np.float64)
+        else:
+            self._gravity = np.asarray((0.0, 0.0, -9.81), dtype=np.float64)
         self._true_lla: tuple[float, float, float] | None = None
         self._true_vel_ned: tuple[float, float, float] | None = None
         self._true_accel_body: tuple[float, float, float] | None = None

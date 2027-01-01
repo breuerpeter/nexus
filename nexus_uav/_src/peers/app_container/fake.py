@@ -35,7 +35,7 @@ class AppContainerFake:
         """Bind a Python-constructed :class:`AppContainerFake` to the run's pin and instance."""
         self.instance = int(ctx.run_instance)
         if self._init_pin is not None:
-            self.pin = self._init_pin
+            self.pin = ctx.pin if ctx.pin is not None else self._init_pin
         elif self._init_image:
             self.pin = None
         else:

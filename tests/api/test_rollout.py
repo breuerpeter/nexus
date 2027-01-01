@@ -1297,3 +1297,41 @@ def test_rollout_open_loop_rejects_conflicting_python_components_targeting_same_
 
     with pytest.raises(ValueError, match=r"conflicting Python components.*force.*rotor_0"):
         _roll(usd, init, cmds, components=[_ForceComp("force_a", rotor0), _ForceComp("force_b", rotor0)])
+
+
+def test_rollout_open_loop_component_inputs_on_rotor_prim_keeps_motor_wired_to_own_esc(tmp_path) -> None:
+    """Attaching a sensor on ``rotor_0`` requesting ``rotor_1`` voltage keeps ``rotor_0``'s motor on ``rotor_0``'s ESC."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "cross_volt_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.tile(np.array([[0.1, 0.9, 0.5, 0.5]], dtype=np.float32), (25, 1))
+    rotor0 = f"{quad.ROOT}/rotor_0"
+    seen_voltages: list[float] = []
+
+    class _CrossRotorVoltageProbe(Component):
+        role = "sensor"
+        name = "rotor1_volt_probe"
+
+        def __init__(self, prim_path: str) -> None:
+            self.prim_path = prim_path
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_1",)}
+
+        def _sense(self, _tick) -> None:
+            seen_voltages.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
+
+    ref = _roll(usd, init, cmds)
+    with_probe = _roll(usd, init, cmds, components=[_CrossRotorVoltageProbe(rotor0)])
+    # Rotor 0's motor kept rotor 0's low ESC voltage (not hijacked to rotor 1's 0.9 throttle).
+    np.testing.assert_allclose(with_probe.rotor_speeds, ref.rotor_speeds, atol=1e-3)
+    assert float(with_probe.rotor_speeds[0, -1, 1]) > float(with_probe.rotor_speeds[0, -1, 0]) + 150.0
+    # The probe received rotor 1's high voltage (~0.9 * bus) instead of rotor 0's low voltage (~0.1 * bus).
+    assert len(seen_voltages) == 25
+    assert all(v > 10.0 for v in seen_voltages)

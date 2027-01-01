@@ -382,7 +382,7 @@ class Companion:
     def bind_run(self, ctx: Any) -> Companion:
         """Bind a Python-constructed :class:`Companion` to the run's pin, instance, log dir, serial link, and inputs."""
         init_state = (self._init_pin, self._init_device, self._init_serial, self._init_inputs)
-        pin = self._init_pin if self._init_pin is not None else ctx.pin
+        pin = ctx.pin if ctx.pin is not None else self._init_pin
         serial = dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial else None)
         inputs = ctx.input_names or self._init_inputs
         device = self._init_device if self._init_device is not None else getattr(ctx, "device", None)

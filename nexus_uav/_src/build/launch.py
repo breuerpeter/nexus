@@ -16,6 +16,7 @@ import logging
 import math
 import pathlib
 import re
+import typing
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
@@ -57,6 +58,7 @@ from nexus_uav._src.usd.reader import authored_keywords, open_stage, read_connec
 from .assembly import (
     Assembly,
     _output,
+    _read_signal,
     _reads,
     assemble,
     build_component,
@@ -346,9 +348,9 @@ def _resolve_component_inputs(
     by_prim: Mapping[str, list[Any]],
     *,
     preset_prims: set[str] | frozenset[str] = frozenset(),
-) -> dict[str, dict[str, list[str]]]:
-    """Resolve Python-configured ``component_inputs()`` mappings against built components in ``by_prim``."""
-    resolved: dict[str, dict[str, list[str]]] = {}
+) -> list[tuple[str, Any, str, list[str]]]:
+    """Resolve Python-configured ``component_inputs()`` mappings while preserving requesting component identity."""
+    resolved: list[tuple[str, Any, str, list[str]]] = []
     for prim, comps in by_prim.items():
         for comp in comps:
             fn = getattr(comp, "component_inputs", None)
@@ -358,31 +360,33 @@ def _resolve_component_inputs(
             if not requests:
                 continue
             owner_label = f"component {getattr(comp, 'name', None) or type(comp).__name__!r}"
-            comp_inputs: dict[str, list[str]] = {}
             for signal, targets in requests.items():
+                sig_name = str(signal)
                 writers = [
                     (w_prim, w_comp)
                     for w_prim, w_comps in by_prim.items()
                     for w_comp in w_comps
-                    if w_comp is not comp and _output(w_comp, signal) is not None
+                    if w_comp is not comp and _output(w_comp, sig_name) is not None
                 ]
                 try:
-                    if not _reads(comp, str(signal)):
-                        raise ValueError(f"{owner_label} requests {signal!r} input, which it does not read")
+                    read_sig = _read_signal(comp, sig_name)
+                    if read_sig is None:
+                        raise ValueError(f"{owner_label} requests {sig_name!r} input, which it does not read")
                     chosen = [
-                        _match_signal_target(owner_label, signal, str(target), writers, kind="component")
+                        _match_signal_target(owner_label, sig_name, str(target), writers, kind="component")
                         for target in targets
                     ]
+                    if len(chosen) > 1 and typing.get_origin(read_sig.type) is not list:
+                        raise ValueError(
+                            f"{owner_label} on {prim} connects {sig_name!r} to {' and '.join(chosen)}: "
+                            "a connection on an input of one value names one writer, and a list input takes several"
+                        )
                 except ValueError as exc:
                     if prim in preset_prims and not isinstance(exc, CatalogValueError):
                         raise CatalogValueError(str(exc)) from exc
                     raise
                 if chosen:
-                    comp_inputs[str(signal)] = chosen
-            if comp_inputs:
-                merged = dict(resolved.get(prim, {}))
-                merged.update(comp_inputs)
-                resolved[prim] = merged
+                    resolved.append((prim, comp, sig_name, chosen))
     return resolved
 
 
@@ -941,21 +945,32 @@ def build_from_launch(
                         trust_attrs["backend"] = inst_backend
                 check_trust(peer_pins_by_prim.get(spec.prim), trust_attrs)
 
-        # Coordinate an explicitly requested controller instance (such as Px4MavlinkController(instance=1))
-        # before claiming locks so managed peers share that exact instance or fail fast if busy.
-        explicit_ctrl_instances: set[int] = {
-            int(comp.instance)
-            for comp, role, _ in validated_extra
-            if role == "controller" and getattr(comp, "_explicit_instance", False)
-        }
+        # Coordinate explicit component-to-peer instance requirements before claiming locks
+        # so managed peers share that exact instance or fail fast when busy.
+        explicit_peer_instances: set[int] = set()
+        for comp, _, _ in validated_extra:
+            req_fn = getattr(comp, "peer_instance_requirement", None)
+            if callable(req_fn) and (req := req_fn()) is not None:
+                req_peer, req_inst = req
+                if req_peer in specs_by_name:
+                    explicit_peer_instances.add(int(req_inst))
         for spec in effective_preset_controllers:
-            if (inst_val := spec.kwargs.get("instance")) is not None:
-                if isinstance(inst_val, bool) or not isinstance(inst_val, int):
-                    raise CatalogValueError(f"{spec.prim}: controller instance must be an integer, got {inst_val!r}")
-                explicit_ctrl_instances.add(inst_val)
-        if len(explicit_ctrl_instances) > 1:
-            raise ValueError(f"conflicting explicit controller instances: {sorted(explicit_ctrl_instances)}")
-        requested_instance: int | None = next(iter(explicit_ctrl_instances), None)
+            preset_req_fn = getattr(spec.cls, "preset_peer_instance_requirement", None)
+            if callable(preset_req_fn):
+                try:
+                    req = preset_req_fn(spec.kwargs)
+                except ValueError as exc:
+                    if not isinstance(exc, CatalogValueError):
+                        raise CatalogValueError(f"{spec.prim}: {exc}") from exc
+                    raise
+                if req is not None:
+                    req_peer, req_inst = req
+                    if req_peer in specs_by_name:
+                        explicit_peer_instances.add(int(req_inst))
+        if len(explicit_peer_instances) > 1:
+            err_cls = CatalogValueError if effective_preset_controllers else ValueError
+            raise err_cls(f"conflicting explicit peer instance requirements: {sorted(explicit_peer_instances)}")
+        requested_instance: int | None = next(iter(explicit_peer_instances), None)
 
         # Check stage rotor declarations, device selection, and run file paths BEFORE claiming an instance
         # lock or creating run folders so invalid vehicles fail fast without leaking locks.
@@ -1111,7 +1126,7 @@ def build_from_launch(
             all_connections: dict[str, dict[str, list[str]]] = {
                 prim: dict(sigs) for prim, sigs in effective_usd_connections.items()
             }
-            for prim, sigs in (*comp_connections.items(), *peer_connections.items()):
+            for prim, sigs in peer_connections.items():
                 all_connections.setdefault(prim, {}).update(sigs)
 
             # 3. Construct / bind all active and required peers with full stage + model + serial + sensor inputs.
@@ -1174,15 +1189,24 @@ def build_from_launch(
                         pure_required_entries.append((req_spec.prim, peer))
                     needed[name] = pure_required_by_cls[cls]
 
-            px4_peers = [p for p in peers_by_key.values() if getattr(p, "name", None) == "px4_sitl"]
-            for ctrl in built["controller"]:
-                if hasattr(ctrl, "instance") and hasattr(ctrl, "target_system"):
-                    for px4_peer in px4_peers:
-                        peer_inst = getattr(px4_peer, "instance", None)
-                        if peer_inst is not None and int(ctrl.instance) != int(peer_inst):
+            all_managed_peers = [
+                *peers_by_key.values(),
+                *(peer for _, peer in pure_required_entries),
+            ]
+            for comps in by_prim.values():
+                for comp in comps:
+                    req_fn = getattr(comp, "peer_instance_requirement", None)
+                    if not callable(req_fn) or (req := req_fn()) is None:
+                        continue
+                    req_peer, req_inst = req
+                    for peer in all_managed_peers:
+                        if getattr(peer, "name", None) != req_peer:
+                            continue
+                        peer_inst = getattr(peer, "instance", None)
+                        if peer_inst is not None and int(req_inst) != int(peer_inst):
                             raise ValueError(
-                                f"{type(ctrl).__name__} instance {ctrl.instance} does not match managed "
-                                f"px4_sitl peer instance {peer_inst}"
+                                f"{type(comp).__name__} instance {req_inst} does not match managed "
+                                f"{req_peer} peer instance {peer_inst}"
                             )
 
             resolved.tested_config.declarations = [
@@ -1220,6 +1244,7 @@ def build_from_launch(
                 prims=prims_map,
                 peer_inputs=peer_inputs_map,
                 connections=all_connections,
+                component_connections=comp_connections,
                 physics=physics,
             )
             component_entries: list[tuple[str, object]] = [

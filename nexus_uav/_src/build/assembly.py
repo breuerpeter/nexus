@@ -266,17 +266,25 @@ def _by_prim(placed) -> dict[str, list]:
     return out
 
 
-def same_prim_links(by_prim: dict[str, list], authored: dict | None = None) -> list[tuple]:
+def same_prim_links(
+    by_prim: dict[str, list],
+    authored: dict | None = None,
+    *,
+    connected_readers: set[tuple[int, str]] | frozenset[tuple[int, str]] | None = None,
+) -> list[tuple]:
     """The connections a reader takes from its own prim with nothing authored: for each input of one value that
     another component on the reader's prim writes, that writer, so a rotor's motor reads the voltage of the ESC on
     its body. `by_prim` holds the components on each prim, by the prim's path, so two prims that share a name
     stay apart. `authored` are the vehicle's connections by prim: a connection on the reader's prim wins for the
-    component it connects, the one :func:`_reader` picks.
+    component it connects, the one :func:`_reader` picks. `connected_readers` skips specific ``(id(reader), signal)``
+    pairs wired through explicit Python ``component_inputs()`` without hijacking sibling components on the prim.
     """
     links: dict[tuple[int, str], tuple] = {}
     for prim, components in by_prim.items():
         # Each authored input by its reader, so a reader with two keeps both.
         connected = {(id(_reader(by_prim, prim, signal)), signal) for signal in (authored or {}).get(prim, {})}
+        if connected_readers:
+            connected |= set(connected_readers)
         for reader in components:
             for stage in reader.stages():
                 for signal in stage.reads:
@@ -297,9 +305,9 @@ def _reader(by_prim: dict, prim: str, signal: str):
     return next((c for c in by_prim[prim] if _reads(c, signal)), by_prim[prim][0])
 
 
-def _writer(by_prim: dict, prim: str, signal: str):
+def _writer(by_prim: dict, prim: str, signal: str, *, exclude: Any = None):
     """The component on `prim` whose stages write `signal`, or ``None``: the one a connection to that prim names."""
-    return next((c for c in by_prim.get(prim, []) if _output(c, signal) is not None), None)
+    return next((c for c in by_prim.get(prim, []) if c is not exclude and _output(c, signal) is not None), None)
 
 
 # Default scenario. No sensor entry, by design: the scene's PhysicsScene authors its geodetic origin
@@ -393,7 +401,62 @@ def build_physics(vehicle: str, cfg: dict, vehicle_usd):
     return physics
 
 
-def _resolve_authored_links(by_prim: dict[str, list], connections: dict | None, physics: Any) -> list[tuple]:
+def _resolve_reader_links(
+    by_prim: dict[str, list],
+    reader: str,
+    reading: Any,
+    signal: str,
+    writers: list[str],
+    physics: Any,
+    phys_outputs: dict,
+) -> list[tuple]:
+    """Resolve explicit target prim paths for one specific ``reading`` component and ``signal``."""
+    links: list[tuple] = []
+    read_sig = _read_signal(reading, signal)
+    is_list = read_sig is not None and typing.get_origin(read_sig.type) is list
+    if read_sig is not None and len(writers) > 1 and not is_list:
+        reader_name = getattr(reading, "name", None) or type(reading).__name__
+        raise ValueError(
+            f"{reader_name} on {reader} connects {signal!r} to {' and '.join(writers)}: a connection on an "
+            "input of one value names one writer, and a list input takes several"
+        )
+    expected_type = typing.get_args(read_sig.type)[0] if is_list else (read_sig.type if read_sig is not None else None)
+    for writer in writers:
+        component = _writer(by_prim, writer, signal, exclude=reading)
+        if component is not None:
+            links.append((reading, signal, component, signal))
+        elif writer in phys_outputs and (expected_type is None or phys_outputs[writer].type is expected_type):
+            links.append((reading, signal, physics, phys_outputs[writer].name))
+        elif writer in by_prim:
+            target_comp = by_prim[writer][0]
+            target_name = getattr(target_comp, "name", None) or type(target_comp).__name__
+            reader_name = getattr(reading, "name", None) or type(reading).__name__
+            raise ValueError(
+                f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, which writes no {signal!r}"
+            )
+        elif writer in phys_outputs:
+            reader_name = getattr(reading, "name", None) or type(reading).__name__
+            out_type = phys_outputs[writer].type
+            raise ValueError(
+                f"{reader_name} on {reader} connects {signal!r} to {writer}, whose output is "
+                f"{getattr(out_type, '__name__', out_type)}, not {getattr(expected_type, '__name__', expected_type)}"
+            )
+        else:
+            who = type(reading).__name__
+            raise ValueError(
+                f"{who} on {reader} connects {signal!r} to {writer}, which declares no component and is no "
+                "body or joint of the model"
+            )
+    return links
+
+
+def _resolve_authored_links(
+    by_prim: dict[str, list],
+    connections: dict | None,
+    physics: Any,
+    *,
+    skip_readers: set[tuple[int, str]] | frozenset[tuple[int, str]] | None = None,
+) -> list[tuple]:
     """Resolve authored ``nexus:inputs:*`` connections against built components and physics outputs."""
     links: list[tuple] = []
     phys_outputs = getattr(getattr(physics, "outputs", None), "by_label", {})
@@ -404,45 +467,24 @@ def _resolve_authored_links(by_prim: dict[str, list], connections: dict | None, 
                     f"{reader} connects {signal!r} to {' and '.join(writers)}, and declares no component itself"
                 )
             reading = _reader(by_prim, reader, signal)
-            read_sig = _read_signal(reading, signal)
-            is_list = read_sig is not None and typing.get_origin(read_sig.type) is list
-            if read_sig is not None and len(writers) > 1 and not is_list:
-                reader_name = getattr(reading, "name", None) or type(reading).__name__
-                raise ValueError(
-                    f"{reader_name} on {reader} connects {signal!r} to {' and '.join(writers)}: a connection on an "
-                    "input of one value names one writer, and a list input takes several"
-                )
-            expected_type = (
-                typing.get_args(read_sig.type)[0] if is_list else (read_sig.type if read_sig is not None else None)
-            )
-            for writer in writers:
-                component = _writer(by_prim, writer, signal)
-                if component is not None:
-                    links.append((reading, signal, component, signal))
-                elif writer in phys_outputs and (expected_type is None or phys_outputs[writer].type is expected_type):
-                    links.append((reading, signal, physics, phys_outputs[writer].name))
-                elif writer in by_prim:
-                    target_comp = by_prim[writer][0]
-                    target_name = getattr(target_comp, "name", None) or type(target_comp).__name__
-                    reader_name = getattr(reading, "name", None) or type(reading).__name__
-                    raise ValueError(
-                        f"{reader_name} on {reader} connects {signal!r} to {target_name} on {writer}, "
-                        f"which writes no {signal!r}"
-                    )
-                elif writer in phys_outputs:
-                    reader_name = getattr(reading, "name", None) or type(reading).__name__
-                    out_type = phys_outputs[writer].type
-                    raise ValueError(
-                        f"{reader_name} on {reader} connects {signal!r} to {writer}, whose output is "
-                        f"{getattr(out_type, '__name__', out_type)}, not "
-                        f"{getattr(expected_type, '__name__', expected_type)}"
-                    )
-                else:
-                    who = type(reading).__name__
-                    raise ValueError(
-                        f"{who} on {reader} connects {signal!r} to {writer}, which declares no component and is no "
-                        "body or joint of the model"
-                    )
+            if skip_readers and (id(reading), signal) in skip_readers:
+                continue
+            links.extend(_resolve_reader_links(by_prim, reader, reading, signal, writers, physics, phys_outputs))
+    return links
+
+
+def _resolve_component_links(
+    by_prim: dict[str, list],
+    component_connections: list[tuple[str, Any, str, list[str]]] | None,
+    physics: Any,
+) -> list[tuple]:
+    """Resolve explicit per-component ``component_inputs()`` targets without hijacking sibling components."""
+    if not component_connections:
+        return []
+    links: list[tuple] = []
+    phys_outputs = getattr(getattr(physics, "outputs", None), "by_label", {})
+    for reader_prim, reading, signal, writers in component_connections:
+        links.extend(_resolve_reader_links(by_prim, reader_prim, reading, signal, writers, physics, phys_outputs))
     return links
 
 
@@ -452,6 +494,7 @@ def resolve_wiring(
     prims: dict | None = None,
     peer_inputs: dict | None = None,
     connections: dict | None = None,
+    component_connections: list[tuple[str, Any, str, list[str]]] | None = None,
     physics: Any = None,
 ) -> tuple[dict, list[tuple]]:
     """Resolve peer input ends, same-prim links, authored ``nexus:inputs:*`` connections, and flight-controller defaults."""
@@ -467,8 +510,10 @@ def resolve_wiring(
         bucket = by_prim.setdefault(prim, [])
         if end not in bucket:
             bucket.append(end)
-    links = same_prim_links(by_prim, connections)
-    links.extend(_resolve_authored_links(by_prim, connections, physics))
+    connected_readers = {(id(comp), sig) for _, comp, sig, _ in (component_connections or ())}
+    links = same_prim_links(by_prim, connections, connected_readers=connected_readers)
+    links.extend(_resolve_authored_links(by_prim, connections, physics, skip_readers=connected_readers))
+    links.extend(_resolve_component_links(by_prim, component_connections, physics))
     # Auto-bind unwired command elements reading ``controls`` (such as Pure Plant rotor ESCs with no
     # authored ``nexus:inputs:controls``) to the run's flight controller, skipping auxiliary controllers
     # that opt out with ``auto_wire_controls = False`` (such as GimbalController).

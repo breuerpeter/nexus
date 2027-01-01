@@ -281,7 +281,7 @@ class AppContainerPeer(ContainerPeer):
         """Bind a Python-constructed :class:`AppContainerPeer` to the run's pin, instance, and log directory."""
         init_pin = self._init_pin
         if init_pin is not None:
-            pin = init_pin
+            pin = ctx.pin if ctx.pin is not None else init_pin
         elif self._raw_image:
             pin = None
         else:

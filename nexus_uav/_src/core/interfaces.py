@@ -147,6 +147,16 @@ class Component:
         """Return explicit non-sensitive configuration fields for ``TestedConfig`` receipts."""
         return {}
 
+    def peer_instance_requirement(self) -> tuple[str, int] | None:
+        """Return ``(peer_name, instance)`` when this component requires a managed peer on a specific instance."""
+        return None
+
+    @classmethod
+    def preset_peer_instance_requirement(cls, attrs: Mapping[str, Any]) -> tuple[str, int] | None:
+        """Return ``(peer_name, instance)`` requested by preset ``attrs`` before instance claiming."""
+        del attrs
+        return None
+
     def stages(self) -> list[Stage]:
         """The component's per-tick work, in ring order: one or more stages, each declaring what it reads and
         writes. A device stage joins the captured graph; a host stage runs between replays. None by default,

@@ -510,9 +510,12 @@ def _build_rollout_elements(
             if kept:
                 conns[p] = kept
         comp_conns = _resolve_component_inputs(by_prim)
-        for p, sigs in comp_conns.items():
-            conns.setdefault(p, {}).update(sigs)
-        links = assembly.same_prim_links(by_prim, conns) + assembly._resolve_authored_links(by_prim, conns, physics)
+        connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
+        links = (
+            assembly.same_prim_links(by_prim, conns, connected_readers=connected_readers)
+            + assembly._resolve_authored_links(by_prim, conns, physics, skip_readers=connected_readers)
+            + assembly._resolve_component_links(by_prim, comp_conns, physics)
+        )
         return (
             cmd_els,
             act_els,
@@ -541,7 +544,10 @@ def _build_rollout_elements(
     by_prim = assembly._by_prim([(s.prim, c) for s, c in built_drags])
     _merge_extra(cmd_els, act_els, force_els, by_prim)
     comp_conns = _resolve_component_inputs(by_prim)
-    links = assembly._resolve_authored_links(by_prim, comp_conns, physics) if comp_conns else []
+    connected_readers = {(id(comp), sig) for _, comp, sig, _ in comp_conns}
+    links = assembly.same_prim_links(
+        by_prim, None, connected_readers=connected_readers
+    ) + assembly._resolve_component_links(by_prim, comp_conns, physics)
     return (
         cmd_els,
         act_els,
