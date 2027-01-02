@@ -146,16 +146,19 @@ def _format_kwargs(kwargs: dict) -> str:
 
 def _format_preset_peer(name: str, val: object) -> str:
     """Format one peer entry inside ``nexus list`` preset output, preserving off state, refs, and kwargs."""
+    from nexus_uav._src.peers.pins import sanitize_pin_ref
+
     if val is None:
         return f"{name}=off"
     if isinstance(val, str):
-        return f"{name}={val}"
+        return f"{name}={sanitize_pin_ref(val)}"
     ref = getattr(val, "ref", None)
+    safe_ref = sanitize_pin_ref(ref) if isinstance(ref, str) else ref
     kwargs = getattr(val, "kwargs", None) or {}
-    if ref is not None and kwargs:
-        return f"{name}={ref}({_format_kwargs(kwargs)})"
-    if ref is not None:
-        return f"{name}={ref}"
+    if safe_ref is not None and kwargs:
+        return f"{name}={safe_ref}({_format_kwargs(kwargs)})"
+    if safe_ref is not None:
+        return f"{name}={safe_ref}"
     if kwargs:
         return f"{name}({_format_kwargs(kwargs)})"
     return name

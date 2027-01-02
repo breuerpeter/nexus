@@ -8,7 +8,8 @@ Each peer lives in one folder, `<name>/`, with its runner. Peers start strictly 
 - The Micro XRCE-DDS agent peer, [`xrce_agent/`](xrce_agent/), runs in a container whose first start builds its image.
 - The host companion peer, [`companion/`](companion/), runs `mavp2p`, `mediamtx`, and camera advertising with the
   `nexus-uav[companion]` extra, binding camera prims via `cameras=` and its autopilot serial link via `autopilot=`.
-- The generic ARM64 Quick Emulator (QEMU) peer, [`qemu_arm64/`](qemu_arm64/), boots a local Yocto deploy
+- The generic ARM64 Quick Emulator (QEMU) peer, [`qemu_arm64/`](qemu_arm64/) (bundled alias `qemu` unless claimed by
+  a plugin or registry), boots a local Yocto deploy
   directory or remote `<URL>@<sha256>` `.tar` archive via `ProcessPeer` and `fetch_artifact`. It enforces
   `clock = "free"`, parses `qemuboot.conf`, wires Peripheral Component Interconnect (PCI) serial to the autopilot,
   forwards host TCP ports, checks Secure Shell (SSH) readiness, and ships `QemuArm64Fake` with serial loopback.

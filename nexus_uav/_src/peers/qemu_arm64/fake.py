@@ -234,7 +234,8 @@ class QemuArm64Fake:
     @property
     def ssh_port(self) -> int | None:
         """Configured base host TCP port for SSH forwarding, or ``None`` when omitted."""
-        return self._init_ssh_port
+        ssh = self._forwards.get("ssh")
+        return ssh.host_port if ssh is not None else None
 
     @property
     def heartbeat(self) -> bool:
@@ -306,6 +307,8 @@ class QemuArm64Fake:
         with self._lock:
             self._rx_chunks.clear()
             self._rx_buf.clear()
+        self.received.clear()
+        self.last.clear()
         if self.serial_end:
             mavlink_mod: Any = None
             if self._heartbeat:

@@ -143,18 +143,25 @@ def _check_bind_host(raw: Any) -> str:
     if raw is None:
         return "127.0.0.1"
     if not isinstance(raw, str):
-        raise ValueError(f"forward host must be an IP address string, got {type(raw).__name__}")
+        raise ValueError(f"forward host must be an IPv4 address string, got {type(raw).__name__}")
     cleaned = raw.strip()
     if not cleaned:
         return "127.0.0.1"
     if any(ch in cleaned for ch in (",", "\n", "\r", "\x00", " ")):
-        raise ValueError(f"invalid forward bind host {raw!r}; expected an IP address such as '127.0.0.1' or '0.0.0.0'")
+        raise ValueError(
+            f"invalid forward bind host {raw!r}; expected an IPv4 address such as '127.0.0.1' or '0.0.0.0'"
+        )
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError as exc:
         raise ValueError(
-            f"invalid forward bind host {raw!r}; expected an IP address such as '127.0.0.1' or '0.0.0.0'"
+            f"invalid forward bind host {raw!r}; expected an IPv4 address such as '127.0.0.1' or '0.0.0.0'"
         ) from exc
+    if not isinstance(addr, ipaddress.IPv4Address):
+        raise ValueError(
+            f"invalid forward bind host {raw!r}; QEMU user networking supports IPv4 addresses only "
+            "(such as '127.0.0.1' or '0.0.0.0')"
+        )
     return str(addr)
 
 
@@ -311,10 +318,15 @@ def check_pin(pin: PeerPin) -> PeerPin:
         if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
             raise ValueError(f"{pin.source}: {NAME} archive URL {safe_url!r} must not contain embedded userinfo")
         if parsed.scheme == "github":
+            if parsed.query or parsed.fragment:
+                raise ValueError(
+                    f"{pin.source}: invalid github:// URL {safe_url!r}; query parameters and fragments aren't supported"
+                )
             try:
                 _parse_github_url(url)
             except ValueError as exc:
-                raise ValueError(f"{pin.source}: {exc}") from exc
+                msg = str(exc).replace(url, safe_url)
+                raise ValueError(f"{pin.source}: {msg}") from None
         elif parsed.scheme == "s3":
             if parsed.query or parsed.fragment or not parsed.netloc or not parsed.path.lstrip("/"):
                 raise ValueError(f"{pin.source}: invalid s3:// URL {safe_url!r}; expected s3://<bucket>/<key>")
@@ -529,8 +541,7 @@ def command(
     fwd_rules: list[str] = []
     for name, fwd in resolved.items():
         host_port = _check_instance_port(fwd.host_port, instance, label=f"forward {name!r} host_port")
-        host_expr = f"[{fwd.host}]" if ":" in fwd.host else fwd.host
-        fwd_rules.append(f"hostfwd=tcp:{host_expr}:{host_port}-:{fwd.guest_port}")
+        fwd_rules.append(f"hostfwd=tcp:{fwd.host}:{host_port}-:{fwd.guest_port}")
     netdev = f"user,id=net0,{','.join(fwd_rules)}" if fwd_rules else "user,id=net0"
     mem = str(knob["mem"]).strip()
     smp = str(knob["smp"]).strip()
@@ -576,7 +587,7 @@ def command(
 
 def _sshd_answers(port: int, *, host: str = "127.0.0.1") -> bool:
     """Return whether a TCP listener on ``host:port`` answers with an SSH identification banner."""
-    connect_host = "127.0.0.1" if host in ("", "0.0.0.0", "*") else ("::1" if host == "::" else host)
+    connect_host = "127.0.0.1" if host in ("", "0.0.0.0", "*") else host
     try:
         with socket.create_connection((connect_host, port), timeout=2.0) as sock:
             sock.settimeout(2.0)
@@ -989,7 +1000,8 @@ class QemuArm64Peer(ProcessPeer):
     @property
     def ssh_port(self) -> int | None:
         """Configured base host TCP port for SSH forwarding, or ``None`` when omitted."""
-        return self._init_ssh_port
+        ssh = self._forwards.get("ssh")
+        return ssh.host_port if ssh is not None else None
 
     @property
     def boot_timeout(self) -> float:
@@ -1049,11 +1061,19 @@ class QemuArm64Peer(ProcessPeer):
         """Resolve the image, boot the ARM64 guest, and wait until its SSH daemon answers.
 
         Raises:
-            RunError: A project-selected pin isn't explicitly trusted, ``qemu-system-aarch64`` isn't installed,
-                exits during boot, or doesn't answer on the forwarded SSH port within :attr:`start_timeout`;
-                the message names ``console.log``.
+            RunError: A project-selected pin isn't explicitly trusted, a configured host forward port is already in
+                use, ``qemu-system-aarch64`` isn't installed, exits during boot, or doesn't answer on the forwarded
+                SSH port within :attr:`start_timeout`; the message names ``console.log``.
             RuntimeError: Fetching, hash verification, extraction, or ``zstd`` decompression failed.
         """
+        self.check_launch_trust(self.pin)
+        for link_name, fwd in self._forwards.items():
+            host_port = _check_instance_port(fwd.host_port, self.instance, label=f"forward {link_name!r} host_port")
+            if not port_free(fwd.host, host_port):
+                raise RunError(
+                    f"{NAME} forward {link_name!r} port {fwd.host}:{host_port} is already in use; "
+                    "free the port or choose another instance"
+                )
         try:
             super().start()
         except FileNotFoundError as exc:
