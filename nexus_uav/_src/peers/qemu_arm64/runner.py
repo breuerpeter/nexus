@@ -30,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -307,7 +308,10 @@ def check_pin(pin: PeerPin) -> PeerPin:
         raise ValueError(f"{pin.source}: the {NAME} pin must be a non-empty single-line reference, got {pin.ref!r}")
     if _is_archive_ref(ref):
         url, sep, sha = ref.rpartition("@")
-        parsed = urlparse(url) if sep else None
+        try:
+            parsed = urlparse(url) if sep else None
+        except ValueError:
+            parsed = None
         if not sep or parsed is None or parsed.scheme not in _SCHEMES or not _SHA256.fullmatch(sha):
             schemes = ", ".join(f"{s}://" for s in _SCHEMES)
             raise ValueError(
@@ -585,13 +589,29 @@ def command(
     return argv
 
 
+_SSH_PROBE_MAX_BYTES = 4096
+_SSH_PROBE_TIMEOUT = 2.0
+
+
 def _sshd_answers(port: int, *, host: str = "127.0.0.1") -> bool:
-    """Return whether a TCP listener on ``host:port`` answers with an SSH identification banner."""
+    """Return whether a TCP listener on ``host:port`` answers with an SSH identification line."""
     connect_host = "127.0.0.1" if host in ("", "0.0.0.0", "*") else host
+    deadline = time.monotonic() + _SSH_PROBE_TIMEOUT
     try:
-        with socket.create_connection((connect_host, port), timeout=2.0) as sock:
-            sock.settimeout(2.0)
-            return sock.recv(4).startswith(b"SSH")
+        with socket.create_connection((connect_host, port), timeout=_SSH_PROBE_TIMEOUT) as sock:
+            buf = bytearray()
+            while len(buf) < _SSH_PROBE_MAX_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                sock.settimeout(remaining)
+                chunk = sock.recv(_SSH_PROBE_MAX_BYTES - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if any(line.startswith(b"SSH-") for line in bytes(buf).splitlines()):
+                    return True
+            return any(line.startswith(b"SSH-") for line in bytes(buf).splitlines())
     except OSError:
         return False
 
@@ -652,15 +672,27 @@ def _fetch_archive(
     """Download and sha256-verify an archive through the shared :func:`~nexus_uav._src.assets.resolver.fetch` helper."""
     try:
         return fetch_artifact(url, sha, cache_dir=downloads_root, timeout=timeout, auth=auth)
-    except RuntimeError as exc:
+    except Exception as exc:
         safe = sanitize_url(url)
-        if safe != url:
-            msg = str(exc).replace(url, safe)
+        if safe == url:
+            raise
+        msg = str(exc).replace(url, safe)
+        try:
             parsed = urlparse(url)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
             if parsed.query:
                 msg = msg.replace(parsed.query, "<redacted>")
-            raise type(exc)(msg) from None
-        raise
+            if parsed.fragment:
+                msg = msg.replace(f"#{parsed.fragment}", "")
+            if parsed.password:
+                msg = msg.replace(parsed.password, "<redacted>")
+        try:
+            rebuilt: Exception = type(exc)(msg)
+        except TypeError:
+            rebuilt = RuntimeError(msg)
+        raise rebuilt from None
 
 
 def image(

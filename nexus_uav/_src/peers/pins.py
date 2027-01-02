@@ -29,24 +29,35 @@ TRUST_PROJECT_PINS_ENV = "NEXUS_TRUST_PROJECT_PINS"
 """Environment variable (``1``) opting in to executing project-catalog or project-preset peer pins on the host."""
 
 
+def _redacted_malformed_url(url: str) -> str:
+    """Return a safe placeholder for a malformed URL without echoing credentials or query values."""
+    scheme, sep, _ = url.partition("://")
+    if sep and scheme and scheme.replace("+", "").replace("-", "").replace(".", "").isalnum():
+        return f"{scheme}://<invalid-url>"
+    return "<invalid-url>"
+
+
 def sanitize_url(url: str) -> str:
     """Strip userinfo, redact query strings, and drop fragments from a URL before logging or recording in receipts."""
-    parsed = urlparse(url)
-    if not parsed.scheme:
-        return url
-    has_userinfo = parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
-    if not has_userinfo and not parsed.query and not parsed.fragment:
-        return url
-    host = parsed.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
     try:
-        port = parsed.port
+        parsed = urlparse(url)
+        if not parsed.scheme:
+            return url
+        has_userinfo = parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+        if not has_userinfo and not parsed.query and not parsed.fragment:
+            return url
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        query = "<redacted>" if parsed.query else ""
+        return urlunparse((parsed.scheme, netloc, parsed.path, "", query, ""))
     except ValueError:
-        port = None
-    netloc = f"{host}:{port}" if port is not None else host
-    query = "<redacted>" if parsed.query else ""
-    return urlunparse((parsed.scheme, netloc, parsed.path, "", query, ""))
+        return _redacted_malformed_url(url)
 
 
 def sanitize_pin_ref(ref: str) -> str:

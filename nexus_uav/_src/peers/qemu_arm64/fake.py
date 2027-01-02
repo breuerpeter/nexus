@@ -400,18 +400,19 @@ class QemuArm64Fake:
             srcComponent=mavlink.MAV_COMP_ID_ONBOARD_COMPUTER,
         )
         mav.robust_parsing = True
-        hb_bytes = mav.heartbeat_encode(
-            mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
-            mavlink.MAV_AUTOPILOT_INVALID,
-            0,
-            0,
-            mavlink.MAV_STATE_ACTIVE,
-        ).pack(mav)
         next_hb = 0.0
         try:
             while not self._stop.is_set():
                 now = time.monotonic()
                 if now >= next_hb:
+                    hb_bytes = mav.heartbeat_encode(
+                        mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
+                        mavlink.MAV_AUTOPILOT_INVALID,
+                        0,
+                        0,
+                        mavlink.MAV_STATE_ACTIVE,
+                    ).pack(mav)
+                    mav.seq = (mav.seq + 1) & 0xFF
                     _write_all(fd, hb_bytes, self._stop)
                     next_hb = now + HEARTBEAT_PERIOD
                 try:

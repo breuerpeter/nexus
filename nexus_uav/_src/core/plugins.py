@@ -371,20 +371,9 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
     return result
 
 
-_BUNDLED_PEER_ALIASES: Mapping[str, str] = MappingProxyType({"qemu": "qemu_arm64"})
-
-
-def canonical_peer_name(name: str, *, registry: Any = None) -> str:
-    """Return the normalized peer key name, expanding bundled aliases unless claimed by a plugin or registry."""
-    stripped = name.strip()
-    target = _BUNDLED_PEER_ALIASES.get(stripped)
-    if target is None:
-        return stripped
-    if registry is not None and callable(tier_fn := getattr(registry, "source_tier", None)) and tier_fn(stripped) >= 1:
-        return stripped
-    if stripped in plugin_registry_keys():
-        return stripped
-    return target
+def canonical_peer_name(name: str) -> str:
+    """Return the normalized peer key name."""
+    return name.strip()
 
 
 def merged_registry_entries() -> Mapping[str, Target]:
@@ -427,9 +416,7 @@ def plugin_registry_keys() -> frozenset[str]:
     """Return cached component and peer keys claimed by installed plugins (excluding bundled-only entries)."""
     merged_registry_entries()
     with _PLUGINS_LOCK:
-        if _CACHED_PLUGIN_KEYS is not None:
-            return _CACHED_PLUGIN_KEYS
-    return frozenset(key for loaded in discover_plugins() for key in (*loaded.plugin.components, *loaded.plugin.peers))
+        return _CACHED_PLUGIN_KEYS if _CACHED_PLUGIN_KEYS is not None else frozenset()
 
 
 def merged_peer_names() -> set[str]:

@@ -169,7 +169,7 @@ def test_public_companion_exports_resolve_qemu_arm64_classes():
     assert isinstance(QemuArm64Fake(), nx.Peer)
     assert (QemuArm64Peer.name, QemuArm64Peer.clock) == ("qemu_arm64", "free")
     assert (QemuArm64Fake.name, QemuArm64Fake.clock) == ("qemu_arm64", "free")
-    assert canonical_peer_name("qemu") == "qemu_arm64"
+    assert canonical_peer_name("qemu") == "qemu"
     assert canonical_peer_name(" qemu_arm64 ") == "qemu_arm64"
 
 
@@ -2003,8 +2003,8 @@ def test_credential_bearing_urls_rejected_or_redacted_in_logs_and_receipts(tmp_p
 
 
 @pytest.mark.usefixtures("warp_cpu")
-def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkeypatch):
-    """``--peer qemu=...`` aliases ``qemu_arm64`` by default without shadowing a plugin registering ``peers={'qemu': ...}``."""
+def test_downstream_plugin_and_registry_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkeypatch):
+    """Registering ``qemu_arm64`` never shadows a custom plugin or local ``Registry`` peer named ``qemu``."""
     from nexus_uav._src.core import plugins as plugins_mod
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -2012,11 +2012,11 @@ def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkey
     monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
     monkeypatch.delenv("NEXUS_QEMU_ARM64_REF", raising=False)
 
-    folder_a = _image_dir(tmp_path, name="alias_deploy_a")
-    folder_b = _image_dir(tmp_path, name="alias_deploy_b")
+    folder_a = _image_dir(tmp_path, name="no_shadow_deploy")
     veh = sv.vehicle(tmp_path)
 
     started_generic: list[str] = []
+    started_custom: list[str] = []
 
     class _RecordingGenericQemu(QemuArm64Peer):
         def start(self) -> None:
@@ -2030,95 +2030,6 @@ def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkey
 
         def stop(self) -> None:
             self._fake_up = False
-
-    # 1. With no downstream plugin claiming "qemu", --peer qemu=<dir>, --no-peer qemu, and preset `qemu:` resolve qemu_arm64.
-    plugins_mod.clear_plugin_cache()
-    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: ())
-    alias_cat = tmp_path / "alias.catalog.yaml"
-    alias_cat.write_text(
-        yaml.safe_dump(
-            {
-                "vehicles": {"v": {"usd": {"path": str(veh)}}},
-                "scenes": {"s": {"usd": {"path": sv.SCENE}}},
-                "presets": {
-                    "via_alias": {
-                        "controllers": [{"name": "standin_ctrl"}],
-                        "peers": {
-                            "px4_sitl": {},
-                            "qemu": {"ref": str(folder_a), "kwargs": {"autopilot": "px4_sitl", "ssh_port": None}},
-                        },
-                        "runtime": {"device": "cpu", "rtf": 1.0},
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    reg_generic = sv.components(
-        standin_ctrl=sv.Controller, px4_sitl=_StandInAutopilot, qemu_arm64=_RecordingGenericQemu
-    )
-
-    # `--peer qemu=<dir>` overrides the preset pin without requiring NEXUS_TRUST_PROJECT_PINS.
-    with nx.Sim(
-        "v",
-        scene="s",
-        catalog=str(alias_cat),
-        preset="via_alias",
-        peers={"qemu": str(folder_b)},
-        registry=reg_generic,
-        run_dir=tmp_path / "run_alias_cli",
-    ) as sim_alias:
-        sim_alias.start()
-    assert started_generic == [str(folder_b)]
-
-    # Trusted preset with `qemu:` runs QemuArm64Peer cleanly.
-    started_generic.clear()
-    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
-    with nx.Sim(
-        "v",
-        scene="s",
-        catalog=str(alias_cat),
-        preset="via_alias",
-        registry=reg_generic,
-        run_dir=tmp_path / "run_alias_preset",
-    ) as sim_preset_alias:
-        sim_preset_alias.start()
-    assert started_generic == [str(folder_a)]
-    monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
-
-    # `--no-peer qemu` disables the preset's qemu_arm64 peer cleanly so rtf=0 runs.
-    started_generic.clear()
-    with nx.Sim(
-        "v",
-        scene="s",
-        catalog=str(alias_cat),
-        preset="via_alias",
-        peers={"qemu": None},
-        rtf=0.0,
-        registry=reg_generic,
-        run_dir=tmp_path / "run_alias_disable",
-    ) as sim_no_alias:
-        sim_no_alias.start()
-    assert started_generic == []
-
-    # Duplicate `qemu` + `qemu_arm64` in one launch fails loudly when no plugin claims `qemu`.
-    dup_launch = LaunchConfig.from_dict(
-        {
-            "vehicle": "v",
-            "scene": "s",
-            "catalog": str(alias_cat),
-            "peers": {"qemu": str(folder_a), "qemu_arm64": str(folder_b)},
-            "runtime": {"device": "cpu", "rtf": 1.0},
-        }
-    )
-    with pytest.raises(CatalogValueError, match="duplicate peer entry for 'qemu_arm64'"):
-        L.build_from_launch(
-            dup_launch, components=reg_generic, extra_components=[sv.Controller()], run_dir=tmp_path / "run_dup_alias"
-        )
-
-    # 2. With a downstream plugin registering peers={"qemu": _CustomQemuPeer}, `qemu` resolves the plugin peer
-    # end-to-end while `qemu_arm64` still resolves QemuArm64Peer with zero shadowing.
-    started_custom: list[str] = []
 
     class _CustomQemuPeer:
         name = "qemu"
@@ -2148,6 +2059,28 @@ def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkey
         def alive(self) -> bool:
             return self._up
 
+    # 1. Local Registry entry named "qemu" works beside "qemu_arm64" with zero shadowing.
+    reg_local = sv.components(
+        standin_ctrl=sv.Controller,
+        px4_sitl=_StandInAutopilot,
+        qemu=_CustomQemuPeer,
+        qemu_arm64=_RecordingGenericQemu,
+    )
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers={"px4_sitl": True, "qemu": "custom-local:v1", "qemu_arm64": str(folder_a)},
+        registry=reg_local,
+        run_dir=tmp_path / "run_local_registry_qemu",
+    ) as sim_local:
+        sim_local.start()
+    assert started_custom == ["custom-local:v1"]
+    assert started_generic == [str(folder_a)]
+
+    # 2. Installed plugin registering peers={"qemu": _CustomQemuPeer} resolves cleanly alongside qemu_arm64.
     loaded = plugins_mod.LoadedPlugin(
         plugin=plugins_mod.NexusPlugin(name="custom_qemu_plugin", peers={"qemu": _CustomQemuPeer}),
         entry_name="custom_qemu",
@@ -2171,7 +2104,7 @@ def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkey
                     "presets": {
                         "custom_preset": {
                             "controllers": [{"name": "standin_ctrl"}],
-                            "peers": {"qemu": {"ref": "custom-image:v1"}},
+                            "peers": {"qemu": {"ref": "custom-plugin:v1"}},
                             "runtime": {"device": "cpu", "rtf": 1.0},
                         }
                     },
@@ -2179,7 +2112,10 @@ def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkey
             ),
             encoding="utf-8",
         )
-        # Preset `qemu:` and `--peer qemu=...` run _CustomQemuPeer.
+        reg_generic = sv.components(
+            standin_ctrl=sv.Controller, px4_sitl=_StandInAutopilot, qemu_arm64=_RecordingGenericQemu
+        )
+        started_custom.clear()
         with nx.Sim(
             "v",
             scene="s",
@@ -2189,24 +2125,7 @@ def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(tmp_path, monkey
             run_dir=tmp_path / "run_custom_preset",
         ) as sim_custom_preset:
             sim_custom_preset.start()
-        assert started_custom == ["custom-image:v1"]
-
-        started_custom.clear()
-        started_generic.clear()
-        # Running both `--peer qemu=...` (plugin) and `--peer qemu_arm64=...` (bundled) runs both cleanly.
-        with nx.Sim(
-            str(veh),
-            scene=sv.SCENE,
-            device="cpu",
-            rtf=1.0,
-            components=[sv.Controller()],
-            peers={"px4_sitl": True, "qemu": "custom-image:v2", "qemu_arm64": str(folder_a)},
-            registry=reg_generic,
-            run_dir=tmp_path / "run_both_peers",
-        ) as sim_both:
-            sim_both.start()
-        assert started_custom == ["custom-image:v2"]
-        assert started_generic == [str(folder_a)]
+        assert started_custom == ["custom-plugin:v1"]
     finally:
         plugins_mod.clear_plugin_cache()
 
@@ -2587,3 +2506,157 @@ def test_ssh_port_property_and_receipt_derive_from_normalized_forwards(tmp_path)
     assert "ssh_port" not in peer_no_ssh.receipt_config()
     assert fake_no_ssh.ssh_port is None
     assert "ssh_port" not in fake_no_ssh.receipt_config()
+
+
+def test_fetch_archive_redacts_invalid_url_query_from_real_resolver(tmp_path):
+    """Transport errors such as ``http.client.InvalidURL`` scrub presigned query strings before propagating."""
+    import http.client
+
+    secret = "top-secret-invalid-url-sig"
+    sha = "a" * 64
+    bad_space_ref = f"https://127.0.0.1/guest image.tar?X-Amz-Signature={secret}@{sha}"
+
+    with pytest.raises(http.client.InvalidURL) as exc_info:
+        image(PeerPin(ref=bad_space_ref, source="launch"), cache=tmp_path / "invalid_url_cache")
+    msg = str(exc_info.value)
+    assert secret not in msg
+    assert "X-Amz-Signature" not in msg
+    assert "<redacted>" in msg
+    assert exc_info.value.__cause__ is None
+
+
+def test_qemu_fake_heartbeat_advances_mavlink_sequence_numbers(monkeypatch):
+    """``QemuArm64Fake(heartbeat=True)`` encodes each outgoing heartbeat with an advancing MAVLink sequence number."""
+    from pymavlink.dialects.v20 import common as mavlink
+
+    import nexus_uav._src.peers.qemu_arm64.fake as fake_mod
+
+    monkeypatch.setattr(fake_mod, "HEARTBEAT_PERIOD", 0.02)
+    link = SerialLink("autopilot")
+    fake = QemuArm64Fake(serial={"autopilot": link.ends[0]}, heartbeat=True)
+    peer_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    parser = mavlink.MAVLink(None)
+    seqs: list[int] = []
+    try:
+        if os.isatty(peer_fd):
+            tty.setraw(peer_fd)
+        fake.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(seqs) < 3:
+            if not select.select([peer_fd], [], [], 0.05)[0]:
+                continue
+            chunk = os.read(peer_fd, 4096)
+            for msg in parser.parse_buffer(chunk) or []:
+                if msg.get_type() == "HEARTBEAT":
+                    seqs.append(msg.get_seq())
+        assert len(seqs) >= 3
+        assert seqs[1] == (seqs[0] + 1) & 0xFF
+        assert seqs[2] == (seqs[1] + 1) & 0xFF
+    finally:
+        fake.stop()
+        os.close(peer_fd)
+        link.stop()
+
+
+def test_sshd_answers_handles_preliminary_greeting_and_fragmented_banner():
+    """``_sshd_answers`` accepts preliminary greeting lines and fragmented ``SSH-`` prefixes while rejecting non-SSH."""
+
+    def _run_banner_server(chunks: list[tuple[float, bytes]]) -> bool:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = int(server.getsockname()[1])
+
+        def _serve() -> None:
+            server.settimeout(2.0)
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                for delay, payload in chunks:
+                    if delay > 0:
+                        time.sleep(delay)
+                    conn.sendall(payload)
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        try:
+            return runner._sshd_answers(port, host="127.0.0.1")
+        finally:
+            thread.join(timeout=2.0)
+            server.close()
+
+    assert _run_banner_server([(0.0, b"Welcome to guest\r\n"), (0.02, b"SSH-2.0-OpenSSH_9.6\r\n")]) is True
+    assert _run_banner_server([(0.0, b"SS"), (0.02, b"H-2.0-OpenSSH_9.6\r\n")]) is True
+    assert _run_banner_server([(0.0, b"HTTP/1.1 200 OK\r\n\r\n")]) is False
+
+
+def test_sanitize_pin_ref_and_cli_list_handle_malformed_urls_safely(tmp_path, capsys):
+    """Malformed URLs in unselected presets never crash ``sanitize_pin_ref`` or ``nexus list`` and never echo secrets."""
+    from nexus_uav._src.peers.pins import sanitize_pin_ref
+
+    secret = "malformed-url-secret"
+    sha = "b" * 64
+    malformed = f"https://[::1/guest.tar?token={secret}"
+    malformed_pinned = f"{malformed}@{sha}"
+
+    assert sanitize_pin_ref(malformed) == "https://<invalid-url>"
+    assert sanitize_pin_ref(malformed_pinned) == f"https://<invalid-url>@{sha}"
+    assert secret not in sanitize_pin_ref(malformed)
+    assert secret not in sanitize_pin_ref(malformed_pinned)
+
+    veh = sv.vehicle(tmp_path)
+    cat = tmp_path / "malformed_preset.catalog.yaml"
+    cat.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"v": {"usd": {"path": str(veh)}}},
+                "scenes": {"s": {"usd": {"path": sv.SCENE}}},
+                "presets": {
+                    "bad_url_preset": {
+                        "peers": {"qemu_arm64": {"ref": malformed_pinned}},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cli_main(["list", "--catalog", str(cat)])
+    out = capsys.readouterr().out
+    assert f"https://<invalid-url>@{sha}" in out
+    assert secret not in out
+
+
+def test_catalog_pin_replacement_warning_redacts_presigned_urls(tmp_path, caplog):
+    """Catalog pin replacement warnings redact presigned query parameters on both the old and new pins."""
+    import logging
+
+    from nexus_uav._src.config.catalog import CatalogSource, load_sources
+
+    sha_a = "c" * 64
+    sha_b = "d" * 64
+    secret_a = "plugin-presigned-secret"
+    secret_b = "project-presigned-secret"
+    cat_a = tmp_path / "plugin.catalog.yaml"
+    cat_b = tmp_path / "project.catalog.yaml"
+    cat_a.write_text(
+        yaml.safe_dump({"pins": {"qemu_arm64": f"https://cdn.example.com/a.tar?X-Amz-Signature={secret_a}@{sha_a}"}}),
+        encoding="utf-8",
+    )
+    cat_b.write_text(
+        yaml.safe_dump({"pins": {"qemu_arm64": f"https://cdn.example.com/b.tar?X-Amz-Signature={secret_b}@{sha_b}"}}),
+        encoding="utf-8",
+    )
+    sources = [
+        CatalogSource(kind="plugin", name="acme", path=cat_a),
+        CatalogSource(kind="project", name="project", path=cat_b),
+    ]
+    with caplog.at_level(logging.WARNING, logger="nexus"):
+        load_sources(sources)
+    assert f"https://cdn.example.com/a.tar?<redacted>@{sha_a}" in caplog.text
+    assert f"https://cdn.example.com/b.tar?<redacted>@{sha_b}" in caplog.text
+    assert secret_a not in caplog.text
+    assert secret_b not in caplog.text
+    assert "X-Amz-Signature" not in caplog.text

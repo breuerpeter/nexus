@@ -559,30 +559,20 @@ def build_from_launch(
     vehicle_usd.stage = stage
     vehicle_usd.stage_data = stage_data
     try:
-        launch_overrides = (
-            _canonicalize_peer_overrides(resolved.effective_peers, registry=registry)
-            if resolved.effective_peers
-            else {}
-        )
-        canonical_pin_sources = {
-            canonical_peer_name(name, registry=registry): source
-            for name, source in (resolved.peer_pin_sources or {}).items()
-        }
+        launch_overrides = LaunchConfig._check_peers(resolved.effective_peers) if resolved.effective_peers else {}
         preset_spec = resolved.preset_spec
         preset_name = resolved.tested_config.preset or ""
-        launch_override_canonicals = {canonical_peer_name(k, registry=registry) for k in launch_overrides} | set(
-            launch_overrides
-        )
-        explicit_enabled = {
-            canonical_peer_name(k, registry=registry) for k, ref in launch_overrides.items() if ref is not None
-        } | {k for k, ref in launch_overrides.items() if ref is not None}
+        launch_override_canonicals = {canonical_peer_name(k) for k in launch_overrides} | set(launch_overrides)
+        explicit_enabled = {canonical_peer_name(k) for k, ref in launch_overrides.items() if ref is not None} | {
+            k for k, ref in launch_overrides.items() if ref is not None
+        }
         preset_disabled = (
             {
-                canonical_peer_name(name, registry=registry)
+                canonical_peer_name(name)
                 for name, val in preset_spec.peers.items()
                 if val is None
                 and name not in launch_overrides
-                and canonical_peer_name(name, registry=registry) not in launch_override_canonicals
+                and canonical_peer_name(name) not in launch_override_canonicals
             }
             if preset_spec is not None
             else set()
@@ -591,14 +581,14 @@ def build_from_launch(
         effective_preset_disabled = preset_disabled - explicit_peer_names
         requested_disabled = (
             {
-                canonical_peer_name(name, registry=registry)
+                canonical_peer_name(name)
                 for name, ref in launch_overrides.items()
-                if ref is None and canonical_peer_name(name, registry=registry) not in explicit_peer_names
+                if ref is None and canonical_peer_name(name) not in explicit_peer_names
             }
             | {
                 name
                 for name, ref in launch_overrides.items()
-                if ref is None and canonical_peer_name(name, registry=registry) not in explicit_peer_names
+                if ref is None and canonical_peer_name(name) not in explicit_peer_names
             }
             | effective_preset_disabled
         )
@@ -696,7 +686,6 @@ def build_from_launch(
             required_peers,
             applied_overrides,
             skipped_names=skipped_peer_names,
-            registry=registry,
         )
 
         # Merge configured peers that match component-required peers (such as preset-configured ovrtx).
@@ -769,7 +758,6 @@ def build_from_launch(
             preset_pins=resolved.preset_peer_pins,
             preset_origin_kind=resolved.preset_origin_kind,
             preset_origin_name=resolved.preset_origin_name,
-            registry=registry,
         )
         peer_pins: dict[str, PeerPin | None] = {}
         peer_pins_by_prim: dict[str, PeerPin | None] = {}
@@ -815,7 +803,7 @@ def build_from_launch(
                         pin_layers,
                         peer_overrides,
                         preset_pin=preset_pin,
-                        pin_sources_override=canonical_pin_sources,
+                        pin_sources_override=resolved.peer_pin_sources,
                     )
                 except ValueError as exc:
                     if not isinstance(exc, CatalogValueError):
@@ -1402,9 +1390,7 @@ def _run_required(
     clean = False
     if resolved_launch is not None:
         launch_overrides = (
-            _canonicalize_peer_overrides(resolved_launch.effective_peers, registry=registry)
-            if resolved_launch.effective_peers
-            else {}
+            LaunchConfig._check_peers(resolved_launch.effective_peers) if resolved_launch.effective_peers else {}
         )
         preset_spec = resolved_launch.preset_spec
         pin_layers = resolved_launch.pin_sources or resolved_launch.tested_config.catalogs
@@ -1412,10 +1398,7 @@ def _run_required(
         preset_name = resolved_launch.tested_config.preset or ""
         preset_origin_kind = resolved_launch.preset_origin_kind
         preset_origin_name = resolved_launch.preset_origin_name
-        pin_sources_override = {
-            canonical_peer_name(name, registry=registry): source
-            for name, source in (resolved_launch.peer_pin_sources or {}).items()
-        }
+        pin_sources_override = resolved_launch.peer_pin_sources
         vehicle_metadata = resolved_launch.raw_vehicle_metadata or resolved_launch.tested_config.vehicle_metadata
         clean = resolved_launch.tested_config.runtime.clean
     else:
@@ -1817,7 +1800,7 @@ def _apply_launch_peer_entries(
     for raw_name, val in launch_overrides.items():
         if val is None:
             continue
-        name = canonical_peer_name(raw_name, registry=registry)
+        name = canonical_peer_name(raw_name)
         if name in existing_names:
             continue
         peer_cls = registry.resolve(name)
@@ -1839,36 +1822,17 @@ def _apply_launch_peer_entries(
     return out
 
 
-def _canonicalize_peer_overrides(
-    raw: Mapping[str, str | bool | None],
-    *,
-    registry: Registry | None = None,
-) -> dict[str, str | bool | None]:
-    """Check and normalize peer override keys via :func:`canonical_peer_name`, rejecting alias collisions."""
-    cleaned = LaunchConfig._check_peers(dict(raw))
-    out: dict[str, str | bool | None] = {}
-    seen_raw: dict[str, str] = {}
-    for name, val in cleaned.items():
-        canonical = canonical_peer_name(name, registry=registry)
-        if canonical in out:
-            raise CatalogValueError(f"duplicate peer entry for {canonical!r} ({seen_raw[canonical]!r} and {name!r})")
-        seen_raw[canonical] = name
-        out[canonical] = val
-    return out
-
-
 def _apply_peer_overrides(
     configured: list[PeerSpec],
     required_peers: dict[str, type],
     overrides: dict[str, str | bool | None],
     *,
     skipped_names: set[str] | None = None,
-    registry: Registry | None = None,
 ) -> tuple[list[PeerSpec], list[str], dict[str, str | bool | None]]:
     """Re-check ``launch.peers`` overrides and drop turned-off peers before launch."""
     if not overrides:
         return configured, [], {}
-    cleaned = _canonicalize_peer_overrides(overrides, registry=registry)
+    cleaned = LaunchConfig._check_peers(overrides)
     skipped = skipped_names or set()
     configured_names = {spec.name for spec in configured} | skipped
     required_names = {cls.name for cls in required_peers.values()} | set(required_peers)
@@ -2024,7 +1988,7 @@ def _check_preset_disabled_peers(
     for raw_name, peer_val in preset_spec.peers.items():
         if peer_val is not None:
             continue
-        canonical = canonical_peer_name(raw_name, registry=registry)
+        canonical = canonical_peer_name(raw_name)
         _check_known_preset_peer_name(
             preset_name,
             raw_name,
@@ -2120,15 +2084,8 @@ def _resolve_preset_peers(
     preset_kwarg_keys: dict[str, frozenset[str]] = {}
     skipped: set[str] = set()
     known_peer_keys = _known_preset_peer_keys(explicit_peer_names)
-    seen_canonical: dict[str, str] = {}
     for peer_name, peer_val in preset_spec.peers.items():
-        canonical = canonical_peer_name(peer_name, registry=registry)
-        if canonical in seen_canonical:
-            raise CatalogValueError(
-                f"preset {preset_name!r}: duplicate peer entry for {canonical!r} "
-                f"({seen_canonical[canonical]!r} and {peer_name!r})"
-            )
-        seen_canonical[canonical] = peer_name
+        canonical = canonical_peer_name(peer_name)
         if peer_val is None and canonical not in explicit_enabled and peer_name not in explicit_enabled:
             continue
         if canonical in requested_disabled or peer_name in requested_disabled:
@@ -2227,20 +2184,10 @@ def _check_catalog_pins(
     preset_pins: Mapping[str, str] | None = None,
     preset_origin_kind: str | None = None,
     preset_origin_name: str | None = None,
-    registry: Registry | None = None,
 ) -> dict[str, str]:
     """Check catalog and preset peer pin entries and return canonicalized ``preset_pins``."""
     known_peers = sorted({*pins.shipped(), *merged_peer_names(), *extra_known})
-    normalized_preset_pins: dict[str, str] = {}
-    seen_preset_pin_raw: dict[str, str] = {}
-    for peer_key, ref in (preset_pins or {}).items():
-        canonical = canonical_peer_name(peer_key, registry=registry)
-        if canonical in normalized_preset_pins:
-            raise CatalogValueError(
-                f"duplicate preset peer pin for {canonical!r} ({seen_preset_pin_raw[canonical]!r} and {peer_key!r})"
-            )
-        seen_preset_pin_raw[canonical] = peer_key
-        normalized_preset_pins[canonical] = ref
+    normalized_preset_pins = {canonical_peer_name(peer_key): ref for peer_key, ref in (preset_pins or {}).items()}
     try:
         pins.check(
             pin_layers,
