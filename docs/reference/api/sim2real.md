@@ -5,9 +5,11 @@ description: "API reference for nexus_uav.sim2real: generic vehicle-agnostic PX4
 # Sim2real
 
 `nexus_uav.sim2real` scores open-loop rollout gaps and calibrates bounded aerodynamic parameters for
-any Pure Plant Universal Scene Description (USD) vehicle directly against PX4 `.ulg` flight logs over
-[`rollout_open_loop`](simulation.md). Install the optional extra to enable `.ulg` reading and
-bounded optimization:
+multirotor Pure Plant Universal Scene Description (USD) vehicles declaring rotor propulsion, airframe
+drag, and battery packs against PX4 `.ulg` flight logs over [`rollout_open_loop`](simulation.md).
+`rollout_open_loop` rejects vehicles declaring non-rotor actuators such as `NexusTorqueMotorAPI`
+gimbals unless an overlay layer deactivates them. Install the optional extra to enable `.ulg` reading
+and bounded optimization:
 
 ```bash
 pip install "nexus-uav[sim2real]"
@@ -31,6 +33,7 @@ overlays write `nexus:aeroH`, `nexus:aeroHforce`, `nexus:translationalLift`, and
 
 ## Vehicle introspection and ULog metadata
 
+::: nexus_uav.sim2real.RotorSpec
 ::: nexus_uav.sim2real.VehicleSpec
 ::: nexus_uav.sim2real.FlightConfig
 ::: nexus_uav.sim2real.load_vehicle_spec

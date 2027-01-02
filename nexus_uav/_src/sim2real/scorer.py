@@ -1,14 +1,19 @@
-"""Open-loop short-horizon sim2real rollout scorer over PX4 ULog flight windows."""
+"""Open-loop short-horizon sim2real rollout scorer over PX4 ULog flight windows.
+
+Operates over :func:`nexus_uav.rollout_open_loop` for multirotor Pure Plant Universal Scene Description (USD)
+vehicles declaring rotor propulsion, airframe drag, and batteries. ``rollout_open_loop`` rejects vehicles
+declaring non-rotor actuators such as ``NexusTorqueMotorAPI`` gimbals unless an overlay layer deactivates them.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -137,7 +142,7 @@ class RolloutEvaluation:
     maneuver_horizons: tuple[HorizonMetrics, ...]
     worst_window_index: int | None
     best_window_index: int | None
-    com_offset_frd_m: tuple[float, float] | None = None
+    com_offset_frd_m: tuple[float, float, float] | tuple[float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize rollout evaluation metrics to a JSON-compatible dictionary."""
@@ -211,6 +216,14 @@ def quat_rotate_xyzw(q_xyzw: np.ndarray, vec: np.ndarray) -> np.ndarray:
     return vec + w * t + np.cross(u, t)
 
 
+def _quat_rotate_inv_xyzw(q_xyzw: np.ndarray, vec: np.ndarray) -> np.ndarray:
+    """Rotate 3D vectors from world frame to body frame using ``[x, y, z, w]`` unit quaternions."""
+    u = -q_xyzw[..., :3]
+    w = q_xyzw[..., 3:4]
+    t = 2.0 * np.cross(u, vec)
+    return vec + w * t + np.cross(u, t)
+
+
 def quat_geodesic_deg(q1_xyzw: np.ndarray, q2_xyzw: np.ndarray) -> np.ndarray:
     """Compute SO(3) geodesic angle error in degrees between ``[x, y, z, w]`` unit quaternions."""
     n1 = q1_xyzw / np.maximum(np.linalg.norm(q1_xyzw, axis=-1, keepdims=True), 1e-12)
@@ -219,17 +232,72 @@ def quat_geodesic_deg(q1_xyzw: np.ndarray, q2_xyzw: np.ndarray) -> np.ndarray:
     return np.degrees(2.0 * np.arccos(np.clip(dot, 0.0, 1.0)))
 
 
+def _normalize_com_3d(
+    com_offset_frd_m: tuple[float, float] | tuple[float, float, float] | None,
+    *,
+    default_z: float = 0.0,
+) -> tuple[float, float, float]:
+    """Normalize a 2D or 3D Center of Mass (CoM) offset in body FRD coordinates to a 3-tuple."""
+    if com_offset_frd_m is None:
+        return (0.0, 0.0, float(default_z))
+    if len(com_offset_frd_m) == 2:
+        return (float(com_offset_frd_m[0]), float(com_offset_frd_m[1]), float(default_z))
+    return (float(com_offset_frd_m[0]), float(com_offset_frd_m[1]), float(com_offset_frd_m[2]))
+
+
+def _effective_body_com_frd(
+    spec: VehicleSpec,
+    *,
+    total_mass_kg: float | None = None,
+    cg_offset_frd_m: tuple[float, float] | None = None,
+) -> tuple[float, float, float]:
+    """Return full 3D base body CoM ``(cx, cy, cz)`` in body FRD, always preserving authored ``cz``."""
+    xy = body_com_offset_frd_m(spec, total_mass_kg=total_mass_kg, cg_offset_frd_m=cg_offset_frd_m)
+    if xy is not None:
+        return (float(xy[0]), float(xy[1]), float(spec.base_com_frd_m[2]))
+    return (float(spec.base_com_frd_m[0]), float(spec.base_com_frd_m[1]), float(spec.base_com_frd_m[2]))
+
+
+def _specific_force_at_imu(
+    result: RolloutResult,
+    dt_s: float,
+    *,
+    imu_position_frd_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    com_offset_frd_m: tuple[float, float] | tuple[float, float, float] | None = None,
+) -> np.ndarray:
+    """Transform rollout CoM specific force ``(N, T, 3)`` to the primary Inertial Measurement Unit (IMU) position in body FRD.
+
+    Matches :func:`~nexus_uav._src.vehicle.sensors.sensors.imu_kernel`: adds the lever-arm
+    acceleration ``alpha x r + omega x (omega x r)`` with ``r = p_imu - p_com`` in body FRD.
+    """
+    sf = np.asarray(result.specific_force, dtype=np.float64)
+    com_vec = _normalize_com_3d(com_offset_frd_m)
+    r_lever = np.asarray(imu_position_frd_m, dtype=np.float64) - np.asarray(com_vec, dtype=np.float64)
+    if np.any(np.abs(r_lever) > 1e-12):
+        ang_w = np.asarray(result.angular_velocity, dtype=np.float64)
+        alpha_w = (ang_w[:, 1:, :] - ang_w[:, :-1, :]) / float(dt_s)
+        q_end = np.asarray(result.orientation[:, 1:, :], dtype=np.float64)
+        alpha_b = _quat_rotate_inv_xyzw(q_end, alpha_w)
+        omega_b = np.asarray(result.body_rate[:, 1:, :], dtype=np.float64)
+        r_b = np.broadcast_to(r_lever, omega_b.shape)
+        sf = sf + np.cross(alpha_b, r_b) + np.cross(omega_b, np.cross(omega_b, r_b))
+    return sf
+
+
 def velocity_at_com(
     linear_velocity_nwu: np.ndarray,
     orientation_nwu_xyzw: np.ndarray,
     angular_velocity_nwu: np.ndarray,
-    com_offset_frd_m: tuple[float, float] | None,
+    com_offset_frd_m: tuple[float, float] | tuple[float, float, float] | None,
 ) -> np.ndarray:
-    """Shift body-origin world linear velocity to the body Center of Mass (CoM)."""
+    """Shift body-origin world linear velocity to the body Center of Mass (CoM) using full 3D offset."""
     vel = np.asarray(linear_velocity_nwu, dtype=np.float64)
-    if com_offset_frd_m is None or (com_offset_frd_m[0] == 0.0 and com_offset_frd_m[1] == 0.0):
+    if com_offset_frd_m is None:
         return vel
-    r_body = np.broadcast_to(np.array([com_offset_frd_m[0], com_offset_frd_m[1], 0.0], dtype=np.float64), vel.shape)
+    cx, cy, cz = _normalize_com_3d(com_offset_frd_m)
+    if cx == 0.0 and cy == 0.0 and cz == 0.0:
+        return vel
+    r_body = np.broadcast_to(np.array([cx, cy, cz], dtype=np.float64), vel.shape)
     r_world = quat_rotate_xyzw(np.asarray(orientation_nwu_xyzw, dtype=np.float64), r_body)
     return vel + np.cross(np.asarray(angular_velocity_nwu, dtype=np.float64), r_world)
 
@@ -352,21 +420,19 @@ def build_nuisance_layer_usda(
         overrides.append((spec.body_path, PrimOverride(api_schemas=tuple(body_schemas), attrs=tuple(body_attrs))))
 
     if rho_kg_m3 is not None or ct_scale != 1.0:
-        for idx, rotor_path in enumerate(spec.rotor_paths):
-            eff_ct = float(spec.per_rotor_ct0[idx]) * density_ratio * float(ct_scale)
+        for rotor in spec.rotors:
+            eff_ct = float(rotor.ct) * density_ratio * float(ct_scale)
             rattrs = [f"float nexus:ct = {eff_ct:.10g}"]
             if rho_kg_m3 is not None:
-                if spec.aero_h_kg_m > 0.0:
-                    rattrs.append(f"float nexus:aeroH = {spec.aero_h_kg_m * density_ratio:.10g}")
-                if spec.aero_hforce_kg_rad > 0.0:
-                    rattrs.append(f"float nexus:aeroHforce = {spec.aero_hforce_kg_rad * density_ratio:.10g}")
-                if spec.translational_lift_kg_rad > 0.0:
-                    rattrs.append(
-                        f"float nexus:translationalLift = {spec.translational_lift_kg_rad * density_ratio:.10g}"
-                    )
-                if spec.axial_inflow_kg_rad > 0.0:
-                    rattrs.append(f"float nexus:axialInflow = {spec.axial_inflow_kg_rad * density_ratio:.10g}")
-            overrides.append((rotor_path, PrimOverride(attrs=tuple(rattrs))))
+                if rotor.aero_h > 0.0:
+                    rattrs.append(f"float nexus:aeroH = {rotor.aero_h * density_ratio:.10g}")
+                if rotor.aero_hforce > 0.0:
+                    rattrs.append(f"float nexus:aeroHforce = {rotor.aero_hforce * density_ratio:.10g}")
+                if rotor.translational_lift > 0.0:
+                    rattrs.append(f"float nexus:translationalLift = {rotor.translational_lift * density_ratio:.10g}")
+                if rotor.axial_inflow > 0.0:
+                    rattrs.append(f"float nexus:axialInflow = {rotor.axial_inflow * density_ratio:.10g}")
+            overrides.append((rotor.prim, PrimOverride(attrs=tuple(rattrs))))
 
     return render_usda_overrides(spec.default_prim, overrides)
 
@@ -446,6 +512,7 @@ def _extract_per_channel_bus_voltage(
     """Build ``(N, T, K)`` measured bus voltage per rotor, falling back per channel to its wired battery pack."""
     k_rotors = spec.rotor_count
     n_win, steps = t_grid_cmd_us.shape
+    min_valid_v = spec.min_valid_bus_voltage_v
 
     esc = _topic_by_name(ulog, "esc_status")
     esc_ch: list[tuple[np.ndarray, np.ndarray] | None] = [None] * k_rotors
@@ -466,7 +533,7 @@ def _extract_per_channel_bus_voltage(
         vb_raw = np.asarray(bt.data["voltage_v"], dtype=np.float64)
         if tb_raw.size >= 2 and vb_raw.size == tb_raw.size and tb_raw[-1] > tb_raw[0]:
             tb, vb = _dedup_sort(tb_raw, vb_raw)
-            if np.any(np.isfinite(vb) & (vb > 5.0)):
+            if np.any(np.isfinite(vb) & (vb > min_valid_v)):
                 bat_by_id[bt.multi_id] = (tb, vb)
 
     rotor_to_pack: dict[int, int] = {}
@@ -480,7 +547,7 @@ def _extract_per_channel_bus_voltage(
         ch = esc_ch[j]
         if ch is not None:
             t_j, v_j = ch
-            ok_j = np.isfinite(v_j) & (v_j > 5.0)
+            ok_j = np.isfinite(v_j) & (v_j > min_valid_v)
             valid_win = _windows_gap_free_us(
                 starts_us, horizon_us, t_j, esc_gap_us
             ) & _windows_all_valid_interpolated_us(starts_us, horizon_us, t_j, ok_j)
@@ -495,7 +562,7 @@ def _extract_per_channel_bus_voltage(
                 pack_id = 0 if len(bat_by_id) == 1 and 0 in bat_by_id else None
             if pack_id is not None and pack_id in bat_by_id:
                 tb, vb = bat_by_id[pack_id]
-                ok_b = np.isfinite(vb) & (vb > 5.0)
+                ok_b = np.isfinite(vb) & (vb > min_valid_v)
                 valid_b = (
                     (~filled)
                     & _windows_gap_free_us(starts_us, horizon_us, tb, bat_gap_us)
@@ -508,7 +575,7 @@ def _extract_per_channel_bus_voltage(
         if not np.all(filled):
             return None
 
-    if not np.all(np.isfinite(out) & (out > 5.0)):
+    if not np.all(np.isfinite(out) & (out > min_valid_v)):
         return None
     return out.astype(np.float32)
 
@@ -775,7 +842,8 @@ def _compute_horizon_metrics(
     horizons_s: Sequence[float],
     mask: np.ndarray | None = None,
     *,
-    com_offset_frd_m: tuple[float, float] | None = None,
+    com_offset_frd_m: tuple[float, float] | tuple[float, float, float] | None = None,
+    imu_position_frd_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> tuple[HorizonMetrics, ...]:
     """Compute per-horizon RMSE and p95 error summaries over selected windows."""
     idx = np.arange(windows.count) if mask is None else np.flatnonzero(mask)
@@ -789,6 +857,12 @@ def _compute_horizon_metrics(
         windows.angular_velocity_nwu[idx],
         com_offset_frd_m,
     )
+    sim_sf_imu = _specific_force_at_imu(
+        result,
+        windows.dt_s,
+        imu_position_frd_m=imu_position_frd_m,
+        com_offset_frd_m=com_offset_frd_m,
+    )
 
     out: list[HorizonMetrics] = []
     for exact_h, step in horizon_pairs:
@@ -796,9 +870,7 @@ def _compute_horizon_metrics(
             raise ValueError(f"horizon {exact_h}s falls outside window steps {windows.steps} at dt={windows.dt_s}s")
         pos_err = np.linalg.norm(result.position[idx, step] - windows.position_nwu[idx, step], axis=-1)
         vel_err = np.linalg.norm(result.linear_velocity[idx, step] - vel_gt[:, step], axis=-1)
-        sf_err = np.linalg.norm(
-            result.specific_force[idx, step - 1] - windows.specific_force_frd[idx, step - 1], axis=-1
-        )
+        sf_err = np.linalg.norm(sim_sf_imu[idx, step - 1] - windows.specific_force_frd[idx, step - 1], axis=-1)
         att_err = quat_geodesic_deg(result.orientation[idx, step], windows.orientation_nwu_xyzw[idx, step])
         rate_err = np.linalg.norm(result.body_rate[idx, step] - windows.body_rate_frd[idx, step], axis=-1)
 
@@ -863,6 +935,80 @@ def _map_commands_to_channels(commands: np.ndarray, rotor_channels: tuple[int, .
     return out
 
 
+ComponentSpecOrFactory = Sequence[Any] | Callable[[], Sequence[Any] | None] | None
+
+
+def _resolve_rollout_components(
+    components: ComponentSpecOrFactory,
+    *,
+    multi_invocation: bool,
+    caller: str,
+) -> Callable[[], Sequence[Any] | None]:
+    """Normalize ``components`` to a zero-arg factory, rejecting non-factory reuse across repeated rollouts."""
+    if components is None:
+        return lambda: None
+    if isinstance(components, (str, bytes)):
+        raise TypeError(
+            f"{caller}(components=): expected a sequence of Component instances or zero-argument factory, "
+            f"got {type(components).__name__}"
+        )
+    if callable(components) and not isinstance(components, Sequence):
+        return cast(Callable[[], Sequence[Any] | None], components)
+    if not isinstance(components, Sequence):
+        raise TypeError(
+            f"{caller}(components=): expected a sequence of Component instances or zero-argument factory, "
+            f"got {type(components).__name__}"
+        )
+    items = tuple(components)
+    if not items:
+        return lambda: None
+    if multi_invocation:
+        raise ValueError(
+            f"{caller}(components=): cannot reuse a Component sequence across multiple rollout_open_loop "
+            "invocations because components may close or hold state; pass a zero-argument factory "
+            "`components=lambda: [...]` instead"
+        )
+    used = [False]
+
+    def _one_shot() -> Sequence[Any]:
+        if used[0]:
+            raise ValueError(
+                f"{caller}(components=): Component sequence already consumed; pass a zero-argument factory "
+                "`components=lambda: [...]` for multiple rollouts"
+            )
+        used[0] = True
+        return items
+
+    return _one_shot
+
+
+def _materialize_base_scenario(
+    vehicle_str: str,
+    scene: str | os.PathLike[str],
+    *,
+    catalog: str | Any | None,
+    cache_dir: str | os.PathLike[str] | None,
+    base_layers: Sequence[str],
+) -> tuple[str, str]:
+    """Materialize base vehicle (with base layers) and scene in the real asset cache once before ephemeral overlays."""
+    from nexus_uav._src.config.catalog import Catalog
+    from nexus_uav._src.config.models import LaunchConfig
+    from nexus_uav._src.config.resolve import resolve
+
+    launch = LaunchConfig()
+    launch.set_vehicle(vehicle_str)
+    launch.set_scene(os.fspath(scene))
+    cat: Catalog | None = catalog if isinstance(catalog, Catalog) else None
+    if catalog is not None and not isinstance(catalog, Catalog):
+        launch.catalog = os.fspath(catalog)
+    if base_layers:
+        launch.layers = [os.fspath(item) for item in base_layers]
+    resolved_cache = None if cache_dir is None else os.fspath(cache_dir)
+    resolved = resolve(launch, catalog=cat, fetch=True, cache_dir=resolved_cache)
+    assert resolved.vehicle_usd_path is not None and resolved.scene_usd_path is not None
+    return resolved.vehicle_usd_path, resolved.scene_usd_path
+
+
 def score_windows(
     windows: WindowBatch,
     *,
@@ -882,13 +1028,21 @@ def score_windows(
     label: str = "raw",
     nuisance_adjusted: bool = False,
     rho_kg_m3: float = RHO_STD_KG_M3,
-    com_offset_frd_m: tuple[float, float] | None = None,
-    components: Sequence[Any] | None = None,
+    com_offset_frd_m: tuple[float, float] | tuple[float, float, float] | None = None,
+    components: ComponentSpecOrFactory = None,
 ) -> tuple[RolloutEvaluation, RolloutResult]:
-    """Run chunked batched ``rollout_open_loop`` over ``windows`` and return metrics plus trajectories."""
+    """Run chunked batched ``rollout_open_loop`` over ``windows`` and return metrics plus trajectories.
+
+    Supports multirotor Pure Plant Universal Scene Description (USD) vehicles declaring rotor propulsion
+    (``NexusEscAPI``, ``NexusMotorAPI``, ``NexusPropellerAPI``), airframe drag (``NexusDragAPI``), and
+    batteries (``NexusBatteryAPI``). ``rollout_open_loop`` rejects non-rotor actuators such as
+    ``NexusTorqueMotorAPI`` gimbals unless an overlay layer deactivates them.
+    """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
     horizon_pairs = _validate_horizons(horizons_s, windows.dt_s)
+    num_chunks = (windows.count + batch_size - 1) // batch_size if windows.count > 0 else 0
+    comp_factory = _resolve_rollout_components(components, multi_invocation=num_chunks > 1, caller="score_windows")
     base_layers = _normalize_layers(layer, layers)
     vehicle_str = os.fspath(vehicle)
     active_spec = (
@@ -896,6 +1050,14 @@ def score_windows(
         if spec is None
         else spec
     )
+
+    if com_offset_frd_m is None:
+        effective_com: tuple[float, float, float] | None = (
+            active_spec.base_com_frd_m if any(abs(v) > 0.0 for v in active_spec.base_com_frd_m) else None
+        )
+    else:
+        com3 = _normalize_com_3d(com_offset_frd_m, default_z=float(active_spec.base_com_frd_m[2]))
+        effective_com = com3 if any(abs(v) > 0.0 for v in com3) else None
 
     if bus_voltage_mode == "battery":
         bus_voltage: float | np.ndarray | None = None
@@ -921,20 +1083,52 @@ def score_windows(
         windows.linear_velocity_nwu,
         windows.orientation_nwu_xyzw,
         windows.angular_velocity_nwu,
-        com_offset_frd_m,
+        effective_com,
     )
     vel0_f32 = vel_gt_com[:, 0, :].astype(np.float32)
     mapped_cmds = _map_commands_to_channels(windows.commands, active_spec.rotor_channels)
 
-    layer_path: Path | None = None
     chunks: list[RolloutResult] = []
-    try:
+    if layer_usda is not None:
+        # Materialize the base vehicle/layers/scene once in the real cache, then isolate ephemeral
+        # overlay layering inside a TemporaryDirectory so repeated scoring/calibration leaks zero cache dirs.
+        base_veh_path, base_scn_path = _materialize_base_scenario(
+            vehicle_str, scene, catalog=catalog, cache_dir=cache_dir, base_layers=base_layers
+        )
+        overlay_digest = hashlib.sha256(layer_usda.encode("utf-8")).hexdigest()[:16]
+        with tempfile.TemporaryDirectory(prefix="nexus_sim2real_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            overlay_path = tmp_root / f"overlay_{overlay_digest}.usda"
+            overlay_path.write_text(layer_usda, encoding="utf-8")
+            ephemeral_cache = tmp_root / "cache"
+            for start in range(0, windows.count, batch_size):
+                end = min(start + batch_size, windows.count)
+                s = slice(start, end)
+                chunk_init = RolloutState(
+                    position=windows.position_nwu[s, 0, :],
+                    orientation=windows.orientation_nwu_xyzw[s, 0, :],
+                    linear_velocity=vel0_f32[s],
+                    angular_velocity=windows.angular_velocity_nwu[s, 0, :],
+                    rotor_speeds=omega0[s],
+                )
+                chunk_bus = bus_voltage[s] if isinstance(bus_voltage, np.ndarray) else bus_voltage
+                chunks.append(
+                    rollout_open_loop(
+                        base_veh_path,
+                        chunk_init,
+                        mapped_cmds[s],
+                        dt=windows.dt_s,
+                        substeps=substeps,
+                        scene=base_scn_path,
+                        cache_dir=ephemeral_cache,
+                        layer=overlay_path,
+                        device=device,
+                        bus_voltage=chunk_bus,
+                        components=comp_factory(),
+                    )
+                )
+    else:
         effective_layers: list[str] | None = list(base_layers) if base_layers else None
-        if layer_usda is not None:
-            with tempfile.NamedTemporaryFile("w", suffix=".usda", encoding="utf-8", delete=False) as tf:
-                tf.write(layer_usda)
-                layer_path = Path(tf.name)
-            effective_layers = [str(layer_path), *(effective_layers or ())]
         for start in range(0, windows.count, batch_size):
             end = min(start + batch_size, windows.count)
             s = slice(start, end)
@@ -959,20 +1153,33 @@ def score_windows(
                     layers=effective_layers,
                     device=device,
                     bus_voltage=chunk_bus,
-                    components=components,
+                    components=comp_factory(),
                 )
             )
-    finally:
-        if layer_path is not None and layer_path.exists():
-            layer_path.unlink()
     result = _concat_rollout_results(chunks)
 
-    all_metrics = _compute_horizon_metrics(windows, result, horizons_s, com_offset_frd_m=com_offset_frd_m)
+    all_metrics = _compute_horizon_metrics(
+        windows,
+        result,
+        horizons_s,
+        com_offset_frd_m=effective_com,
+        imu_position_frd_m=active_spec.imu_position_frd_m,
+    )
     hover_metrics = _compute_horizon_metrics(
-        windows, result, horizons_s, mask=windows.regime_hover, com_offset_frd_m=com_offset_frd_m
+        windows,
+        result,
+        horizons_s,
+        mask=windows.regime_hover,
+        com_offset_frd_m=effective_com,
+        imu_position_frd_m=active_spec.imu_position_frd_m,
     )
     maneuver_metrics = _compute_horizon_metrics(
-        windows, result, horizons_s, mask=~windows.regime_hover, com_offset_frd_m=com_offset_frd_m
+        windows,
+        result,
+        horizons_s,
+        mask=~windows.regime_hover,
+        com_offset_frd_m=effective_com,
+        imu_position_frd_m=active_spec.imu_position_frd_m,
     )
 
     mid_pair = next((p for p in horizon_pairs if abs(p[0] - 0.5) < 1e-6), horizon_pairs[len(horizon_pairs) // 2])
@@ -998,7 +1205,7 @@ def score_windows(
         maneuver_horizons=maneuver_metrics,
         worst_window_index=worst_idx,
         best_window_index=best_idx,
-        com_offset_frd_m=com_offset_frd_m,
+        com_offset_frd_m=effective_com,
     )
     return evaluation, result
 
@@ -1034,7 +1241,7 @@ def evaluate_flight(
     require_matching_rotor_count: bool = True,
     weighed_mass_kg: float | None = None,
     pwm_prefixes: Sequence[str] = DEFAULT_PWM_PREFIXES,
-    components: Sequence[Any] | None = None,
+    components: ComponentSpecOrFactory = None,
 ) -> tuple[FlightEvaluation, WindowBatch | None, dict[str, RolloutResult]]:
     """Recover config, estimate hover nuisances, slice flying windows, and run open-loop rollouts."""
     if vehicle is None and spec is None:
@@ -1055,12 +1262,11 @@ def evaluate_flight(
     fid = flight_identifier(path_label)
     log_name = Path(path_label).name
     cfg = recover_flight_config(ulog, log_path=path_label, pwm_prefixes=pwm_prefixes)
-    hover = estimate_hover(ulog, config=cfg, spec=active_spec, gate=hover_gate)
-    mass_source = (
-        "weighed" if weighed_mass_kg is not None else ("hover_inferred" if hover.mass_kg is not None else "none")
-    )
 
+    # Check rotor count BEFORE spec-dependent hover estimation so mismatched flights never broadcast-crash.
     if require_matching_rotor_count and cfg.rotor_count != active_spec.rotor_count:
+        hover_unchecked = estimate_hover(ulog, config=cfg, spec=None, gate=hover_gate)
+        mass_source = "weighed" if weighed_mass_kg is not None else "none"
         return (
             FlightEvaluation(
                 log_name,
@@ -1068,7 +1274,7 @@ def evaluate_flight(
                 split,
                 target_vehicle,
                 cfg,
-                hover,
+                hover_unchecked,
                 f"rotor_count_mismatch:{cfg.rotor_count}!={active_spec.rotor_count}",
                 {},
                 weighed_mass_kg=weighed_mass_kg,
@@ -1077,6 +1283,12 @@ def evaluate_flight(
             None,
             {},
         )
+
+    hover = estimate_hover(ulog, config=cfg, spec=active_spec, gate=hover_gate)
+    mass_source = (
+        "weighed" if weighed_mass_kg is not None else ("hover_inferred" if hover.mass_kg is not None else "none")
+    )
+
     if require_free_flight and not hover.is_free_flight:
         reasons = ",".join(hover.anomalies) or "not_free_flight"
         return (
@@ -1115,13 +1327,20 @@ def evaluate_flight(
             {},
         )
 
+    active_v_modes = [m for m in bus_voltage_modes if not (m == "measured" and windows.bus_voltage_v is None)]
+    nuisance_mass = weighed_mass_kg if weighed_mass_kg is not None else hover.mass_kg
+    run_nuisance = bool(include_nuisance_adjusted and nuisance_mass is not None)
+    num_chunks = (windows.count + scorer.batch_size - 1) // scorer.batch_size
+    total_invocations = len(active_v_modes) * (2 if run_nuisance else 1) * num_chunks
+    comp_factory = _resolve_rollout_components(
+        components, multi_invocation=total_invocations > 1, caller="evaluate_flight"
+    )
+
     rollouts: dict[str, RolloutEvaluation] = {}
     trajectories: dict[str, RolloutResult] = {}
     skipped_measured = False
-    base_com_xy = (
-        (active_spec.base_com_frd_m[0], active_spec.base_com_frd_m[1])
-        if (active_spec.base_com_frd_m[0] != 0.0 or active_spec.base_com_frd_m[1] != 0.0)
-        else None
+    base_com_3d: tuple[float, float, float] | None = (
+        active_spec.base_com_frd_m if any(abs(v) > 0.0 for v in active_spec.base_com_frd_m) else None
     )
 
     for v_mode in bus_voltage_modes:
@@ -1144,27 +1363,25 @@ def evaluate_flight(
             bus_voltage_mode=v_mode,
             label=raw_label,
             nuisance_adjusted=False,
-            com_offset_frd_m=base_com_xy,
-            components=components,
+            com_offset_frd_m=base_com_3d,
+            components=comp_factory,
         )
         rollouts[raw_label] = ev_raw
         trajectories[raw_label] = res_raw
 
-    nuisance_mass = weighed_mass_kg if weighed_mass_kg is not None else hover.mass_kg
-    if include_nuisance_adjusted and nuisance_mass is not None:
+    if run_nuisance and nuisance_mass is not None:
         layer_usda = build_nuisance_layer_usda(
             active_spec,
             total_mass_kg=nuisance_mass,
             cg_offset_frd_m=hover.cg_offset_frd_m,
             rho_kg_m3=hover.rho_kg_m3,
         )
-        link_com_frd = body_com_offset_frd_m(
+        eff_com_3d = _effective_body_com_frd(
             active_spec,
             total_mass_kg=nuisance_mass,
             cg_offset_frd_m=hover.cg_offset_frd_m,
         )
-        if link_com_frd is None:
-            link_com_frd = base_com_xy
+        link_com_3d: tuple[float, float, float] | None = eff_com_3d if any(abs(v) > 0.0 for v in eff_com_3d) else None
         for v_mode in bus_voltage_modes:
             if v_mode == "measured" and windows.bus_voltage_v is None:
                 skipped_measured = True
@@ -1187,8 +1404,8 @@ def evaluate_flight(
                 label=adj_label,
                 nuisance_adjusted=True,
                 rho_kg_m3=hover.rho_kg_m3,
-                com_offset_frd_m=link_com_frd,
-                components=components,
+                com_offset_frd_m=link_com_3d,
+                components=comp_factory,
             )
             rollouts[adj_label] = ev_adj
             trajectories[adj_label] = res_adj

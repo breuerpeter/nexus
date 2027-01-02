@@ -172,15 +172,55 @@ def steady_state_rpm_from_command(
     spec: VehicleSpec,
     rho_kg_m3: float = RHO_STD_KG_M3,
 ) -> np.ndarray:
-    """Solve steady-state motor and propeller torque balance for rotor speed in Revolutions Per Minute (RPM)."""
-    duty = spec.idle_duty + (spec.max_duty - spec.idle_duty) * np.clip(np.asarray(u_norm, dtype=np.float64), 0.0, 1.0)
+    """Solve per-rotor steady-state motor and propeller torque balance in Revolutions Per Minute (RPM).
+
+    When ``u_norm`` has trailing axis length ``spec.rotor_count``, evaluates each rotor using its own
+    authored :class:`~nexus_uav._src.sim2real.config.RotorSpec` motor, ESC, and propeller constants
+    (matching :func:`~nexus_uav._src.vehicle.rotors.rotor_speeds`). Scalar or non-rotor-width inputs
+    use the vehicle's mean propulsion parameters.
+    """
+    u_arr = np.clip(np.asarray(u_norm, dtype=np.float64), 0.0, 1.0)
     v_bus = np.maximum(np.asarray(bus_voltage_v, dtype=np.float64), 0.0)
+    density_scale = float(rho_kg_m3) / RHO_STD_KG_M3
+    k = spec.rotor_count
+    per_rotor = u_arr.ndim >= 1 and u_arr.shape[-1] == k
+
+    if per_rotor:
+        if v_bus.ndim > 0 and v_bus.ndim == u_arr.ndim - 1 and v_bus.shape == u_arr.shape[:-1]:
+            v_bus = v_bus[..., None]
+        rotors = spec.rotors
+        idle = np.asarray([r.idle_duty for r in rotors], dtype=np.float64)
+        max_d = np.asarray([r.max_duty for r in rotors], dtype=np.float64)
+        nom_v = np.asarray([r.nominal_voltage_v for r in rotors], dtype=np.float64)
+        is_vc = np.asarray([r.throttle_mode == "voltage_compensated" for r in rotors], dtype=bool)
+        kv = np.asarray([r.kv_rpm_per_v for r in rotors], dtype=np.float64)
+        res = np.asarray([r.resistance_ohm for r in rotors], dtype=np.float64)
+        ct_rho = np.asarray([r.ct for r in rotors], dtype=np.float64) * density_scale
+        cd = np.asarray([r.cd for r in rotors], dtype=np.float64)
+        i_lim = np.asarray([r.current_limit_a for r in rotors], dtype=np.float64)
+
+        duty = idle + (max_d - idle) * u_arr
+        v_term = np.where(is_vc, np.minimum(duty * nom_v, v_bus), duty * v_bus)
+        ke = RPM_PER_RAD_S / kv
+        quad_a = cd * ct_rho
+        quad_b = (ke * ke / res) / RPM_PER_RAD_S
+        quad_c = -(ke / res) * v_term
+        no_load = (v_term / ke) * RPM_PER_RAD_S
+        safe_a = np.where(quad_a > 0.0, quad_a, 1.0)
+        disc = np.maximum(quad_b * quad_b - 4.0 * safe_a * quad_c, 0.0)
+        rpm_loaded = (-quad_b + np.sqrt(disc)) / (2.0 * safe_a)
+        rpm = np.where(quad_a > 0.0, rpm_loaded, no_load)
+        has_lim = np.isfinite(i_lim) & (i_lim > 0.0) & (quad_a > 0.0)
+        rpm_lim = np.where(has_lim, np.sqrt(np.maximum(ke * i_lim / safe_a, 0.0)), np.inf)
+        return np.minimum(rpm, rpm_lim)
+
+    duty = spec.idle_duty + (spec.max_duty - spec.idle_duty) * u_arr
     if spec.throttle_mode == "voltage_compensated":
         v_term = np.minimum(duty * spec.nominal_bus_voltage_v, v_bus)
     else:
         v_term = duty * v_bus
     ke = RPM_PER_RAD_S / spec.kv_rpm_per_v
-    ct_rho = spec.ct0 * (rho_kg_m3 / RHO_STD_KG_M3)
+    ct_rho = spec.ct0 * density_scale
     quad_a = spec.cd0 * ct_rho
     if quad_a <= 0.0:
         return (v_term / ke) * RPM_PER_RAD_S
@@ -200,9 +240,18 @@ def select_actuator_outputs_topic(
     *,
     pwm_min_us: tuple[float, ...] | None = None,
     pwm_max_us: tuple[float, ...] | None = None,
+    output_indices: tuple[int, ...] | None = None,
     allow_static: bool = False,
 ) -> Any | None:
     """Select an active ``actuator_outputs`` instance carrying valid motor Pulse Width Modulation (PWM)."""
+    if rotor_count <= 0:
+        return None
+    indices = tuple(range(rotor_count)) if output_indices is None else tuple(output_indices)
+    if len(indices) < rotor_count:
+        return None
+    indices = indices[:rotor_count]
+    max_idx = max(indices)
+
     lo_bound = (min(pwm_min_us) - 300.0) if pwm_min_us else 600.0
     hi_bound = (max(pwm_max_us) + 200.0) if pwm_max_us else 2200.0
     min_active = (min(pwm_min_us) + 5.0) if pwm_min_us else 1005.0
@@ -212,14 +261,14 @@ def select_actuator_outputs_topic(
     best_score = (-1, -1.0, -1)
     for topic in candidates:
         ts = np.asarray(topic.data.get("timestamp", ()), dtype=np.float64)
-        if ts.size < 2 or f"output[{rotor_count - 1}]" not in topic.data:
+        if ts.size < 2 or not all(f"output[{idx}]" in topic.data for idx in indices):
             continue
         if "noutputs" in topic.data:
             nout = np.asarray(topic.data["noutputs"], dtype=np.float64)
-            if np.all(np.isfinite(nout)) and float(np.max(nout)) < rotor_count:
+            if np.all(np.isfinite(nout)) and float(np.max(nout)) <= max_idx:
                 continue
         outs = np.stack(
-            [np.asarray(topic.data[f"output[{i}]"], dtype=np.float64) for i in range(rotor_count)],
+            [np.asarray(topic.data[f"output[{idx}]"], dtype=np.float64) for idx in indices],
             axis=-1,
         )
         finite = np.all(np.isfinite(outs), axis=-1)
@@ -258,6 +307,8 @@ def select_actuator_outputs_topic(
 def _extract_actuator_motors_us(ulog: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray, bool] | None:
     """Extract normalized commands from ``actuator_motors`` with native integer microsecond timestamps."""
     k = config.rotor_count
+    if k <= 0:
+        return None
     am = _topic_by_name(ulog, "actuator_motors")
     if am is None or f"control[{k - 1}]" not in am.data:
         return None
@@ -277,8 +328,9 @@ def _extract_actuator_motors_us(ulog: Any, config: FlightConfig) -> tuple[np.nda
 
 def _extract_actuator_outputs_us(ao: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray]:
     k = config.rotor_count
+    indices = config.pwm_output_indices[:k] if len(config.pwm_output_indices) >= k else tuple(range(k))
     t_ao_us = np.asarray(ao.data["timestamp"], dtype=np.int64)
-    raw = np.stack([np.asarray(ao.data[f"output[{i}]"], dtype=np.float64) for i in range(k)], axis=-1)
+    raw = np.stack([np.asarray(ao.data[f"output[{idx}]"], dtype=np.float64) for idx in indices], axis=-1)
     p_min = np.asarray(config.pwm_min_us[:k], dtype=np.float64)
     p_max = np.asarray(config.pwm_max_us[:k], dtype=np.float64)
     denom = np.maximum(p_max - p_min, 1.0)
@@ -287,36 +339,79 @@ def _extract_actuator_outputs_us(ao: Any, config: FlightConfig) -> tuple[np.ndar
 
 
 def extract_command_trace_us(ulog: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray, str] | None:
-    """Extract normalized ``[0, 1]`` per-rotor ESC commands with native ``int64`` microsecond timestamps."""
-    k = config.rotor_count
-    ao_active = select_actuator_outputs_topic(
-        ulog,
-        k,
-        pwm_min_us=config.pwm_min_us[:k],
-        pwm_max_us=config.pwm_max_us[:k],
-        allow_static=False,
-    )
-    if ao_active is not None:
-        t_s, u_s = _extract_actuator_outputs_us(ao_active, config)
-        return t_s, u_s, "actuator_outputs"
+    """Extract normalized ``[0, 1]`` logical-motor ESC commands with native ``int64`` microsecond timestamps.
 
+    Uses ``actuator_outputs`` mapped through verified PX4 ``PWM_*_FUNC`` motor assignments when present;
+    otherwise prefers ``actuator_motors`` (always in logical motor order) before falling back to
+    unmapped ``actuator_outputs`` when no conflicting function assignments exist.
+    """
+    k = config.rotor_count
+    if k <= 0:
+        return None
     am = _extract_actuator_motors_us(ulog, config)
+    can_use_ao = (not config.pwm_mapping_ambiguous) and len(config.pwm_output_indices) >= k
+
+    if config.pwm_mapping_verified and can_use_ao:
+        ao_active = select_actuator_outputs_topic(
+            ulog,
+            k,
+            pwm_min_us=config.pwm_min_us[:k],
+            pwm_max_us=config.pwm_max_us[:k],
+            output_indices=config.pwm_output_indices[:k],
+            allow_static=False,
+        )
+        if ao_active is not None:
+            t_s, u_s = _extract_actuator_outputs_us(ao_active, config)
+            return t_s, u_s, "actuator_outputs"
+
+        if am is not None and am[2]:
+            return am[0], am[1], "actuator_motors"
+
+        ao_static = select_actuator_outputs_topic(
+            ulog,
+            k,
+            pwm_min_us=config.pwm_min_us[:k],
+            pwm_max_us=config.pwm_max_us[:k],
+            output_indices=config.pwm_output_indices[:k],
+            allow_static=True,
+        )
+        if ao_static is not None:
+            t_s, u_s = _extract_actuator_outputs_us(ao_static, config)
+            return t_s, u_s, "actuator_outputs"
+
+        if am is not None:
+            return am[0], am[1], "actuator_motors"
+        return None
+
+    # Without an unambiguous PWM_*_FUNC mapping, prefer logical-order actuator_motors over physical PWM channels.
     if am is not None and am[2]:
         return am[0], am[1], "actuator_motors"
-
-    ao_static = select_actuator_outputs_topic(
-        ulog,
-        k,
-        pwm_min_us=config.pwm_min_us[:k],
-        pwm_max_us=config.pwm_max_us[:k],
-        allow_static=True,
-    )
-    if ao_static is not None:
-        t_s, u_s = _extract_actuator_outputs_us(ao_static, config)
-        return t_s, u_s, "actuator_outputs"
-
     if am is not None:
         return am[0], am[1], "actuator_motors"
+
+    if can_use_ao:
+        ao_active = select_actuator_outputs_topic(
+            ulog,
+            k,
+            pwm_min_us=config.pwm_min_us[:k],
+            pwm_max_us=config.pwm_max_us[:k],
+            output_indices=config.pwm_output_indices[:k],
+            allow_static=False,
+        )
+        if ao_active is not None:
+            t_s, u_s = _extract_actuator_outputs_us(ao_active, config)
+            return t_s, u_s, "actuator_outputs"
+        ao_static = select_actuator_outputs_topic(
+            ulog,
+            k,
+            pwm_min_us=config.pwm_min_us[:k],
+            pwm_max_us=config.pwm_max_us[:k],
+            output_indices=config.pwm_output_indices[:k],
+            allow_static=True,
+        )
+        if ao_static is not None:
+            t_s, u_s = _extract_actuator_outputs_us(ao_static, config)
+            return t_s, u_s, "actuator_outputs"
     return None
 
 
@@ -517,7 +612,7 @@ def estimate_hover(
             max_vz = float(np.max(finite_vz))
 
     cmd_trace = extract_command_trace(ulog, cfg)
-    has_esc = esc is not None and all(f"esc[{i}].esc_rpm" in esc.data for i in range(k))
+    has_esc = k > 0 and esc is not None and all(f"esc[{i}].esc_rpm" in esc.data for i in range(k))
     has_av = av is not None and all(f"xyz[{i}]" in av.data for i in range(3))
     if not has_esc or not has_lp_vel or not has_av:
         anomalies = []
@@ -677,9 +772,10 @@ def estimate_hover(
             if mass_b_iqr > gate.max_mass_iqr_kg:
                 anomalies.append("high_hover_mass_spread")
             p_mech_b = cd_arr * thrust_b * (rpm_b / RPM_PER_RAD_S)
+            min_p_elec = 0.1 if spec.nominal_bus_voltage_v < 8.0 else 1.0
             if has_esc_vi:
                 p_elec_b = volts[steady_mask] * currs[steady_mask]
-                valid_pe_b = np.all(np.isfinite(p_elec_b) & (p_elec_b > 1.0), axis=-1)
+                valid_pe_b = np.all(np.isfinite(p_elec_b) & (p_elec_b > min_p_elec), axis=-1)
                 if np.any(valid_pe_b):
                     p_elec_med_bench = tuple(round(float(x), 2) for x in np.median(p_elec_b[valid_pe_b], axis=0))
                     r_b = np.median(p_mech_b[valid_pe_b] / np.maximum(p_elec_b[valid_pe_b], 1e-3), axis=0)
@@ -692,11 +788,13 @@ def estimate_hover(
                             anomalies.append("per_rotor_power_imbalance")
             bat_topics = [d for d in ulog.data_list if d.name == "battery_status"]
             if bat_topics:
+                min_bat_v_bench = spec.min_valid_bus_voltage_v
                 has_bat_pwr = any(
                     len(bt.data.get("timestamp", ())) >= 2
                     and bt.data["timestamp"][-1] > bt.data["timestamp"][0]
                     and np.any(
-                        np.isfinite(bt.data.get("voltage_v", ())) & (np.asarray(bt.data.get("voltage_v", ())) > 5.0)
+                        np.isfinite(bt.data.get("voltage_v", ()))
+                        & (np.asarray(bt.data.get("voltage_v", ())) > min_bat_v_bench)
                     )
                     and np.any(
                         np.isfinite(bt.data.get("current_a", ())) & (np.asarray(bt.data.get("current_a", ())) > 0.1)
@@ -758,7 +856,8 @@ def estimate_hover(
     p_elec: np.ndarray | None = None
     if has_esc_vi:
         p_elec_raw = volts[hover_mask] * currs[hover_mask]
-        valid_pe = np.all(np.isfinite(p_elec_raw) & (p_elec_raw > 1.0), axis=-1)
+        min_p_elec_h = 0.1 if (spec is not None and spec.nominal_bus_voltage_v < 8.0) else 1.0
+        valid_pe = np.all(np.isfinite(p_elec_raw) & (p_elec_raw > min_p_elec_h), axis=-1)
         if np.any(valid_pe):
             p_elec = p_elec_raw
             p_elec_valid_mask = valid_pe
@@ -819,10 +918,13 @@ def estimate_hover(
     ht_implied_mass: float | None = None
     if ht_med is not None:
         u_ht = float(thrust_to_normalized_pwm(np.array([ht_med]), cfg.thr_mdl_fac)[0])
-        rpm_ht = float(
-            steady_state_rpm_from_command(np.array([u_ht]), spec.nominal_bus_voltage_v, spec, cfg.rho_kg_m3)[0]
+        rpm_ht = steady_state_rpm_from_command(
+            np.full((spec.rotor_count,), u_ht, dtype=np.float64),
+            spec.nominal_bus_voltage_v,
+            spec,
+            cfg.rho_kg_m3,
         )
-        ht_implied_mass = float(density_scale * float(np.sum(ct_arr * cant_arr)) * rpm_ht * rpm_ht / GRAVITY_M_S2)
+        ht_implied_mass = float(np.sum(density_scale * ct_arr[0] * cant_arr[0] * (rpm_ht * rpm_ht)) / GRAVITY_M_S2)
 
     omega_h = rpm_h / RPM_PER_RAD_S
     p_mech = cd_arr * thrust_corr * omega_h
@@ -838,11 +940,13 @@ def estimate_hover(
             ratio_med = tuple(round(float(x), 4) for x in r_med)
             if np.min(r_med) > 1e-6:
                 imbalance = round(float(np.max(r_med) / np.min(r_med) - 1.0), 4)
-        if cmd_trace is not None:
-            u_at_h = _sample_zoh(t_esc[hover_mask], cmd_trace[0], cmd_trace[1], fill_before=np.nan)
+        if cmd_trace is not None and cmd_trace[1].shape[1] >= k:
+            u_at_h = _sample_zoh(t_esc[hover_mask], cmd_trace[0], cmd_trace[1][:, :k], fill_before=np.nan)
             valid_du = p_elec_valid_mask & np.all(np.isfinite(u_at_h), axis=-1)
             if np.any(valid_du):
-                duty_h = spec.idle_duty + (spec.max_duty - spec.idle_duty) * np.clip(u_at_h[valid_du], 0.0, 1.0)
+                idle_arr = np.asarray([r.idle_duty for r in spec.rotors], dtype=np.float64)[None, :]
+                max_arr = np.asarray([r.max_duty for r in spec.rotors], dtype=np.float64)[None, :]
+                duty_h = idle_arr + (max_arr - idle_arr) * np.clip(u_at_h[valid_du], 0.0, 1.0)
                 duty_ratios = p_mech[valid_du] / np.maximum(duty_h * p_elec[valid_du], 1e-3)
                 dr_med = np.median(duty_ratios, axis=0)
                 if np.all(np.isfinite(dr_med)):
@@ -852,6 +956,7 @@ def estimate_hover(
     bat_topics = [d for d in ulog.data_list if d.name == "battery_status"]
     bat_by_id = {bt.multi_id: bt for bt in bat_topics}
     expected_packs = tuple(range(len(spec.battery_rotor_groups))) if spec.battery_rotor_groups else (0,)
+    min_bat_v = spec.min_valid_bus_voltage_v
     active_pack_count = 0
     if bat_topics:
         t_h = t_esc[hover_mask]
@@ -875,7 +980,7 @@ def estimate_hover(
                 all_packs_present = False
                 continue
             t_b, vi_b = _dedup_sort(t_b_raw, np.column_stack([vb_raw, ib_raw]))
-            vi_ok = np.isfinite(vi_b[:, 0]) & np.isfinite(vi_b[:, 1]) & (vi_b[:, 0] > 5.0) & (vi_b[:, 1] > 0.1)
+            vi_ok = np.isfinite(vi_b[:, 0]) & np.isfinite(vi_b[:, 1]) & (vi_b[:, 0] > min_bat_v) & (vi_b[:, 1] > 0.1)
             if not np.any(vi_ok):
                 all_packs_present = False
                 continue
@@ -883,12 +988,13 @@ def estimate_hover(
             p_ok = _brackets_all_valid(t_h, t_b, vi_ok, 1.0)
             vb_h = _interp_cols(t_h, t_b, vi_b[:, 0])
             ib_h = _interp_cols(t_h, t_b, vi_b[:, 1])
-            p_ok &= np.isfinite(vb_h) & np.isfinite(ib_h) & (vb_h > 5.0) & (ib_h > 0.1)
+            p_ok &= np.isfinite(vb_h) & np.isfinite(ib_h) & (vb_h > min_bat_v) & (ib_h > 0.1)
             pack_valid &= p_ok
             p_bat_tot += np.where(p_ok, vb_h * ib_h, 0.0)
         if all_packs_present and np.any(pack_valid):
             p_bat_valid = p_bat_tot[pack_valid]
-            if float(np.median(p_bat_valid)) > 20.0:
+            min_p_bat = min(20.0, max(1.0, 0.2 * float(np.median(np.sum(p_mech[pack_valid], axis=-1)))))
+            if float(np.median(p_bat_valid)) > min_p_bat:
                 eff_val = float(np.median(np.sum(p_mech[pack_valid], axis=-1) / np.maximum(p_bat_valid, 1.0)))
                 if np.isfinite(eff_val):
                     bat_eff = round(eff_val, 4)

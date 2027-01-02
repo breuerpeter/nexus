@@ -373,6 +373,7 @@ def test_public_companion_and_px4_fake_exports_and_sdk_isolation():
         _ = sim2real_mod.Missing
     sim2real_doc = (_API_REFERENCE / "sim2real.md").read_text()
     for name in (
+        "RotorSpec",
         "VehicleSpec",
         "FlightConfig",
         "load_vehicle_spec",

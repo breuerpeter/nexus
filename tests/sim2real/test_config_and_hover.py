@@ -15,10 +15,13 @@ from nexus_uav.sim2real import (
     RHO_STD_KG_M3,
     RPM_PER_RAD_S,
     HoverGateConfig,
+    build_nuisance_layer_usda,
     estimate_hover,
+    extract_command_trace,
     load_ulog,
     load_vehicle_spec,
     recover_flight_config,
+    slice_flying_windows,
     steady_state_rpm_from_command,
     thrust_to_normalized_pwm,
 )
@@ -341,3 +344,321 @@ def test_hover_estimation_recovers_mass_cg_lag_and_flags_bench_runs(tmp_path: Pa
     assert bench_est.is_free_flight is False
     assert "low_max_altitude" in bench_est.anomalies
     assert bench_est.mass_kg is None
+
+
+def test_pwm_function_mapping_swapped_and_ambiguous_prefers_actuator_motors(tmp_path: Path) -> None:
+    """Swapped ``PWM_MAIN_FUNC`` maps physical Pulse Width Modulation (PWM) channels to logical motor order; missing or ambiguous mapping prefers ``actuator_motors``."""
+    ts = (1_000_000 + np.arange(40, dtype=np.int64) * 10_000).astype(np.uint64)
+    ramp = np.linspace(0.2, 0.8, ts.size)
+
+    # Case 1: Swapped motor 1 & 2 on PWM_MAIN with distinct per-channel bounds.
+    swapped_log = write_synthetic_ulog(
+        tmp_path / "swapped_pwm.ulg",
+        params={
+            "CA_ROTOR_COUNT": 4,
+            "PWM_MAIN_FUNC1": 102,  # physical ch 0 -> logical motor 1
+            "PWM_MAIN_FUNC2": 101,  # physical ch 1 -> logical motor 0
+            "PWM_MAIN_FUNC3": 103,  # physical ch 2 -> logical motor 2
+            "PWM_MAIN_FUNC4": 104,  # physical ch 3 -> logical motor 3
+            "PWM_MAIN_MIN1": 1100.0,
+            "PWM_MAIN_MAX1": 1900.0,
+            "PWM_MAIN_MIN2": 1000.0,
+            "PWM_MAIN_MAX2": 2000.0,
+            "PWM_MAIN_MIN3": 1000.0,
+            "PWM_MAIN_MAX3": 2000.0,
+            "PWM_MAIN_MIN4": 1000.0,
+            "PWM_MAIN_MAX4": 2000.0,
+        },
+        topics=[
+            (
+                "actuator_outputs",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("uint32_t", "noutputs", 1),
+                    *[("float", f"output[{i}]", 1) for i in range(4)],
+                ],
+                {
+                    "timestamp": ts,
+                    "noutputs": np.full(ts.size, 4, dtype=np.uint32),
+                    # Physical ch 0 = logical motor 1 (0.75 * 800 + 1100 = 1700 microseconds -> u=0.75)
+                    "output[0]": (1100.0 + 800.0 * (0.5 + 0.3 * ramp)).astype(np.float32),
+                    # Physical ch 1 = logical motor 0 (0.25 * 1000 + 1000 = 1250 microseconds -> u=0.25)
+                    "output[1]": (1000.0 + 1000.0 * (0.2 + 0.2 * ramp)).astype(np.float32),
+                    "output[2]": (1000.0 + 1000.0 * (0.3 + 0.1 * ramp)).astype(np.float32),
+                    "output[3]": (1000.0 + 1000.0 * (0.4 + 0.1 * ramp)).astype(np.float32),
+                },
+            ),
+        ],
+    )
+    cfg_swap = recover_flight_config(swapped_log)
+    assert cfg_swap.pwm_mapping_verified is True
+    assert cfg_swap.pwm_mapping_ambiguous is False
+    assert cfg_swap.pwm_output_indices == (1, 0, 2, 3)
+    assert cfg_swap.pwm_min_us == (1000.0, 1100.0, 1000.0, 1000.0)
+    assert cfg_swap.pwm_max_us == (2000.0, 1900.0, 2000.0, 2000.0)
+    trace_swap = extract_command_trace(load_ulog(swapped_log), cfg_swap)
+    assert trace_swap is not None
+    _t, u_swap, src_swap = trace_swap
+    assert src_swap == "actuator_outputs"
+    np.testing.assert_allclose(u_swap[:, 0], 0.2 + 0.2 * ramp, atol=1e-4)
+    np.testing.assert_allclose(u_swap[:, 1], 0.5 + 0.3 * ramp, atol=1e-4)
+
+    # Case 2: Unmapped PWM (no function params) with actuator_motors present prefers logical-order actuator_motors.
+    unmapped_log = write_synthetic_ulog(
+        tmp_path / "unmapped_pwm.ulg",
+        params={"CA_ROTOR_COUNT": 4, "PWM_MAIN_MIN1": 1000.0, "PWM_MAIN_MAX1": 2000.0},
+        topics=[
+            (
+                "actuator_outputs",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {
+                    "timestamp": ts,
+                    "output[0]": (1000.0 + 1000.0 * (0.9 - 0.1 * ramp)).astype(np.float32),
+                    "output[1]": (1000.0 + 1000.0 * (0.1 + 0.1 * ramp)).astype(np.float32),
+                    "output[2]": (1000.0 + 1000.0 * (0.4 + 0.1 * ramp)).astype(np.float32),
+                    "output[3]": (1000.0 + 1000.0 * (0.5 + 0.1 * ramp)).astype(np.float32),
+                },
+            ),
+            (
+                "actuator_motors",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"control[{i}]", 1) for i in range(4)]],
+                {
+                    "timestamp": ts,
+                    "control[0]": (0.2 + 0.1 * ramp).astype(np.float32),
+                    "control[1]": (0.6 + 0.1 * ramp).astype(np.float32),
+                    "control[2]": (0.4 + 0.1 * ramp).astype(np.float32),
+                    "control[3]": (0.5 + 0.1 * ramp).astype(np.float32),
+                },
+            ),
+        ],
+    )
+    cfg_unmapped = recover_flight_config(unmapped_log)
+    assert cfg_unmapped.pwm_mapping_verified is False
+    trace_unmapped = extract_command_trace(load_ulog(unmapped_log), cfg_unmapped)
+    assert trace_unmapped is not None and trace_unmapped[2] == "actuator_motors"
+    np.testing.assert_allclose(trace_unmapped[1][:, 0], 0.2 + 0.1 * ramp, atol=1e-4)
+
+    # Case 3: Incomplete PWM_*_FUNC mapping flags ambiguity and falls back to actuator_motors cleanly.
+    ambig_log = write_synthetic_ulog(
+        tmp_path / "ambig_pwm.ulg",
+        params={"CA_ROTOR_COUNT": 4, "PWM_MAIN_FUNC1": 101, "PWM_MAIN_FUNC2": 102},
+        topics=[
+            (
+                "actuator_motors",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"control[{i}]", 1) for i in range(4)]],
+                {
+                    "timestamp": ts,
+                    **{f"control[{i}]": (0.3 + 0.05 * i + 0.1 * ramp).astype(np.float32) for i in range(4)},
+                },
+            ),
+        ],
+    )
+    cfg_ambig = recover_flight_config(ambig_log)
+    assert cfg_ambig.pwm_mapping_ambiguous is True
+    trace_ambig = extract_command_trace(load_ulog(ambig_log), cfg_ambig)
+    assert trace_ambig is not None and trace_ambig[2] == "actuator_motors"
+
+
+def test_infer_rotor_count_without_ca_rotor_count_or_esc(tmp_path: Path) -> None:
+    """Rotor count inference detects 6-rotor logs from ``actuator_motors`` and returns 0 when missing rather than hardcoding 4."""
+    ts = (1_000_000 + np.arange(20, dtype=np.int64) * 10_000).astype(np.uint64)
+    hex_log = write_synthetic_ulog(
+        tmp_path / "hex_am.ulg",
+        params={},
+        topics=[
+            (
+                "actuator_motors",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"control[{i}]", 1) for i in range(8)]],
+                {
+                    "timestamp": ts,
+                    **{f"control[{i}]": np.full(ts.size, 0.5, dtype=np.float32) for i in range(6)},
+                    "control[6]": np.full(ts.size, np.nan, dtype=np.float32),
+                    "control[7]": np.full(ts.size, np.nan, dtype=np.float32),
+                },
+            ),
+        ],
+    )
+    assert recover_flight_config(hex_log).rotor_count == 6
+
+    empty_log = write_synthetic_ulog(tmp_path / "empty_rotors.ulg", params={}, topics=[])
+    assert recover_flight_config(empty_log).rotor_count == 0
+
+
+def test_per_rotor_heterogeneous_aero_propulsion_and_battery_declaration_order(tmp_path: Path) -> None:
+    """Nuisance layers preserve distinct per-rotor airflow coefficients, the Revolutions Per Minute (RPM) solver uses per-rotor constants, and batteries keep stage order."""
+    veh_path = author_nested_multirotor(
+        tmp_path / "hetero.usda",
+        cant_deg=0.0,
+        throttle_mode="open_loop",
+        aero_h=(0.001, 0.004, 0.001, 0.004),
+        ct=(1.2e-6, 1.8e-6, 1.2e-6, 1.8e-6),
+        kv=(160.0, 220.0, 160.0, 220.0),
+        battery_specs=(("BatteryB", (1, 3)), ("BatteryA", (0, 2))),
+    )
+    spec = load_vehicle_spec(veh_path)
+
+    # Battery pack order matches USD declaration order (BatteryB before BatteryA), rather than alphabetical sort.
+    assert spec.battery_rotor_groups == ((1, 3), (0, 2))
+    assert tuple(r.aero_h for r in spec.rotors) == pytest.approx((0.001, 0.004, 0.001, 0.004), rel=1e-6)
+    assert tuple(r.ct for r in spec.rotors) == pytest.approx((1.2e-6, 1.8e-6, 1.2e-6, 1.8e-6), rel=1e-6)
+
+    # Nuisance overlay preserves distinct per-rotor aeroH and ct at standard density and scales each faithfully at rho=1.0.
+    for target_rho in (RHO_STD_KG_M3, 1.0):
+        layer_path = tmp_path / f"nuisance_{target_rho:.3f}.usda"
+        layer_path.write_text(build_nuisance_layer_usda(spec, rho_kg_m3=target_rho), encoding="utf-8")
+        reloaded = load_vehicle_spec(veh_path, layer=layer_path)
+        ratio = target_rho / RHO_STD_KG_M3
+        np.testing.assert_allclose(
+            [r.aero_h for r in reloaded.rotors], [v * ratio for v in (0.001, 0.004, 0.001, 0.004)], rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            [r.ct for r in reloaded.rotors], [v * ratio for v in (1.2e-6, 1.8e-6, 1.2e-6, 1.8e-6)], rtol=1e-5
+        )
+
+    # steady_state_rpm_from_command uses each rotor's own kv/ct/cd rather than vehicle-wide means.
+    rpms = steady_state_rpm_from_command(np.full(4, 0.6, dtype=np.float64), 24.0, spec)
+    assert rpms[0] == pytest.approx(rpms[2], rel=1e-6)
+    assert rpms[1] == pytest.approx(rpms[3], rel=1e-6)
+    assert rpms[1] > rpms[0] * 1.15
+
+
+def test_low_voltage_1s_vehicle_config_hover_and_measured_vbus(tmp_path: Path) -> None:
+    """A 1S (3.8 V) vehicle derives a valid sub-5V operating floor across config recovery, hover, and measured-vbus window slicing."""
+    veh_path = author_nested_multirotor(
+        tmp_path / "micro_1s.usda",
+        cant_deg=0.0,
+        throttle_mode="open_loop",
+        bus_voltage=3.8,
+        nominal_voltage=3.8,
+        ct=4e-8,
+        kv=3000.0,
+        battery_specs=(("Cell1S", (0, 1, 2, 3)),),
+        battery_ocv_curve=((0.0, 3.2), (1.0, 4.2)),
+    )
+    spec = load_vehicle_spec(veh_path)
+    assert spec.min_battery_ocv_v == pytest.approx(3.2, abs=1e-4)
+    assert spec.min_valid_bus_voltage_v < 2.0
+
+    dt_us = 10_000
+    n = 250
+    ts = (1_000_000 + np.arange(n, dtype=np.int64) * dt_us).astype(np.uint64)
+    rpm_hov = math.sqrt((spec.base_mass_kg * GRAVITY_M_S2 / 4.0) / 4e-8)
+    p_mech_each = 0.03 * 4e-8 * (rpm_hov**2) * (rpm_hov / RPM_PER_RAD_S)
+    v_1s = 3.7
+    i_each = p_mech_each / (0.65 * v_1s)
+
+    log_1s = write_synthetic_ulog(
+        tmp_path / "flight_1s.ulg",
+        params={
+            "CA_ROTOR_COUNT": 4,
+            "BAT1_N_CELLS": 1,
+            "PWM_MAIN_FUNC1": 101,
+            "PWM_MAIN_FUNC2": 102,
+            "PWM_MAIN_FUNC3": 103,
+            "PWM_MAIN_FUNC4": 104,
+            "PWM_MAIN_MIN1": 1000.0,
+            "PWM_MAIN_MAX1": 2000.0,
+        },
+        topics=[
+            (
+                "vehicle_local_position",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "x", 1),
+                    ("float", "y", 1),
+                    ("float", "z", 1),
+                    ("float", "vx", 1),
+                    ("float", "vy", 1),
+                    ("float", "vz", 1),
+                ],
+                {
+                    "timestamp": ts,
+                    "x": np.zeros(n, dtype=np.float32),
+                    "y": np.zeros(n, dtype=np.float32),
+                    "z": np.full(n, -4.0, dtype=np.float32),
+                    "vx": np.zeros(n, dtype=np.float32),
+                    "vy": np.zeros(n, dtype=np.float32),
+                    "vz": np.zeros(n, dtype=np.float32),
+                },
+            ),
+            (
+                "vehicle_attitude",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"q[{i}]", 1) for i in range(4)]],
+                {
+                    "timestamp": ts,
+                    "q[0]": np.ones(n, dtype=np.float32),
+                    "q[1]": np.zeros(n, dtype=np.float32),
+                    "q[2]": np.zeros(n, dtype=np.float32),
+                    "q[3]": np.zeros(n, dtype=np.float32),
+                },
+            ),
+            (
+                "vehicle_angular_velocity",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts, **{f"xyz[{i}]": np.zeros(n, dtype=np.float32) for i in range(3)}},
+            ),
+            (
+                "vehicle_acceleration",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {
+                    "timestamp": ts,
+                    "xyz[0]": np.zeros(n, dtype=np.float32),
+                    "xyz[1]": np.zeros(n, dtype=np.float32),
+                    "xyz[2]": np.full(n, -GRAVITY_M_S2, dtype=np.float32),
+                },
+            ),
+            (
+                "actuator_outputs",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": np.full(n, 1550.0, dtype=np.float32) for i in range(4)}},
+            ),
+            (
+                "esc_status",
+                0,
+                esc_topic_fields(4),
+                {
+                    "timestamp": ts,
+                    **{f"esc[{i}].esc_rpm": np.full(n, round(rpm_hov), dtype=np.int32) for i in range(4)},
+                    **{f"esc[{i}].esc_voltage": np.full(n, v_1s, dtype=np.float32) for i in range(4)},
+                    **{f"esc[{i}].esc_current": np.full(n, i_each, dtype=np.float32) for i in range(4)},
+                },
+            ),
+            (
+                "battery_status",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "voltage_v", 1),
+                    ("float", "current_a", 1),
+                    ("uint8_t", "cell_count", 1),
+                ],
+                {
+                    "timestamp": ts,
+                    "voltage_v": np.full(n, v_1s, dtype=np.float32),
+                    "current_a": np.full(n, 4.0 * i_each, dtype=np.float32),
+                    "cell_count": np.ones(n, dtype=np.uint8),
+                },
+            ),
+        ],
+    )
+    cfg_1s = recover_flight_config(log_1s)
+    assert cfg_1s.battery_pack_ids == (0,)
+    assert cfg_1s.battery_n_cells == (1,)
+    hov_1s = estimate_hover(log_1s, config=cfg_1s, spec=spec)
+    assert hov_1s.is_free_flight is True
+    assert hov_1s.battery_power_efficiency is not None and hov_1s.battery_power_efficiency == pytest.approx(
+        0.65, abs=0.02
+    )
+    win_1s = slice_flying_windows(log_1s, spec=spec, config=cfg_1s)
+    assert win_1s is not None and win_1s.bus_voltage_v is not None
+    assert float(np.median(win_1s.bus_voltage_v)) == pytest.approx(v_1s, abs=1e-3)

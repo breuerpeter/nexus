@@ -128,12 +128,19 @@ def author_nested_multirotor(
     cant_deg: float = 5.0,
     throttle_mode: str = "voltage_compensated",
     nominal_voltage: float = 24.8,
+    bus_voltage: float = 24.0,
     linear_drag: tuple[float, float, float] = (0.0, 0.0, 1.2),
     drag_area: tuple[float, float, float] = (0.03, 0.03, 0.18),
-    aero_h: float = 0.002,
+    aero_h: float | tuple[float, ...] = 0.002,
     aero_hforce: float = 0.0009,
     translational_lift: float = 0.0004,
     axial_inflow: float = 0.0006,
+    ct: float | tuple[float, ...] = 1.5e-6,
+    kv: float | tuple[float, ...] = 240.0,
+    battery_specs: tuple[tuple[str, tuple[int, ...]], ...] = (("Battery1", (0, 2)), ("Battery2", (1, 3))),
+    battery_ocv_curve: tuple[tuple[float, float], ...] | None = None,
+    imu_position_frd_m: tuple[float, float, float] | None = None,
+    base_com_frd_m: tuple[float, float, float] | None = None,
 ) -> Path:
     """Author a Pure Plant vehicle with a nested prim hierarchy, canted rotors, drag, and dual batteries."""
     stage = Usd.Stage.CreateNew(str(path))
@@ -153,9 +160,18 @@ def author_nested_multirotor(
     mass_api = UsdPhysics.MassAPI.Apply(body_prim)
     mass_api.GetMassAttr().Set(2.4)
     mass_api.GetDiagonalInertiaAttr().Set(Gf.Vec3f(0.04, 0.04, 0.07))
+    if base_com_frd_m is not None:
+        mass_api.GetCenterOfMassAttr().Set(Gf.Vec3f(*base_com_frd_m))
     body_prim.AddAppliedSchema("NexusDragAPI")
     body_prim.CreateAttribute("nexus:linearDrag", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*linear_drag))
     body_prim.CreateAttribute("nexus:dragArea", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*drag_area))
+
+    if imu_position_frd_m is not None:
+        imu_geom = UsdGeom.Sphere.Define(stage, "/multirotor/Geometry/airframe/Imu")
+        imu_geom.GetRadiusAttr().Set(0.01)
+        imu_geom.AddTranslateOp().Set(Gf.Vec3d(*imu_position_frd_m))
+        imu_prim = imu_geom.GetPrim()
+        imu_prim.AddAppliedSchema("NexusImuAPI")
 
     arm = 0.28
     # Four rotors nested directly under /multirotor/Geometry/airframe, canted inward around their tangential axes.
@@ -177,10 +193,14 @@ def author_nested_multirotor(
         rm.GetMassAttr().Set(0.15)
         rm.GetDiagonalInertiaAttr().Set(Gf.Vec3f(8e-5, 8e-5, 1.5e-4))
 
+        ct_i = ct[idx] if isinstance(ct, tuple) else ct
+        ah_i = aero_h[idx] if isinstance(aero_h, tuple) else aero_h
+        kv_i = kv[idx] if isinstance(kv, tuple) else kv
+
         rprim.AddAppliedSchema("NexusPropellerAPI")
-        rprim.CreateAttribute("nexus:ct", Sdf.ValueTypeNames.Float).Set(1.5e-6)
+        rprim.CreateAttribute("nexus:ct", Sdf.ValueTypeNames.Float).Set(float(ct_i))
         rprim.CreateAttribute("nexus:cd", Sdf.ValueTypeNames.Float).Set(0.03)
-        rprim.CreateAttribute("nexus:aeroH", Sdf.ValueTypeNames.Float).Set(aero_h)
+        rprim.CreateAttribute("nexus:aeroH", Sdf.ValueTypeNames.Float).Set(float(ah_i))
         rprim.CreateAttribute("nexus:aeroHforce", Sdf.ValueTypeNames.Float).Set(aero_hforce)
         rprim.CreateAttribute("nexus:translationalLift", Sdf.ValueTypeNames.Float).Set(translational_lift)
         rprim.CreateAttribute("nexus:axialInflow", Sdf.ValueTypeNames.Float).Set(axial_inflow)
@@ -189,12 +209,12 @@ def author_nested_multirotor(
         rprim.CreateAttribute("nexus:channel", Sdf.ValueTypeNames.Int).Set(idx)
         rprim.CreateAttribute("nexus:idleDuty", Sdf.ValueTypeNames.Float).Set(0.08)
         rprim.CreateAttribute("nexus:maxDuty", Sdf.ValueTypeNames.Float).Set(0.85)
-        rprim.CreateAttribute("nexus:busVoltage", Sdf.ValueTypeNames.Float).Set(24.0)
+        rprim.CreateAttribute("nexus:busVoltage", Sdf.ValueTypeNames.Float).Set(float(bus_voltage))
         rprim.CreateAttribute("nexus:throttleMode", Sdf.ValueTypeNames.String).Set(throttle_mode)
-        rprim.CreateAttribute("nexus:nominalVoltage", Sdf.ValueTypeNames.Float).Set(nominal_voltage)
+        rprim.CreateAttribute("nexus:nominalVoltage", Sdf.ValueTypeNames.Float).Set(float(nominal_voltage))
 
         rprim.AddAppliedSchema("NexusMotorAPI")
-        rprim.CreateAttribute("nexus:kv", Sdf.ValueTypeNames.Float).Set(240.0)
+        rprim.CreateAttribute("nexus:kv", Sdf.ValueTypeNames.Float).Set(float(kv_i))
         rprim.CreateAttribute("nexus:resistance", Sdf.ValueTypeNames.Float).Set(0.06)
         rprim.CreateAttribute("nexus:currentLimit", Sdf.ValueTypeNames.Float).Set(60.0)
 
@@ -207,15 +227,19 @@ def author_nested_multirotor(
         joint.CreateLocalRot0Attr().Set(Gf.Quatf(math.cos(0.5 * rad), math.sin(0.5 * rad), 0.0, 0.0))
         joint.CreateAxisAttr().Set("Z")
 
-    # Two battery packs wired to diagonals (0, 2) and (1, 3).
+    # Battery packs wired in exact declaration order.
     UsdGeom.Scope.Define(stage, "/multirotor/Power")
-    for pack_i, group in enumerate(((0, 2), (1, 3))):
-        bpath = f"/multirotor/Power/Battery{pack_i + 1}"
+    for pack_name, group in battery_specs:
+        bpath = f"/multirotor/Power/{pack_name}"
         bprim = UsdGeom.Scope.Define(stage, bpath).GetPrim()
         bprim.AddAppliedSchema("NexusBatteryAPI")
         bprim.CreateAttribute("nexus:capacity", Sdf.ValueTypeNames.Float).Set(6.0)
         bprim.CreateAttribute("nexus:internalResistance", Sdf.ValueTypeNames.Float).Set(0.015)
         bprim.CreateAttribute("nexus:initialCharge", Sdf.ValueTypeNames.Float).Set(0.9)
+        if battery_ocv_curve is not None:
+            bprim.CreateAttribute("nexus:ocvCurve", Sdf.ValueTypeNames.Float2Array).Set(
+                [Gf.Vec2f(float(s), float(v)) for s, v in battery_ocv_curve]
+            )
         bprim.CreateRelationship("nexus:inputs:bus_current", custom=False).SetTargets([rotor_paths[j] for j in group])
         for j in group:
             stage.GetPrimAtPath(rotor_paths[j]).CreateRelationship("nexus:inputs:bus_voltage", custom=False).SetTargets(
@@ -312,6 +336,7 @@ def serialize_rollout_to_ulog(
         "THR_MDL_FAC": 0.0,
     }
     for i in range(1, k + 1):
+        params[f"PWM_MAIN_FUNC{i}"] = 100 + i
         params[f"PWM_MAIN_MIN{i}"] = pwm_min
         params[f"PWM_MAIN_MAX{i}"] = pwm_max
 

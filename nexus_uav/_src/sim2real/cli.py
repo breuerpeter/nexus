@@ -109,6 +109,7 @@ def run_score(args: argparse.Namespace) -> int:
                     picks,
                     label=pref_label,
                     com_offset_frd_m=roll_ev.com_offset_frd_m,
+                    imu_position_frd_m=spec.imu_position_frd_m,
                 )
                 rrd_written = True
         del windows, trajectories
@@ -167,7 +168,10 @@ def run_calibrate(args: argparse.Namespace) -> int:
     )
     if args.layer_out is not None:
         args.layer_out.parent.mkdir(parents=True, exist_ok=True)
-        args.layer_out.write_text(build_calibration_layer_usda(result.params, spec), encoding="utf-8")
+        args.layer_out.write_text(
+            build_calibration_layer_usda(result.params, spec, active_params=result.active_params),
+            encoding="utf-8",
+        )
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(

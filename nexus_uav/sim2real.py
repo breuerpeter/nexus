@@ -1,5 +1,10 @@
 """Generic open-loop PX4 ULog sim2real gap scorer and bounded aerodynamic calibrator.
 
+Supports multirotor Pure Plant Universal Scene Description (USD) vehicles declaring rotor propulsion,
+airframe drag, and battery packs over :func:`nexus_uav.rollout_open_loop`. ``rollout_open_loop``
+rejects vehicles declaring non-rotor actuators such as ``NexusTorqueMotorAPI`` gimbals unless an
+overlay layer deactivates them.
+
 Requires the optional ``nexus-uav[sim2real]`` extra (``pyulog`` and ``scipy``) when reading
 ``.ulg`` flight logs or running bounded analytical calibration. Exports resolve lazily per Python
 Enhancement Proposal (PEP) 562 so importing :mod:`nexus_uav.sim2real` stays free of ``pyulog``,
@@ -18,6 +23,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "RHO_STD_KG_M3": ("nexus_uav._src.sim2real.config", "RHO_STD_KG_M3"),
     "RPM_PER_RAD_S": ("nexus_uav._src.sim2real.config", "RPM_PER_RAD_S"),
     "FlightConfig": ("nexus_uav._src.sim2real.config", "FlightConfig"),
+    "RotorSpec": ("nexus_uav._src.sim2real.config", "RotorSpec"),
     "VehicleSpec": ("nexus_uav._src.sim2real.config", "VehicleSpec"),
     "load_ulog": ("nexus_uav._src.sim2real.config", "load_ulog"),
     "load_vehicle_spec": ("nexus_uav._src.sim2real.config", "load_vehicle_spec"),
@@ -94,6 +100,7 @@ __all__ = [
     "HoverGateConfig",
     "InstantaneousAeroDataset",
     "RolloutEvaluation",
+    "RotorSpec",
     "ScorerConfig",
     "VehicleSpec",
     "WindowBatch",
@@ -149,6 +156,7 @@ if TYPE_CHECKING:
         RHO_STD_KG_M3,
         RPM_PER_RAD_S,
         FlightConfig,
+        RotorSpec,
         VehicleSpec,
         load_ulog,
         load_vehicle_spec,

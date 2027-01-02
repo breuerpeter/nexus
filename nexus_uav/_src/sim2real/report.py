@@ -12,7 +12,13 @@ import numpy as np
 
 from nexus_uav._src.api.rollout import RolloutResult
 from nexus_uav._src.sim2real.config import RPM_PER_RAD_S
-from nexus_uav._src.sim2real.scorer import FlightEvaluation, WindowBatch, quat_geodesic_deg, velocity_at_com
+from nexus_uav._src.sim2real.scorer import (
+    FlightEvaluation,
+    WindowBatch,
+    _specific_force_at_imu,
+    quat_geodesic_deg,
+    velocity_at_com,
+)
 
 
 @dataclass(frozen=True)
@@ -203,7 +209,8 @@ def write_comparison_rrd(
     *,
     label: str = "sim",
     recording_name: str = "sim2real_comparison",
-    com_offset_frd_m: tuple[float, float] | None = None,
+    com_offset_frd_m: tuple[float, float] | tuple[float, float, float] | None = None,
+    imu_position_frd_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> Path:
     """Write selected highest-error and lowest-error comparison windows to a Rerun ``.rrd`` recording.
 
@@ -218,6 +225,12 @@ def write_comparison_rrd(
         windows.orientation_nwu_xyzw,
         windows.angular_velocity_nwu,
         com_offset_frd_m,
+    )
+    sim_sf_imu = _specific_force_at_imu(
+        result,
+        windows.dt_s,
+        imu_position_frd_m=imu_position_frd_m,
+        com_offset_frd_m=com_offset_frd_m,
     )
     series: list[tuple[str, np.ndarray, np.ndarray]] = []
     for win_idx in window_indices:
@@ -243,7 +256,7 @@ def write_comparison_rrd(
             series.append((f"{root}/velocity/gt_{axis}", t_rel, vel_gt_all[i, :, axis_i]))
             series.append((f"{root}/velocity/{label}_{axis}", t_rel, result.linear_velocity[i, :, axis_i]))
         if t_rel.size > 1:
-            sf_err = np.linalg.norm(result.specific_force[i] - windows.specific_force_frd[i], axis=-1)
+            sf_err = np.linalg.norm(sim_sf_imu[i] - windows.specific_force_frd[i], axis=-1)
             series.append((f"{root}/specific_force/error_m_s2", t_rel[1:], sf_err))
         if windows.rotor_rpm is not None:
             sim_rpm = result.rotor_speeds[i] * RPM_PER_RAD_S
