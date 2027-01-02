@@ -262,7 +262,7 @@ def _gen_schema(args: argparse.Namespace) -> None:
             check=args.check,
             validate=not args.no_validate,
         )
-    except (ImportError, OSError, TypeError, ValueError) as exc:
+    except (ImportError, OSError, SyntaxError, TypeError, ValueError) as exc:
         raise SystemExit(f"nexus: {exc}") from None
     verb = "Verified" if args.check else "Wrote"
     print(f"{verb} {plug_path} and {usda_path}")

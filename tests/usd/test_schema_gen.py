@@ -720,3 +720,65 @@ def test_schema_gen_rejects_bare_string_or_set_retired_schemas_and_sets_readable
     os.chmod(plug_path, 0o640)
     generate_schema_files([_SampleAPI], out_dir, plugin_name="readable_plug", validate=False)
     assert (plug_path.stat().st_mode & 0o777) == 0o640
+
+
+def test_schema_gen_rejects_unordered_schemas_collections_and_keyword_collisions(tmp_path: Path):
+    """Unordered ``SCHEMAS`` collections raise ``TypeError`` and snake_case keyword collisions raise ``ValueError``."""
+    from nexus_uav._src.usd.schema_gen import AttrSpec, SchemaSpec, discover_schemas
+    from nexus_uav.sdk import Attr, Schema
+
+    class _OrderAAPI(Schema):
+        schema_id = "OrderAAPI"
+        applies_to = ("Xformable",)
+        rate: float = Attr(10.0, doc="Rate.")
+
+    class _OrderBAPI(Schema):
+        schema_id = "OrderBAPI"
+        applies_to = ("Xformable",)
+        gain: float = Attr(1.0, doc="Gain.")
+
+    # Direct set source rejected with TypeError.
+    with pytest.raises(TypeError, match=r"list, or tuple.*set"):
+        discover_schemas({_OrderAAPI, _OrderBAPI})  # type: ignore[arg-type]
+
+    # Module-level SCHEMAS = {...} rejected with TypeError.
+    unordered_mod = tmp_path / "unordered_schemas.py"
+    unordered_mod.write_text(
+        "from nexus_uav.sdk import Attr, Schema\n"
+        'PLUGIN_NAME = "unordered_mod"\n'
+        "class AlphaAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    rate: float = Attr(1.0, doc="Rate.")\n'
+        "class BetaAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    gain: float = Attr(2.0, doc="Gain.")\n'
+        "SCHEMAS = {AlphaAPI, BetaAPI}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TypeError, match=r"SCHEMAS.*list or tuple.*set"):
+        generate_schema_files(unordered_mod, tmp_path / "out_unordered", validate=False)
+
+    # Python snake_case keyword collision across two attributes of one Schema raises ValueError.
+    with pytest.raises(ValueError, match=r"collide on Python keyword 'gain_db'"):
+
+        class _KwCollisionAPI(Schema):
+            schema_id = "KwCollisionAPI"
+            applies_to = ("Xformable",)
+            gain_camel: float = Attr(1.0, name="gainDb", doc="Camel gain.")
+            gain_snake: float = Attr(2.0, name="gain_db", doc="Snake gain.")
+
+    # Manual SchemaSpec with colliding snake_case keywords also raises ValueError.
+    bad_spec = SchemaSpec(
+        schema_id="ManualKwCollisionAPI",
+        type_name="ManualKwCollisionAPI",
+        doc="Colliding keywords.",
+        applies_to=("Xformable",),
+        builtin_schemas=(),
+        schema_kind="singleApplyAPI",
+        properties=(
+            AttrSpec(name="nexus:gainDb", usd_type="float", default=1.0, doc="", value_range="", units=""),
+            AttrSpec(name="nexus:gain_db", usd_type="float", default=2.0, doc="", value_range="", units=""),
+        ),
+    )
+    with pytest.raises(ValueError, match=r"collide on Python keyword 'gain_db'"):
+        generate_schema_files([bad_spec], tmp_path / "out_kw_collision", plugin_name="kw_plug", validate=False)

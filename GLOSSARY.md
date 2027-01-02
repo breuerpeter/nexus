@@ -31,15 +31,15 @@ A single closed-loop simulation execution combining a **Vehicle**, a **Scene**, 
 _Avoid_: session, job
 
 **Component**:
-A unit of in-process simulation logic occupying one **Role** in each simulation step, declared in Python via `Component.role` and passed directly to `Sim` or instantiated from a physical USD schema.
+A unit of in-process simulation logic occupying one **Role** in each simulation step, supplied directly in code or instantiated from a physical vehicle or scene description.
 _Avoid_: module, controller-only hook
 
 **Role**:
-A fixed responsibility slot a **Component** fills in each simulation step, covering sensing, estimation, guidance, control, command processing, actuation, and forces, declared on the Python class via `Component.role`.
+A fixed responsibility slot a **Component** fills in each simulation step, covering sensing, estimation, guidance, control, command processing, actuation, and forces.
 _Avoid_: pipeline phase
 
 **Peer**:
-A companion service, process, emulator, container, or bridge whose lifecycle a **Run** manages to communicate with the simulation or external clients. Every peer enters explicitly through a **Run Preset**, command-line `--peer`, or `Sim(peers=[...])`.
+A companion service, process, emulator, container, or bridge whose lifecycle a **Run** manages to communicate with the simulation or external clients. Every peer enters explicitly through launch configuration rather than from a vehicle description.
 _Avoid_: sidecar, helper daemon
 
 **Run Preset**:

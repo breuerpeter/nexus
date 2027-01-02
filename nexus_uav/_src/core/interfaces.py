@@ -123,8 +123,9 @@ class Component:
 
         The builder constructs every declared component through this single classmethod instead of
         branching on role-specific signatures or class flags. The default implementation forwards
-        ``attrs`` as keyword arguments to ``cls(**attrs)``. Subclasses needing ``ctx.model``,
-        ``ctx.prim_path``, ``ctx.seed``, ``ctx.run_instance``, or ``ctx.inputs`` override it.
+        ``attrs`` as keyword arguments to ``cls(**attrs)`` and calls ``inst.bind(ctx)``. Subclasses
+        needing custom construction from ``ctx.model``, ``ctx.prim_path``, ``ctx.seed``,
+        ``ctx.run_instance``, or ``ctx.inputs`` override it.
 
         Args:
             ctx: Immutable build context for the declaring prim.
@@ -133,7 +134,9 @@ class Component:
         Returns:
             The constructed component instance.
         """
-        return cls(**attrs)
+        inst = cls(**attrs)
+        inst.bind(ctx)
+        return inst
 
     def bind(self, ctx: BuildContext) -> None:
         """Bind a Python-constructed component to the finalized model, stage, and run context.

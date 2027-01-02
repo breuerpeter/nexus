@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, ClassVar, Literal, get_type_hints
 
+from .reader import _keyword
+
 NO_DEFAULT: Any = object()
 """Sentinel indicating that a schema attribute declares no Universal Scene Description (USD) fallback value."""
 
@@ -317,6 +319,7 @@ class Schema:
 
         props: list[AttrSpec | RelSpec] = []
         seen_names: set[str] = set()
+        seen_keywords: dict[str, str] = {}
         for field_name, value in cls.__dict__.items():
             if field_name.startswith("_"):
                 continue
@@ -337,7 +340,14 @@ class Schema:
                     )
                 if prop_name in seen_names:
                     raise ValueError(f"{cls.__name__}: duplicate property {prop_name!r}")
+                kw = _keyword(prop_name)
+                if kw in seen_keywords:
+                    raise ValueError(
+                        f"{cls.__name__}: attributes {seen_keywords[kw]!r} and {prop_name!r} "
+                        f"collide on Python keyword {kw!r}"
+                    )
                 seen_names.add(prop_name)
+                seen_keywords[kw] = prop_name
                 hint = resolved_hints.get(field_name, raw_annotations.get(field_name))
                 usd_type = value.usd_type or _infer_usd_type(hint, value.default)
                 if not usd_type:
@@ -473,6 +483,8 @@ def _format_usda_value(usd_type: str, value: Any) -> str:
 
 
 def _to_specs(schemas: Sequence[type[Schema] | SchemaSpec]) -> list[SchemaSpec]:
+    if not isinstance(schemas, (list, tuple)):
+        raise TypeError(f"schemas must be an ordered list or tuple, got {type(schemas).__name__}")
     specs: list[SchemaSpec] = []
     seen_ids: set[str] = set()
     seen_types: set[str] = set()
@@ -485,10 +497,23 @@ def _to_specs(schemas: Sequence[type[Schema] | SchemaSpec]) -> list[SchemaSpec]:
             raise TypeError(f"expected a Schema subclass or SchemaSpec, got {item!r}")
         _check_usd_identifier(spec.schema_id, kind="schema_id")
         _check_usd_identifier(spec.type_name, kind="type_name", owner=spec.schema_id)
+        seen_prop_names: set[str] = set()
+        seen_keywords: dict[str, str] = {}
         for prop in spec.properties:
             _check_usd_property_name(prop.name, owner=spec.schema_id)
-            if isinstance(prop, AttrSpec) and prop.default is not NO_DEFAULT:
-                _validate_default_value(prop.usd_type, prop.default, owner=f"{spec.schema_id}.{prop.name}")
+            if prop.name in seen_prop_names:
+                raise ValueError(f"{spec.schema_id}: duplicate property {prop.name!r}")
+            seen_prop_names.add(prop.name)
+            if isinstance(prop, AttrSpec):
+                kw = _keyword(prop.name)
+                if kw in seen_keywords:
+                    raise ValueError(
+                        f"{spec.schema_id}: attributes {seen_keywords[kw]!r} and {prop.name!r} "
+                        f"collide on Python keyword {kw!r}"
+                    )
+                seen_keywords[kw] = prop.name
+                if prop.default is not NO_DEFAULT:
+                    _validate_default_value(prop.usd_type, prop.default, owner=f"{spec.schema_id}.{prop.name}")
         if spec.schema_id in seen_ids:
             raise ValueError(f"duplicate schema_id {spec.schema_id!r}")
         if spec.type_name in seen_types:
@@ -673,8 +698,10 @@ def discover_schemas(
     Returns ``(specs, meta)`` where *meta* can contain ``plugin_name``, ``layer_doc``,
     ``retired_schemas``, and ``module_dir``.
     """
-    if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
+    if isinstance(source, (list, tuple)):
         return _to_specs(source), {}
+    if isinstance(source, (set, frozenset, dict, bytes)):
+        raise TypeError(f"schema source must be a module, path, list, or tuple, got {type(source).__name__}")
     mod, mod_dir, temp_mod_name = _load_module_from_source(source)  # type: ignore[arg-type]
     try:
         meta: dict[str, Any] = {}
@@ -689,7 +716,12 @@ def discover_schemas(
                 meta[key] = getattr(mod, attr)
 
         if hasattr(mod, "SCHEMAS"):
-            raw = list(mod.SCHEMAS)
+            raw_schemas = mod.SCHEMAS
+            if not isinstance(raw_schemas, (list, tuple)):
+                raise TypeError(
+                    f"{source!r}: SCHEMAS must be an ordered list or tuple, got {type(raw_schemas).__name__}"
+                )
+            raw = list(raw_schemas)
         else:
             raw = [
                 obj

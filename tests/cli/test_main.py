@@ -1491,3 +1491,53 @@ def test_cli_preset_invalid_companion_cameras_type_exits_cleanly_without_traceba
     assert msg.startswith("nexus: "), msg
     assert "cameras" in msg
     assert exc.value.__cause__ is None
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_cli_gen_schema_syntax_error_and_gimbal_only_missing_flight_controller_exit_cleanly(tmp_path, monkeypatch):
+    """``nexus gen-schema`` reports ``SyntaxError`` cleanly and gimbal-only runs without a flight controller exit cleanly."""
+    import warp as wp
+    from pxr import Usd, UsdGeom
+
+    from nexus_uav._src.core import registry as reg_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from tests.usd import sensor_vehicle as sv
+    from tests.vehicle import quad
+
+    # 1) SyntaxError in a schema source file prints filename and line number cleanly without a traceback.
+    bad_py = tmp_path / "broken_schemas.py"
+    bad_py.write_text("# header\nx = 1\ndef broken(:\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc1:
+        cli.main(["gen-schema", str(bad_py)])
+    msg1 = str(exc1.value.code)
+    assert msg1.startswith("nexus: "), msg1
+    assert "broken_schemas.py" in msg1 and "line 3" in msg1
+    assert exc1.value.__cause__ is None
+
+    # 2) Gimbal-bearing vehicle without a flight controller exits cleanly via CatalogValueError with no traceback.
+    class _AuxGimbalController(Component):
+        role = "controller"
+        auto_wire_controls = False
+
+        def __init__(self, **_attrs) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 3))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("gimbal", "host", lambda _t: None, writes=(self.controls,))]
+
+    veh = quad.author(tmp_path / "gimbal_only.usda")
+    stage = Usd.Stage.Open(str(veh))
+    gimbal_scope = UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Gimbal").GetPrim()
+    gimbal_scope.AddAppliedSchema("NexusGimbalControllerAPI")
+    stage.GetRootLayer().Save()
+
+    monkeypatch.setitem(reg_mod._CUSTOM_ENTRIES, "NexusGimbalControllerAPI", _AuxGimbalController)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    with pytest.raises(SystemExit) as exc2:
+        cli.main(["run", "--vehicle", str(veh), "--scene", sv.SCENE, "--device", "cpu"])
+    msg2 = str(exc2.value.code)
+    assert msg2.startswith("nexus: "), msg2
+    assert "no flight controller" in msg2
+    assert exc2.value.__cause__ is None

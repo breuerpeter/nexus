@@ -141,15 +141,16 @@ class _TraceController(Component):
         if self._bus_voltage is None:
             self.bus_voltage: Signal | None = None
             self._rotor_bus_voltages: tuple[Signal, ...] = ()
-        elif per_rotor_bus:
-            self.bus_voltage = None
-            self._rotor_bus_voltages = tuple(
-                Signal(f"bus_voltage_{k}", wp.float32, shape=(self.num_envs,))
-                for k in range(int(self._bus_voltage.shape[2]))
-            )
         else:
             self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(self.num_envs, int(self._bus_voltage.shape[2])))
-            self._rotor_bus_voltages = ()
+            self._rotor_bus_voltages = (
+                tuple(
+                    Signal(f"bus_voltage_{k}", wp.float32, shape=(self.num_envs,))
+                    for k in range(int(self._bus_voltage.shape[2]))
+                )
+                if per_rotor_bus
+                else ()
+            )
 
     def _write_next(self, tick: Any) -> None:
         if self._cursor < self._steps:
@@ -876,6 +877,13 @@ def rollout_open_loop(
                     raise RuntimeError(
                         f"rollout_open_loop step {step_idx} did not commit: {owner} ({stage_name}) returned False"
                     )
+                if engine.tick is not None and engine.tick.done:
+                    if step_idx + 1 < steps:
+                        raise RuntimeError(
+                            f"rollout_open_loop terminated early at step {step_idx + 1} of {steps}: "
+                            "a component set tick.done = True"
+                        )
+                    break
 
             body_arr = recorder.histories[f"vehicle/body/{physics.base_body}"].arrays()
             times = body_arr["t"].astype(np.float64, copy=True)

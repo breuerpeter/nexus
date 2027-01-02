@@ -1437,3 +1437,87 @@ def test_rollout_open_loop_rejects_registry_element_declaring_requires_before_co
 
     with pytest.raises(ValueError, match=r"starts no peers.*'telemetry'.*Sim"):
         _roll(usd, init, cmds, registry=Registry({"NexusMotorAPI": _PeerRequiringMotor}))
+
+
+def test_rollout_open_loop_stops_immediately_when_component_sets_tick_done(tmp_path) -> None:
+    """Setting ``tick.done = True`` halts ``rollout_open_loop`` immediately without running later ticks."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "tick_done_rollout.usda")
+    init = _state([[0, 0, 10]])
+
+    class _EarlyStopSensor(Component):
+        role = "sensor"
+        name = "early_stop"
+
+        def __init__(self, stop_at: int) -> None:
+            self._stop_at = stop_at
+            self.calls = 0
+
+        def _sense(self, tick) -> None:
+            self.calls += 1
+            if self.calls >= self._stop_at:
+                tick.done = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", self._sense)]
+
+    # Early termination on tick 3 of 10 raises RuntimeError and never runs ticks 4..10.
+    early = _EarlyStopSensor(stop_at=3)
+    with pytest.raises(RuntimeError, match=r"terminated early at step 3 of 10"):
+        _roll(usd, init, np.full((10, 4), 0.4, dtype=np.float32), components=[early])
+    assert early.calls == 3
+
+    # Setting tick.done on the final tick completes cleanly and returns the full rollout.
+    final = _EarlyStopSensor(stop_at=5)
+    res = _roll(usd, init, np.full((5, 4), 0.4, dtype=np.float32), components=[final])
+    assert final.calls == 5
+    assert res.position.shape == (1, 6, 3)
+
+
+def test_rollout_open_loop_preserves_aggregate_bus_voltage_signal_on_modular_path(tmp_path) -> None:
+    """Measured ``bus_voltage`` stays readable as ``(N, K)`` even when another probe triggers modular propulsion."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "agg_bus_modular.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.6, dtype=np.float32)
+
+    class _BusVoltageProbe(Component):
+        role = "sensor"
+        name = "bus_probe"
+
+        def __init__(self) -> None:
+            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1, 4))
+            self.seen: list[np.ndarray] = []
+
+        def _sense(self, _tick) -> None:
+            self.seen.append(np.asarray(self.bus_voltage.read(), dtype=np.float32).reshape(4).copy())
+
+        def stages(self) -> list[Stage]:
+            return [Stage("bus_probe", "host", self._sense, reads=(self.bus_voltage,))]
+
+    class _RotorVoltageProbe(Component):
+        role = "sensor"
+        name = "rotor_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+            self.seen: list[float] = []
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def _sense(self, _tick) -> None:
+            self.seen.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("rotor_probe", "host", self._sense, reads=(self.voltage,))]
+
+    bus_probe = _BusVoltageProbe()
+    rotor_probe = _RotorVoltageProbe()
+    _roll(usd, init, cmds, bus_voltage=22.0, components=[bus_probe, rotor_probe])
+    assert len(bus_probe.seen) == 5
+    np.testing.assert_allclose(np.stack(bus_probe.seen, axis=0), np.full((5, 4), 22.0, dtype=np.float32), atol=1e-5)
+    assert len(rotor_probe.seen) == 5 and all(v > 10.0 for v in rotor_probe.seen)

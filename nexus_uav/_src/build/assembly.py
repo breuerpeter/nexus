@@ -23,6 +23,7 @@ from typing import Any
 
 import warp as wp
 
+from nexus_uav._src.config import CatalogValueError
 from nexus_uav._src.core import BuildContext, Clock, Loop, SeedTree, logger
 from nexus_uav._src.core.components import ComponentSpec, check_siblings, resolve_components
 from nexus_uav._src.core.errors import MissingExtraError
@@ -564,7 +565,7 @@ def resolve_wiring(
             for cmd in unwired_cmds:
                 links.append((cmd, "controls", target_ctrl, "controls"))
         elif len(flight_ctrls) == 0 and controls_writers:
-            raise ValueError(
+            raise CatalogValueError(
                 "unwired rotor ESCs have no flight controller (only auxiliary controllers with "
                 "auto_wire_controls=False, such as a gimbal, are present); pass --preset sitl or "
                 "Sim(..., components=[...])"

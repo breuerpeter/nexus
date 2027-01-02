@@ -248,3 +248,93 @@ def test_sampling_mpc_controller_rebinds_across_runs_and_records_receipt_config(
     assert mpc_b["values"]["horizon"] == 6
     assert mpc_a["values"]["optim_steps"] == 1
     assert mpc_b["values"]["optim_steps"] == 2
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_preset_synthesized_pid_controller_binds_and_custom_from_usd_binds_once(tmp_path, monkeypatch):
+    """Preset controllers synthesized through ``Component.from_usd`` run ``bind(ctx)`` exactly once."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    import warp as wp
+
+    import nexus_uav as nx
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav.examples._lib.observation import WarpObservationSensor
+
+    proj = tmp_path / "preset_pid_proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  pid_demo:\n"
+        "    controllers:\n"
+        "      - name: pid_ctrl\n"
+        "        kwargs:\n"
+        "          moment_scale: 0.05\n"
+        "  custom_once:\n"
+        "    controllers: [once_ctrl]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+
+    # 1) PidController registered in Registry and launched by preset binds its mixer and steps cleanly.
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        preset="pid_demo",
+        registry=Registry({"pid_ctrl": PidController}),
+        components=[WarpObservationSensor()],
+        device="cpu",
+        log=False,
+    ) as sim:
+        pid = sim._orch.controllers[0]
+        assert isinstance(pid, PidController)
+        assert pid._rotor_mixer is not None
+        assert pid.moment_scale == pytest.approx(0.05)
+        sim.start()
+        sim.step()
+
+    # 2) A controller overriding from_usd and calling bind(ctx) itself still binds exactly once.
+    bind_calls = 0
+
+    class _BindOnceController(Component):
+        role = "controller"
+        name = "once_ctrl"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            inst = cls()
+            inst.bind(ctx)
+            return inst
+
+        def bind(self, ctx) -> None:
+            nonlocal bind_calls
+            del ctx
+            bind_calls += 1
+
+        def stages(self) -> list[Stage]:
+            return [
+                Stage(
+                    "act",
+                    "host",
+                    lambda _t: self.controls.write(np.zeros((1, 4), dtype=np.float32)),
+                    writes=(self.controls,),
+                )
+            ]
+
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        preset="custom_once",
+        registry=Registry({"once_ctrl": _BindOnceController}),
+        device="cpu",
+        log=False,
+    ) as sim2:
+        sim2.start()
+    assert bind_calls == 1

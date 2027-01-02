@@ -69,7 +69,7 @@ Passing a component directly to `Sim(..., components=[...])` requires zero USD s
 points. Open rotor electronic speed controllers on Pure Plant vehicles bind automatically to the
 run's attached flight controller. You can also pass extra non-controller components, such as custom force
 elements with `role = "force"`, directly into `rollout_open_loop(..., components=[...])` for open-loop
-calibration and differentiable rollouts.
+calibration and parameter sweeps.
 
 `components=[...]` adds Python components alongside the vehicle's USD plant. A duplicate `(role, name)`
 raises `ValueError`. To swap a USD hardware schema globally, pass `registry=nx.Registry(...)`. To
@@ -82,7 +82,8 @@ optional lifecycle members:
 
 - `from_usd(ctx, attrs)` builds a Tier 2 component from a [`BuildContext`](../reference/api/components.md)
   carrying the opened USD stage, finalized model, prim path, seed, run instance, and `nexus:inputs:*`
-  targets, plus the snake-case schema attributes. The default forwards `**attrs`.
+  targets, plus the snake-case schema attributes. The default constructs the class with `**attrs` and
+  calls `bind(ctx)`.
 - `connect` opens what the component needs for the run, such as a socket or renderer handle, and
   receives each required peer or service keyed by name.
 - `close` releases what `connect` opened.
