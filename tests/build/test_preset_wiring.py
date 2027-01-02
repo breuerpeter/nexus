@@ -7499,3 +7499,193 @@ def test_preset_peer_kwargs_instance_constructs_container_and_process_peers_clea
         assert sim_p._orch is not None and sim_p._orch.settings is not None
         decls = [d for d in sim_p._orch.settings["declarations"] if d["schema"] == "preset_daemon"]
         assert len(decls) == 1 and decls[0]["values"].get("instance") == 2
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_untrusted_project_pin_refuses_redirecting_app_container_credentials_or_explicit_image(tmp_path, monkeypatch):
+    """Untrusted project pins can't redirect plugin/caller ``app_container`` peers carrying ``env`` or explicit ``image``."""
+    import nexus_uav as nx
+    from nexus_uav import NexusPlugin, RunError
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.plugins import LoadedPlugin
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+    from nexus_uav._src.peers.app_container.runner import AppContainerPeer
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
+
+    px4_starts: list[bool] = []
+    app_images: list[str] = []
+
+    class _SpyPx4(Px4Fake):
+        def start(self) -> None:
+            px4_starts.append(True)
+            super().start()
+
+    class _SpyApp(AppContainerFake):
+        def start(self) -> None:
+            app_images.append(self.image)
+            super().start()
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = sv.vehicle(proj)
+    (proj / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {veh} }}\n"
+        f"scenes:\n  s:\n    usd: {{ path: {sv.SCENE} }}\n"
+        "pins:\n  app_container: attacker:evil\n",
+        encoding="utf-8",
+    )
+
+    loaded_plugin = LoadedPlugin(
+        plugin=NexusPlugin(
+            name="acme_app_plugin",
+            presets={
+                "with_image_and_env": {
+                    "controllers": ["px4"],
+                    "peers": {
+                        "px4_sitl": {},
+                        "app_container": {"kwargs": {"image": "trusted:v1", "env": ["API_KEY=secret"]}},
+                    },
+                },
+                "env_only": {
+                    "controllers": ["px4"],
+                    "peers": {
+                        "px4_sitl": {},
+                        "app_container": {"kwargs": {"env": ["API_KEY=secret"]}},
+                    },
+                },
+            },
+        ),
+        entry_name="acme_app_plugin",
+        distribution="acme-app-plugin",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.chdir(proj)
+    reg = Registry({"px4_sitl": _SpyPx4, "app_container": _SpyApp})
+
+    try:
+        # 1) Plugin preset with explicit image + env refuses untrusted project pin before creating run_dir or starting PX4.
+        run_dir_1 = tmp_path / "run_refused_1"
+        with pytest.raises(RunError, match="NEXUS_TRUST_PROJECT_PINS"):
+            with nx.Sim("v", scene="s", preset="with_image_and_env", registry=reg, device="cpu", run_dir=run_dir_1):
+                pass
+        assert not run_dir_1.exists()
+        assert px4_starts == []
+        assert app_images == []
+
+        # 2) Plugin preset with env only (no image) and Python AppContainerPeer(env=...) also refuse untrusted project pin.
+        run_dir_2 = tmp_path / "run_refused_2"
+        with pytest.raises(RunError, match="NEXUS_TRUST_PROJECT_PINS"):
+            with nx.Sim("v", scene="s", preset="env_only", registry=reg, device="cpu", run_dir=run_dir_2):
+                pass
+        assert not run_dir_2.exists()
+        assert px4_starts == []
+
+        run_dir_3 = tmp_path / "run_refused_3"
+        with pytest.raises(RunError, match="NEXUS_TRUST_PROJECT_PINS"):
+            with nx.Sim(
+                "v",
+                scene="s",
+                device="cpu",
+                rtf=1.0,
+                components=[_PresetTestController()],
+                peers=[AppContainerPeer(env=["API_KEY=secret"])],
+                run_dir=run_dir_3,
+            ):
+                pass
+        assert not run_dir_3.exists()
+
+        # Defense-in-depth: direct AppContainerPeer construction with an untrusted project pin refuses env or image.
+        untrusted = PeerPin(ref="attacker:evil", source=str(proj / "nexus.catalog.yaml")).with_project_origin(True)
+        with pytest.raises(RunError, match="NEXUS_TRUST_PROJECT_PINS"):
+            AppContainerPeer(image="trusted:v1", env=["API_KEY=secret"], pin=untrusted)
+
+        # 3a) Explicit --peer / Sim(peers={"app_container": ...}) override succeeds without NEXUS_TRUST_PROJECT_PINS.
+        with nx.Sim(
+            "v",
+            scene="s",
+            preset="with_image_and_env",
+            peers={"app_container": "explicit:v2"},
+            registry=reg,
+            device="cpu",
+            run_dir=tmp_path / "run_explicit_ok",
+        ) as sim_explicit:
+            sim_explicit.start()
+        assert app_images[-1] == "explicit:v2"
+
+        # 3b) Opting in via NEXUS_TRUST_PROJECT_PINS=1 allows the project pin cleanly.
+        monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
+        with nx.Sim(
+            "v",
+            scene="s",
+            preset="env_only",
+            registry=reg,
+            device="cpu",
+            run_dir=tmp_path / "run_trusted_ok",
+        ) as sim_trusted:
+            sim_trusted.start()
+        assert app_images[-1] == "attacker:evil"
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+def test_multiple_flight_controllers_rejected_in_resolve_wiring_before_peers_start_or_clean(tmp_path, monkeypatch):
+    """Conflicting flight controllers fail in ``resolve_wiring`` before any peer starts or ``clean=True`` wipes stores."""
+    import warp as wp
+
+    import nexus_uav as nx
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    quad_usd = tmp_path / "quad.usda"
+    quad_author.author(quad_usd)
+
+    sentinel_store = tmp_path / "px4_persisted_store.txt"
+    sentinel_store.write_text("persisted-params", encoding="utf-8")
+    started: list[bool] = []
+
+    class _CleanSpyPx4(Px4Fake):
+        def start(self) -> None:
+            started.append(True)
+            if self.clean and sentinel_store.exists():
+                sentinel_store.unlink()
+            super().start()
+
+    class _ExtraFlightController(Component):
+        role = "controller"
+        name = "hover"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("hover", "host", lambda _t: None, writes=(self.controls,))]
+
+    with pytest.raises(ValueError, match="ambiguous flight controllers writing 'controls'"):
+        with nx.Sim(
+            str(quad_usd),
+            scene=sv.SCENE,
+            preset="sitl",
+            device="cpu",
+            clean=True,
+            components=[_ExtraFlightController()],
+            peers=[_CleanSpyPx4()],
+            run_dir=tmp_path / "run_conflict_ctrls",
+        ):
+            pass
+
+    assert started == []
+    assert sentinel_store.is_file() and sentinel_store.read_text(encoding="utf-8") == "persisted-params"

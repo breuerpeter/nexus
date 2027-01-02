@@ -849,16 +849,29 @@ def build_from_launch(
                 if callable(check := getattr(cls, "check_recording", None)):
                     check(log=effective_output.log, view=effective_output.view)
 
-        # Check host-execution trust for every active peer pin before creating run folders, claiming instances,
-        # or starting any peer (so clean=True never wipes an earlier peer's store before aborting).
+        # Check host-execution and credential trust for every active peer pin before creating run folders,
+        # claiming instances, or starting any peer (so clean=True never wipes an earlier peer's store first).
         for spec in all_pin_specs:
+            pin_for_spec = peer_pins_by_prim.get(spec.prim)
+            if pin_for_spec is not None and pin_for_spec.from_project and not pins.project_pins_trusted():
+                inst = spec.instance
+                has_env = bool(getattr(inst, "env", None)) if inst is not None else bool(spec.kwargs.get("env"))
+                has_explicit_image = (
+                    _instance_has_explicit_image(inst) if inst is not None else bool(spec.kwargs.get("image"))
+                )
+                if has_env or has_explicit_image:
+                    raise RunError(
+                        f"refusing untrusted project pin {pin_for_spec.ref!r} from {pin_for_spec.source} "
+                        f"for peer {spec.name!r} configured with env credentials or an explicit image; "
+                        f"set {pins.TRUST_PROJECT_PINS_ENV}=1 or pass an explicit --peer override to allow it"
+                    )
             if callable(check_trust := getattr(spec.cls, "check_launch_trust", None)):
                 trust_attrs = dict(spec.kwargs)
                 if spec.instance is not None and "backend" not in trust_attrs:
                     inst_backend = getattr(spec.instance, "_raw_backend", None)
                     if inst_backend is not None:
                         trust_attrs["backend"] = inst_backend
-                check_trust(peer_pins_by_prim.get(spec.prim), trust_attrs)
+                check_trust(pin_for_spec, trust_attrs)
 
         # Coordinate explicit component-to-peer instance requirements before claiming locks
         # so managed peers share that exact instance or fail fast when busy.
@@ -2323,11 +2336,19 @@ def _instance_probe(spec: PeerSpec, *, from_catalog: bool = False) -> type:
         inst_free = getattr(spec.instance, "instance_free", None)
         if callable(inst_free):
             return type("_InstanceProbe", (), {"instance_free": staticmethod(inst_free)})
-        return spec.cls
     factory = getattr(spec.cls, "instance_free_for", None)
     if callable(factory):
+        probe_attrs: dict[str, Any] = dict(spec.kwargs)
+        if spec.instance is not None and not probe_attrs:
+            allowed = peer_allowed_attrs(spec.cls)
+            if allowed:
+                for attr_name in allowed:
+                    if hasattr(spec.instance, attr_name):
+                        val = getattr(spec.instance, attr_name)
+                        if not callable(val) and val is not None:
+                            probe_attrs[attr_name] = val
         try:
-            check = factory(spec.kwargs)
+            check = factory(probe_attrs)
         except (ValueError, TypeError) as exc:
             if from_catalog:
                 raise CatalogValueError(f"{spec.prim}: {exc}") from exc

@@ -110,7 +110,7 @@ class Peer(Protocol):
     starts. Optional ``set_peer_ports(ports)`` opts a configured peer into second-pass startup: pass-one
     peers start at build, components connect, graph capture and pass-one ``warm_up(state)`` hooks finish,
     waiting components connect, and fault proxies bind. Unless the run received a stop request, pass-two
-    peers then start sequentially in USD declaration order before waiting components attach: each receives
+    peers then start sequentially in preset, command-line, and ``Sim(peers=[...])`` order before waiting components attach: each receives
     a frozen snapshot of live post-proxy and non-suppressed reserved ports from components, pass-one peers,
     and earlier pass-two peers via ``set_peer_ports(ports)``, runs ``start()``, and gets fault proxies for
     any new faultable ports it publishes. Pass-two peers can't override or suppress any port key owned by

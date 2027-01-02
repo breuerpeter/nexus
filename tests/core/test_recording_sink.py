@@ -106,7 +106,6 @@ import json, sys
 from nexus_uav import Registry, Sim
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
-from tests.conftest import sim_from_loop
 mode, run_dir = sys.argv[1], sys.argv[2]
 class _Noop:
     started = False; frames = 0; blocks = 0

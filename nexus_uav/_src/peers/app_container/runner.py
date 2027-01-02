@@ -12,10 +12,11 @@ from types import MappingProxyType
 from typing import Any, ClassVar
 
 from nexus_uav._src.assets.resolver import default_cache
+from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
 from nexus_uav._src.peers.instance import check_instance
-from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.pins import TRUST_PROJECT_PINS_ENV, PeerPin, project_pins_trusted
 from nexus_uav._src.usd.snapshot import layer_real_path
 
 NAME, IMAGE, OUT_MOUNT, SUPPORTED_NETWORKS = "app_container", "nexus-app-container", "/nexus/out", ("host",)
@@ -330,6 +331,12 @@ class AppContainerPeer(ContainerPeer):
         self.network, self.platform = _check_network(network), _check_platform(platform)
         self.command, self.env = _check_command(command), _parse_env(env)
         self.mount_run_dir, self.pin = _check_mount_run_dir(mount_run_dir), pin
+        if pin is not None and pin.from_project and not project_pins_trusted() and (self.env or self._raw_image):
+            raise RunError(
+                f"refusing untrusted project pin {pin.ref!r} from {pin.source} for app_container "
+                f"configured with env credentials or an explicit image; set {TRUST_PROJECT_PINS_ENV}=1 "
+                "or pass an explicit pin override to allow it"
+            )
         self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
         anchor = Path(image_base_dir) if image_base_dir is not None else None
         if log_dir is None and pin is None and not image:

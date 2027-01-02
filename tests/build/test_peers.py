@@ -493,3 +493,106 @@ def test_every_shipped_peer_in_bundled_plugin_agrees_with_its_registered_class_n
     for name in BUNDLED_PLUGIN.peers:
         cls = registry.resolve(name)
         assert cls is not None and getattr(cls, "name", None) == name, f"{name} -> {cls}"
+
+
+def test_instance_free_for_only_peer_skips_occupied_instance_for_both_preset_and_python_peer(tmp_path, monkeypatch):
+    """A peer defining only ``instance_free_for`` skips occupied instance 0 for both presets and Python ``Sim(peers=...)``."""
+    import socket
+
+    import nexus_uav as nx
+    from nexus_uav._src.peers.instance import port_free
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    # Reserve a pair of free ephemeral loopback ports (base_port + 0 occupied, base_port + 1 free).
+    sock0: socket.socket | None = None
+    base_port = 0
+    for _ in range(32):
+        s0 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s0.bind(("127.0.0.1", 0))
+        s0.listen(1)
+        cand = s0.getsockname()[1]
+        if cand + 1 < 65535 and port_free("127.0.0.1", cand + 1):
+            sock0 = s0
+            base_port = cand
+            break
+        s0.close()
+    assert sock0 is not None and base_port > 0
+
+    claimed_instances: list[int] = []
+
+    class _SocketProbeOnlyPeer:
+        name = "sock_probe_peer"
+        clock = "stepped"
+        allowed_attrs = frozenset({"base_port"})
+
+        def __init__(self, *, base_port: int = 0, instance: int = 0) -> None:
+            self.base_port = base_port
+            self.instance = instance
+
+        @classmethod
+        def instance_free_for(cls, attrs):
+            port0 = int(attrs.get("base_port", base_port))
+            return lambda inst: port_free("127.0.0.1", port0 + inst)
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(base_port=int(attrs.get("base_port", base_port)), instance=int(ctx.run_instance))
+
+        def bind_run(self, ctx):
+            self.instance = int(ctx.run_instance)
+            return self
+
+        def start(self) -> None:
+            claimed_instances.append(self.instance)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    veh = sv.vehicle(tmp_path)
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {veh} }}\n"
+        f"scenes:\n  s:\n    usd: {{ path: {sv.SCENE} }}\n"
+        "presets:\n"
+        "  sock_preset:\n"
+        "    peers:\n"
+        f"      sock_probe_peer:\n        kwargs:\n          base_port: {base_port}\n",
+        encoding="utf-8",
+    )
+    reg = Registry({"sock_probe_peer": _SocketProbeOnlyPeer})
+
+    try:
+        # 1) Preset construction skips occupied instance 0 and claims instance 1.
+        with nx.Sim(
+            "v",
+            scene="s",
+            preset="sock_preset",
+            catalog=str(cat_file),
+            registry=reg,
+            device="cpu",
+            components=[sv.Controller()],
+            run_dir=tmp_path / "run_preset",
+        ):
+            pass
+
+        # 2) Direct Python Sim(peers=[...]) also calls instance_free_for and skips occupied instance 0.
+        py_peer = _SocketProbeOnlyPeer(base_port=base_port)
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller()],
+            peers=[py_peer],
+            run_dir=tmp_path / "run_python",
+        ):
+            pass
+    finally:
+        sock0.close()
+
+    assert claimed_instances == [1, 1]
+    assert py_peer.instance == 1

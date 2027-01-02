@@ -3,12 +3,10 @@
 Controller-agnostic by construction: the assembly wires the plant, ``NewtonPhysics`` from nexus_uav's
 own ModelBuilder + solvers, every command element and force element the vehicle declares, each rotor's ESC and
 propeller among them, around the Newton motors physics steps, the sensor suite authored in
-Universal Scene Description (USD) over the model's sites and world values, and the Rerun sink around a
-**caller-supplied controllers**. The registry builds each of them from its declaration; the assembly names no
-class. Which controllers fly is a decision one layer up: the run's builder
-builds each controller the vehicle USD declares, and the example controllers self-assemble beside their flight
-scripts in ``nexus_uav/examples/controllers/*/assembly.py``, reusing the helpers here,
-``build_scenario`` / ``resolve_device``.
+Universal Scene Description (USD) over the model's sites and world values, and the Rerun sink around
+**caller- or preset-supplied controllers**. The registry builds each physical element from its Pure Plant USD
+declaration; the assembly names no class. Which controllers fly is a decision one layer up: callers pass Python
+components straight to ``Sim(..., components=[...])`` or select a catalog preset (such as ``preset="sitl"``).
 
 What a class requires by name, a peer's link or the render stage the RTX sensors require, enters through
 ``peer_links``: the loop hands each component what its class requires at ``connect``.
@@ -569,6 +567,12 @@ def resolve_wiring(
                 "unwired rotor ESCs have no flight controller (only auxiliary controllers with "
                 "auto_wire_controls=False, such as a gimbal, are present); pass --preset sitl or "
                 "Sim(..., components=[...])"
+            )
+        elif len(flight_ctrls) > 1:
+            names = ", ".join(c.name or type(c).__name__ for c in flight_ctrls)
+            raise ValueError(
+                f"ambiguous flight controllers writing 'controls' for unwired rotor ESCs: {names}; "
+                "pass only one flight controller or drop the conflicting --preset"
             )
     return ends, links
 

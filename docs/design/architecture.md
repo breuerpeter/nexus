@@ -129,8 +129,8 @@ after the sensors' and before the guidance's. They write the estimate, a
 [signal](concepts.md#signal) of the type `PoseTwist`: the base body's position, its quaternion, and its
 linear and angular velocity, in world axes. The guidance and each controller that reads the vehicle's
 state read the estimate, never the physics state, so a controller written against it flies behind any
-estimator. The estimator belongs to the vehicle's flight stack, beside its controller, so the run
-doesn't name it: each example's assembly constructs it today. One estimator ships, `GroundTruthEstimator`,
+estimator. The estimator belongs to the flight stack beside its controller, so the vehicle USD doesn't name
+it: callers pass `GroundTruthEstimator()` or a custom estimator to `Sim(..., components=[...])`. One estimator ships, `GroundTruthEstimator`,
 a passthrough that hands on the base body's true pose and twist with no noise and no delay. Its stage
 also runs in the [start](concepts.md#start), so the guidance's first stage reads an estimate. A run whose guidance or controller reads the estimate, and that has no estimator, fails
 before any stage runs, with an error that names the readers and the estimator.
