@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ SYSID_LOG_BIT = 1 << 3
 HIGH_RATE_LOG_BIT = 1 << 4
 RPM_PER_RAD_S = 60.0 / (2.0 * math.pi)
 DEFAULT_PWM_PREFIXES: tuple[str, ...] = ("PWM_MAIN", "PWM_AUX")
+MAX_PX4_ROTOR_COUNT = 12
 
 _RATE_TOPICS: tuple[str, ...] = (
     "actuator_motors",
@@ -234,7 +235,21 @@ class VehicleSpec:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this vehicle specification to a JSON-compatible dictionary."""
-        return asdict(self)
+        out: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name == "catalog":
+                if val is None or isinstance(val, str):
+                    out[f.name] = val
+                elif isinstance(val, os.PathLike):
+                    out[f.name] = os.fspath(val)
+                else:
+                    out[f.name] = f"<{type(val).__name__}>"
+            elif f.name == "rotors":
+                out[f.name] = [asdict(r) for r in val]
+            else:
+                out[f.name] = val
+        return out
 
 
 def _normalize_layers(
@@ -554,17 +569,16 @@ def load_vehicle_spec(
 
     bat_groups: list[tuple[int, ...]] = []
     for b_prim in battery_prims:
-        targets = list(stage_data.connections.get(b_prim, {}).get("bus_current", ()))
-        if not targets:
-            # Also honor reverse wiring authored on ESC prims via nexus:inputs:bus_voltage.
-            targets = [
-                r.body for r in declared if b_prim in stage_data.connections.get(r.body, {}).get("bus_voltage", ())
-            ]
-        chs = tuple(sorted({rotor_idx_by_path[t] for t in targets if t in rotor_idx_by_path}))
-        if not chs and len(battery_prims) == 1:
-            chs = tuple(range(len(declared)))
-        if chs:
-            bat_groups.append(chs)
+        connected: set[int] = set()
+        for t in stage_data.connections.get(b_prim, {}).get("bus_current", ()):
+            if t in rotor_idx_by_path:
+                connected.add(rotor_idx_by_path[t])
+        for idx, r in enumerate(declared):
+            bv_targets = stage_data.connections.get(r.body, {}).get("bus_voltage", ())
+            if b_prim in bv_targets or (not bv_targets and len(battery_prims) == 1):
+                connected.add(idx)
+        if connected:
+            bat_groups.append(tuple(sorted(connected)))
 
     per_ct = tuple(float(r.propeller["ct"]) for r in declared)
     per_cd = tuple(float(r.propeller["cd"]) for r in declared)
@@ -750,35 +764,41 @@ def _infer_rotor_count(
     Returns ``0`` when the log has no evidence of rotor count instead of assuming a quadrotor.
     """
     ca_count = _int_param(params, "CA_ROTOR_COUNT")
-    if ca_count is not None and ca_count > 0:
-        return ca_count
+    if ca_count is not None:
+        if ca_count < 0 or ca_count > MAX_PX4_ROTOR_COUNT:
+            raise ValueError(f"Invalid CA_ROTOR_COUNT={ca_count} in ULog parameters; expected 0..{MAX_PX4_ROTOR_COUNT}")
+        if ca_count > 0:
+            return ca_count
 
     for topic in getattr(ulog, "data_list", ()):
         if topic.name == "esc_status":
+            present_idx = 0
+            while f"esc[{present_idx}].esc_rpm" in topic.data:
+                present_idx += 1
             if "esc_count" in topic.data:
                 counts = np.asarray(topic.data["esc_count"], dtype=np.float64)
                 pos = counts[np.isfinite(counts) & (counts > 0)]
-                if pos.size > 0:
-                    return round(float(np.median(pos)))
+                if pos.size == 0:
+                    continue
+                med_count = round(float(np.median(pos)))
+                if 1 <= med_count <= min(present_idx, MAX_PX4_ROTOR_COUNT):
+                    return med_count
+                continue
             fn_motors: set[int] = set()
             active_idx: list[int] = []
-            present_idx = 0
-            while f"esc[{present_idx}].esc_rpm" in topic.data:
-                fn_key = f"esc[{present_idx}].actuator_function"
+            for slot in range(present_idx):
+                fn_key = f"esc[{slot}].actuator_function"
                 if fn_key in topic.data:
                     fns = np.asarray(topic.data[fn_key], dtype=np.int64)
                     for fn in np.unique(fns[(fns >= 101) & (fns <= 112)]):
                         fn_motors.add(int(fn) - 101)
-                vals = np.asarray(topic.data[f"esc[{present_idx}].esc_rpm"], dtype=np.float64)
+                vals = np.asarray(topic.data[f"esc[{slot}].esc_rpm"], dtype=np.float64)
                 if np.any(np.isfinite(vals) & (np.abs(vals) > 0.0)):
-                    active_idx.append(present_idx)
-                present_idx += 1
+                    active_idx.append(slot)
             if fn_motors:
                 return len(fn_motors)
             if active_idx:
                 return len(active_idx)
-            if present_idx > 0:
-                return present_idx
 
     motor_funcs: set[int] = set()
     for prefix in pwm_prefixes:
@@ -852,6 +872,8 @@ def _recover_pwm_bounds(
     """
     if rotor_count <= 0:
         return (), (), (), (), False, False, "none"
+    if rotor_count > MAX_PX4_ROTOR_COUNT:
+        raise ValueError(f"rotor_count={rotor_count} exceeds PX4 maximum of {MAX_PX4_ROTOR_COUNT}")
 
     saw_any_func = False
     for prefix in pwm_prefixes:

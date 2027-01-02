@@ -22,6 +22,7 @@ from nexus_uav.sim2real import (
     build_nuisance_layer_usda,
     evaluate_flight,
     extract_instantaneous_samples,
+    fit_analytical_parameters,
     flight_identifier,
     format_markdown_report,
     load_vehicle_spec,
@@ -996,3 +997,43 @@ def test_non_contiguous_channels_catalog_context_spec_layers_mixed_vbus_and_zero
     assert adj_ev.com_offset_frd_m is not None
     assert abs(adj_ev.com_offset_frd_m[0]) < 1e-3
     assert adj_ev.horizons[-1].velocity_rmse_m_s < 0.03
+
+
+def test_spec_composition_strict_mismatch_and_weighed_mass_validation(tmp_path: Path) -> None:
+    """Rejects diverging vehicle/layers/catalog alongside ``spec`` and invalid or incompatible ``weighed_mass_kg``."""
+    veh_a = quad.author(tmp_path / "quad_a.usda", diagonal=True)
+    veh_b = quad.author(tmp_path / "quad_b.usda", diagonal=True)
+    extra_layer = tmp_path / "extra_ct.usda"
+    extra_layer.write_text('#usda 1.0\n(\n    defaultPrim = "Vehicle"\n)\nover "Vehicle" {}\n', encoding="utf-8")
+    extra_cat = tmp_path / "extra_cat.yaml"
+    extra_cat.write_text(f"vehicles:\n  q_a:\n    usd: {{path: {veh_a.name}}}\n", encoding="utf-8")
+
+    spec_a = load_vehicle_spec(veh_a)
+    dummy_log = tmp_path / "dummy.ulg"
+    dummy_log.write_bytes(b"ULog")
+    sc_cfg = ScorerConfig(dt_s=0.005, horizons_s=(0.1,), stride_s=0.1, max_windows=1)
+
+    # Extra layer when spec had no layers -> rejected in evaluate_flight and fit_analytical_parameters.
+    with pytest.raises(ValueError, match="conflicting layers"):
+        evaluate_flight(dummy_log, vehicle=veh_a, spec=spec_a, layer=extra_layer, scorer=sc_cfg)
+    with pytest.raises(ValueError, match="conflicting layers"):
+        fit_analytical_parameters([dummy_log], vehicle=veh_a, spec=spec_a, layer=extra_layer)
+
+    # Different vehicle alongside spec -> rejected.
+    with pytest.raises(ValueError, match="conflicting vehicle"):
+        evaluate_flight(dummy_log, vehicle=veh_b, spec=spec_a, scorer=sc_cfg)
+    with pytest.raises(ValueError, match="conflicting vehicle"):
+        fit_analytical_parameters([dummy_log], vehicle=veh_b, spec=spec_a)
+
+    # Extra catalog when spec had default catalog=None -> rejected.
+    with pytest.raises(ValueError, match="conflicting catalog"):
+        evaluate_flight(dummy_log, vehicle=veh_a, spec=spec_a, catalog=extra_cat, scorer=sc_cfg)
+    with pytest.raises(ValueError, match="conflicting catalog"):
+        fit_analytical_parameters([dummy_log], vehicle=veh_a, spec=spec_a, catalog=extra_cat)
+
+    # Incompatible or non-finite weighed_mass_kg rejected up front before scoring or building nuisance overlays.
+    for bad_mass in (float("nan"), float("inf"), -1.0, spec_a.non_base_mass_kg * 0.5):
+        with pytest.raises(ValueError, match="weighed_mass_kg"):
+            evaluate_flight(dummy_log, spec=spec_a, scorer=sc_cfg, weighed_mass_kg=bad_mass)
+        with pytest.raises(ValueError, match="total_mass_kg"):
+            build_nuisance_layer_usda(spec_a, total_mass_kg=bad_mass)

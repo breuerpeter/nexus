@@ -8,6 +8,7 @@ declaring non-rotor actuators such as ``NexusTorqueMotorAPI`` gimbals unless an 
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import tempfile
 from collections.abc import Callable, Sequence
@@ -355,11 +356,29 @@ def flight_identifier(path: str | Path) -> str:
     return Path(path).expanduser().resolve(strict=False).as_posix()
 
 
-def _effective_body_mass(spec: VehicleSpec, total_mass_kg: float | None) -> tuple[float, float]:
-    """Return ``(effective_total_mass_kg, base_body_mass_kg)`` preserving non-base articulated masses."""
+def _validate_total_mass_kg(spec: VehicleSpec, total_mass_kg: float | None, *, label: str = "total_mass_kg") -> None:
+    """Reject non-finite or physically incompatible total vehicle masses below modeled non-base mass."""
+    if total_mass_kg is None:
+        return
+    mass_val = float(total_mass_kg)
+    if not math.isfinite(mass_val):
+        raise ValueError(f"{label} must be finite, got {total_mass_kg!r}")
     non_base = spec.non_base_mass_kg
     min_body = min(0.05, max(0.1 * spec.base_body_mass_kg, 1e-3))
-    eff_total = spec.base_mass_kg if total_mass_kg is None else max(float(total_mass_kg), non_base + min_body)
+    min_total = non_base + min_body
+    if mass_val < min_total:
+        raise ValueError(
+            f"{label}={mass_val:.4f} kg is below modeled non-base mass ({non_base:.4f} kg) "
+            f"plus base airframe minimum ({min_body:.4f} kg)"
+        )
+
+
+def _effective_body_mass(spec: VehicleSpec, total_mass_kg: float | None) -> tuple[float, float]:
+    """Return ``(effective_total_mass_kg, base_body_mass_kg)`` preserving non-base articulated masses."""
+    _validate_total_mass_kg(spec, total_mass_kg)
+    non_base = spec.non_base_mass_kg
+    min_body = min(0.05, max(0.1 * spec.base_body_mass_kg, 1e-3))
+    eff_total = spec.base_mass_kg if total_mass_kg is None else float(total_mass_kg)
     body_mass = max(eff_total - non_base, min_body)
     return eff_total, body_mass
 
@@ -992,27 +1011,56 @@ def _resolve_rollout_components(
     return _one_shot
 
 
+def _same_path_or_name(a: str, b: str) -> bool:
+    """Return True when two catalog names or local paths refer to the same target."""
+    if a == b:
+        return True
+    pa, pb = Path(a), Path(b)
+    return pa.exists() and pb.exists() and pa.resolve() == pb.resolve()
+
+
 def _resolve_spec_composition(
     spec: VehicleSpec | None,
     *,
+    vehicle: str | os.PathLike[str] | None = None,
     catalog: str | Any | None,
     base_layers: Sequence[str],
+    layers_provided: bool = False,
     caller: str,
-) -> tuple[Any | None, tuple[str, ...]]:
-    """Inherit ``catalog`` and ``layers`` stored on ``spec`` and reject conflicting overrides."""
+) -> tuple[str | None, Any | None, tuple[str, ...]]:
+    """Inherit composition inputs stored on ``spec`` and reject any diverging vehicle, catalog, or layers."""
+    req_vehicle = None if vehicle is None else os.fspath(vehicle)
     norm_cat = os.fspath(catalog) if isinstance(catalog, (str, os.PathLike)) else catalog
     req_layers = tuple(base_layers)
     if spec is None:
-        return norm_cat, req_layers
-    if req_layers and spec.layers and req_layers != spec.layers:
+        return req_vehicle, norm_cat, req_layers
+
+    if req_vehicle is not None and not _same_path_or_name(req_vehicle, spec.vehicle):
         raise ValueError(
-            f"{caller}: conflicting layers {req_layers!r} passed alongside VehicleSpec loaded with layers {spec.layers!r}"
+            f"{caller}: conflicting vehicle {req_vehicle!r} passed alongside VehicleSpec loaded for "
+            f"{spec.vehicle!r}; omit spec or reload it with load_vehicle_spec(...)"
         )
-    if norm_cat is not None and spec.catalog is not None and norm_cat != spec.catalog:
-        raise ValueError(f"{caller}: conflicting catalog passed alongside pre-loaded VehicleSpec catalog")
-    eff_layers = req_layers if req_layers else spec.layers
-    eff_catalog = norm_cat if norm_cat is not None else spec.catalog
-    return eff_catalog, eff_layers
+    if layers_provided or req_layers:
+        same_layers = len(req_layers) == len(spec.layers) and all(
+            _same_path_or_name(a, b) for a, b in zip(req_layers, spec.layers, strict=True)
+        )
+        if not same_layers:
+            raise ValueError(
+                f"{caller}: conflicting layers {req_layers!r} passed alongside VehicleSpec loaded with "
+                f"layers {spec.layers!r}; omit spec or pass the layers to load_vehicle_spec(...)"
+            )
+    if norm_cat is not None:
+        same_cat = (
+            _same_path_or_name(norm_cat, spec.catalog)
+            if isinstance(norm_cat, str) and isinstance(spec.catalog, str)
+            else norm_cat == spec.catalog
+        )
+        if not same_cat:
+            raise ValueError(
+                f"{caller}: conflicting catalog passed alongside VehicleSpec; "
+                "omit spec or pass the catalog to load_vehicle_spec(...)"
+            )
+    return spec.vehicle, spec.catalog, spec.layers
 
 
 def _prepare_ephemeral_cache(
@@ -1086,10 +1134,16 @@ def score_windows(
     num_chunks = (windows.count + batch_size - 1) // batch_size if windows.count > 0 else 0
     comp_factory = _resolve_rollout_components(components, multi_invocation=num_chunks > 1, caller="score_windows")
     base_layers = _normalize_layers(layer, layers)
-    eff_catalog, eff_layers = _resolve_spec_composition(
-        spec, catalog=catalog, base_layers=base_layers, caller="score_windows"
+    eff_vehicle, eff_catalog, eff_layers = _resolve_spec_composition(
+        spec,
+        vehicle=vehicle,
+        catalog=catalog,
+        base_layers=base_layers,
+        layers_provided=layer is not None or layers is not None,
+        caller="score_windows",
     )
-    vehicle_str = os.fspath(vehicle)
+    assert eff_vehicle is not None
+    vehicle_str = eff_vehicle
     active_spec = (
         load_vehicle_spec(vehicle_str, catalog=eff_catalog, cache_dir=cache_dir, layers=eff_layers or None)
         if spec is None
@@ -1309,19 +1363,22 @@ def evaluate_flight(
     if scorer.batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {scorer.batch_size!r}")
     base_layers = _normalize_layers(layer, layers)
-    eff_catalog, eff_layers = _resolve_spec_composition(
-        spec, catalog=catalog, base_layers=base_layers, caller="evaluate_flight"
+    eff_vehicle, eff_catalog, eff_layers = _resolve_spec_composition(
+        spec,
+        vehicle=vehicle,
+        catalog=catalog,
+        base_layers=base_layers,
+        layers_provided=layer is not None or layers is not None,
+        caller="evaluate_flight",
     )
-    if vehicle is not None:
-        target_vehicle = os.fspath(vehicle)
-    else:
-        assert spec is not None
-        target_vehicle = spec.vehicle
+    assert eff_vehicle is not None
+    target_vehicle = eff_vehicle
     active_spec = (
         load_vehicle_spec(target_vehicle, catalog=eff_catalog, cache_dir=cache_dir, layers=eff_layers or None)
         if spec is None
         else spec
     )
+    _validate_total_mass_kg(active_spec, weighed_mass_kg, label="weighed_mass_kg")
 
     ulog, path_label = _ensure_ulog(ulog_or_path)
     fid = flight_identifier(path_label)

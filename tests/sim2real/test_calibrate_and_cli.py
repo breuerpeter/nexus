@@ -657,3 +657,21 @@ def test_warm_start_couples_3d_canted_forces_preserves_asymmetric_xy_drag_and_ch
     assert proc_bs0.returncode != 0
     assert "ZeroDivisionError" not in proc_bs0.stderr
     assert "batch_size" in proc_bs0.stderr
+
+    # Score with --rrd checks optional Rerun dependency up front before resolving or fetching vehicles.
+    rrd_argv = [
+        "sim2real",
+        "score",
+        str(dummy_log),
+        "--vehicle",
+        "no_such_remote_vehicle",
+        "--rrd",
+        str(tmp_path / "o.rrd"),
+    ]
+    rrd_probe = (
+        f"import sys\nsys.modules['rerun'] = None\nfrom nexus_uav._src.cli.main import main\nmain({rrd_argv!r})\n"
+    )
+    proc_rrd = subprocess.run([sys.executable, "-c", rrd_probe], capture_output=True, text=True, check=False)
+    assert proc_rrd.returncode != 0
+    assert "Traceback" not in proc_rrd.stderr
+    assert "nexus-uav[rerun]" in proc_rrd.stderr

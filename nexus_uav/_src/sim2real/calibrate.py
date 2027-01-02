@@ -1269,10 +1269,16 @@ def fit_analytical_parameters(
     )
 
     base_layers = _normalize_layers(layer, layers)
-    eff_catalog, eff_layers = _resolve_spec_composition(
-        spec, catalog=catalog, base_layers=base_layers, caller="fit_analytical_parameters"
+    eff_vehicle, eff_catalog, eff_layers = _resolve_spec_composition(
+        spec,
+        vehicle=vehicle,
+        catalog=catalog,
+        base_layers=base_layers,
+        layers_provided=layer is not None or layers is not None,
+        caller="fit_analytical_parameters",
     )
-    vehicle_str = os.fspath(vehicle)
+    assert eff_vehicle is not None
+    vehicle_str = eff_vehicle
     train_pairs, held_pairs = _validate_disjoint_splits(train_ulogs, held_out_ulogs)
 
     active_spec = (

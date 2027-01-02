@@ -247,6 +247,13 @@ def _resolve_esc_channel_indices(esc: Any, target_channels: Sequence[int]) -> tu
     """
     if esc is None or not target_channels:
         return None
+    active_limit: int | None = None
+    if "esc_count" in esc.data:
+        counts = np.asarray(esc.data["esc_count"], dtype=np.float64)
+        pos_counts = counts[np.isfinite(counts) & (counts > 0)]
+        if pos_counts.size == 0:
+            return None
+        active_limit = round(float(np.max(pos_counts)))
     present: list[int] = []
     idx = 0
     while f"esc[{idx}].esc_rpm" in esc.data:
@@ -279,7 +286,7 @@ def _resolve_esc_channel_indices(esc: Any, target_channels: Sequence[int]) -> tu
             out.append(slots[0])
         return tuple(out)
 
-    present_set = set(present)
+    present_set = {s for s in present if active_limit is None or s < active_limit}
     if all(int(ch) in present_set for ch in target_channels):
         return tuple(int(ch) for ch in target_channels)
     return None
@@ -329,9 +336,10 @@ def select_actuator_outputs_topic(
 ) -> Any | None:
     """Select an active ``actuator_outputs`` instance matching the verified PWM bank.
 
-    When more than one ``actuator_outputs`` instance exists, binds ``PWM_MAIN`` to ``multi_id == 0``
-    and ``PWM_AUX`` to ``multi_id == 1`` so an active auxiliary servo bank never shadows main motors. Returns ``None`` when the bank-to-instance mapping is ambiguous and
-    ``allow_ambiguous`` is ``False``.
+    Enforces ``PWM_MAIN`` -> ``multi_id == 0`` and ``PWM_AUX`` -> ``multi_id == 1`` regardless of
+    how many ``actuator_outputs`` instances exist so an auxiliary servo bank never shadows main
+    motors. Returns ``None`` when the bank-to-instance mapping doesn't match or is ambiguous with
+    ``allow_ambiguous`` set to ``False``.
     """
     if rotor_count <= 0:
         return None
@@ -371,15 +379,14 @@ def select_actuator_outputs_topic(
     if not pwm_range_topics:
         return None
 
-    if len(candidates) > 1:
-        expected_id = _PWM_BANK_MULTI_ID.get(pwm_source or "")
-        if expected_id is not None:
-            matched_bank = [(t, r) for t, r in pwm_range_topics if getattr(t, "multi_id", 0) == expected_id]
-            if not matched_bank:
-                return None
-            pwm_range_topics = matched_bank
-        elif not allow_ambiguous:
+    expected_id = _PWM_BANK_MULTI_ID.get(pwm_source or "")
+    if expected_id is not None:
+        matched_bank = [(t, r) for t, r in pwm_range_topics if getattr(t, "multi_id", 0) == expected_id]
+        if not matched_bank:
             return None
+        pwm_range_topics = matched_bank
+    elif len(candidates) > 1 and not allow_ambiguous:
+        return None
 
     best = None
     best_score = (-1, -1.0, -1)
@@ -420,9 +427,9 @@ def _extract_actuator_motors_us(
     if not target:
         return None
     am = _topic_by_name(ulog, "actuator_motors")
-    if am is None or not all(f"control[{ch}]" in am.data for ch in target):
+    if am is None or "timestamp" not in am.data or not all(f"control[{ch}]" in am.data for ch in target):
         return None
-    t_am_us = _topic_timestamps_us(am)
+    t_am_us = np.asarray(am.data["timestamp"], dtype=np.int64)
     if t_am_us.size < 2:
         return None
     raw = np.stack([np.asarray(am.data[f"control[{ch}]"], dtype=np.float64) for ch in target], axis=-1)
@@ -1057,11 +1064,23 @@ def estimate_hover(
     mass_uncorr_med = float(np.median(mass_uncorr_series))
     payload_med = mass_med - spec.base_mass_kg
 
-    # Steady-hover CG offset from vertical rotor thrust balance in body Forward Right Down (FRD) coordinates.
-    rx = np.asarray([xy[0] for xy in spec.rotor_xy_frd_m], dtype=np.float64)
-    ry = np.asarray([xy[1] for xy in spec.rotor_xy_frd_m], dtype=np.float64)
-    cg_x = float(np.median((vert_thrust_corr @ rx) / np.maximum(total_thrust, 1e-6)))
-    cg_y = float(np.median((vert_thrust_corr @ ry) / np.maximum(total_thrust, 1e-6)))
+    # Steady-hover CG offset from full 3D rotor moment balance sum((r_i - r_cg) x F_i) = 0 in body Forward Right Down (FRD).
+    rotor_pos = np.asarray([r.position_frd_m for r in spec.rotors], dtype=np.float64)
+    rotor_tdir = np.asarray([r.thrust_dir_frd for r in spec.rotors], dtype=np.float64)
+    non_base_m = spec.non_base_mass_kg
+    min_body_m = min(0.05, max(0.1 * spec.base_body_mass_kg, 1e-3))
+    eff_body_m = max(mass_med - non_base_m, min_body_m)
+    z_cg = (eff_body_m * float(spec.base_com_frd_m[2]) + float(spec.non_base_mass_moment_z_frd_kg_m)) / max(
+        eff_body_m + non_base_m, 1e-6
+    )
+    fx_i = thrust_corr * rotor_tdir[None, :, 0]
+    fy_i = thrust_corr * rotor_tdir[None, :, 1]
+    fz_i = thrust_corr * rotor_tdir[None, :, 2]
+    fz_tot = np.sum(fz_i, axis=-1)
+    fz_denom = np.where(np.abs(fz_tot) > 1e-6, fz_tot, -1e-6)
+    dz_hub = rotor_pos[:, 2] - z_cg
+    cg_x = float(np.median(np.sum(fz_i * rotor_pos[None, :, 0] - fx_i * dz_hub[None, :], axis=-1) / fz_denom))
+    cg_y = float(np.median(np.sum(fz_i * rotor_pos[None, :, 1] - fy_i * dz_hub[None, :], axis=-1) / fz_denom))
 
     ht_implied_mass: float | None = None
     if ht_med is not None:
@@ -1074,21 +1093,31 @@ def estimate_hover(
         )
         ht_implied_mass = float(np.sum(density_scale * ct_arr[0] * cant_arr[0] * (rpm_ht * rpm_ht)) / GRAVITY_M_S2)
 
+    has_cd_mask = cd_arr[0] > 0.0
+    any_has_cd = bool(np.any(has_cd_mask))
+    all_have_cd = bool(np.all(has_cd_mask))
     omega_h = rpm_h / RPM_PER_RAD_S
     p_mech = cd_arr * thrust_corr * omega_h
-    p_mech_med = tuple(round(float(x), 2) for x in np.median(p_mech, axis=0))
+    p_mech_med: tuple[float, ...] | None = (
+        tuple(round(float(x), 2) for x in np.median(p_mech, axis=0)) if any_has_cd else None
+    )
 
     ratio_med: tuple[float, ...] | None = None
     duty_ratio_med: tuple[float, ...] | None = None
     imbalance: float | None = None
-    if p_elec is not None and p_elec_valid_mask is not None:
+    low_power_ratio = False
+    if any_has_cd and p_elec is not None and p_elec_valid_mask is not None:
         ratios = p_mech[p_elec_valid_mask] / np.maximum(p_elec[p_elec_valid_mask], 1e-3)
         r_med = np.median(ratios, axis=0)
-        if np.all(np.isfinite(r_med)):
-            ratio_med = tuple(round(float(x), 4) for x in r_med)
-            if np.min(r_med) > 1e-6:
-                imbalance = round(float(np.max(r_med) / np.min(r_med) - 1.0), 4)
-        if cmd_trace is not None and cmd_trace[1].shape[1] >= k:
+        valid_r_med = r_med[has_cd_mask]
+        if valid_r_med.size > 0 and np.all(np.isfinite(valid_r_med)):
+            if float(np.min(valid_r_med)) < gate.min_power_ratio:
+                low_power_ratio = True
+            if valid_r_med.size >= 2 and float(np.min(valid_r_med)) > 1e-6:
+                imbalance = round(float(np.max(valid_r_med) / np.min(valid_r_med) - 1.0), 4)
+            if all_have_cd:
+                ratio_med = tuple(round(float(x), 4) for x in r_med)
+        if all_have_cd and cmd_trace is not None and cmd_trace[1].shape[1] >= k:
             u_at_h = _sample_zoh(t_esc[hover_mask], cmd_trace[0], cmd_trace[1][:, :k], fill_before=np.nan)
             valid_du = p_elec_valid_mask & np.all(np.isfinite(u_at_h), axis=-1)
             if np.any(valid_du):
@@ -1106,7 +1135,7 @@ def estimate_hover(
     expected_packs = tuple(range(len(spec.battery_rotor_groups))) if spec.battery_rotor_groups else (0,)
     min_bat_v = spec.min_valid_bus_voltage_v
     active_pack_count = 0
-    if bat_topics:
+    if all_have_cd and bat_topics:
         t_h = t_esc[hover_mask]
         p_bat_tot = np.zeros(n_hover, dtype=np.float64)
         pack_valid = np.ones(n_hover, dtype=bool)
@@ -1154,11 +1183,11 @@ def estimate_hover(
         anomalies.append("mass_below_base_airframe")
     if mass_iqr > gate.max_mass_iqr_kg:
         anomalies.append("high_hover_mass_spread")
-    if ratio_med is not None and min(ratio_med) < gate.min_power_ratio:
+    if low_power_ratio:
         anomalies.append("low_power_consistency_ratio")
     if imbalance is not None and imbalance > gate.max_power_imbalance:
         anomalies.append("per_rotor_power_imbalance")
-    if bat_topics and bat_eff is None and float(np.median(np.sum(p_mech, axis=-1))) > 50.0:
+    if all_have_cd and bat_topics and bat_eff is None and float(np.median(np.sum(p_mech, axis=-1))) > 50.0:
         anomalies.append(
             "incomplete_battery_power_telemetry" if active_pack_count > 0 else "no_battery_power_telemetry"
         )

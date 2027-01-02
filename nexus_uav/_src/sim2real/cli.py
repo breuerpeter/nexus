@@ -55,6 +55,10 @@ def _collect_ulogs(inputs: list[str], *, min_mtime_age_s: float = 2.0) -> list[P
 def run_score(args: argparse.Namespace) -> int:
     """Run the ``nexus sim2real score`` pipeline from parsed command-line arguments."""
     _require_pyulog()
+    if args.rrd is not None:
+        from nexus_uav._src.logging import require_rerun
+
+        require_rerun()
     ulog_paths = _collect_ulogs(args.inputs, min_mtime_age_s=args.min_mtime_age)
     if not ulog_paths:
         print("No .ulg files found.", file=sys.stderr)

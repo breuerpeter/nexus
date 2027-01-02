@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -9,8 +10,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from nexus_uav._src.config.catalog import Catalog, load_catalog
 from nexus_uav._src.core.errors import MissingExtraError
-from nexus_uav._src.sim2real.hover import _airborne_valid_mask_at
+from nexus_uav._src.sim2real.hover import (
+    _airborne_valid_mask_at,
+    _resolve_esc_channel_indices,
+    extract_command_trace_us,
+)
 from nexus_uav.sim2real import (
     GRAVITY_M_S2,
     RHO_STD_KG_M3,
@@ -889,3 +895,310 @@ def test_esc_actuator_function_reordering_signed_rpm_and_bracketing_flags(tmp_pa
     t_before = (float(lp_topic.data["timestamp"][8]) + float(lp_topic.data["timestamp"][9])) * 0.5e-6
     mask = _airborne_valid_mask_at(np.array([t_before, t_mid]), lp_topic, None, None, 0.0, 1.0, 0.5)
     assert bool(mask[0]) is True and bool(mask[1]) is False
+
+
+def test_single_aux_bank_rejected_causal_motor_timestamps_empty_esc_and_ca_bounds(tmp_path: Path) -> None:
+    """Single mismatched auxiliary bank falls back to ``actuator_motors``, uses publication timestamps, ignores empty ``esc_status``, and bounds ``CA_ROTOR_COUNT``."""
+    ts = (1_000_000 + np.arange(40, dtype=np.int64) * 10_000).astype(np.uint64)
+    ts_sample = ts - np.uint64(5_000)
+    ramp = np.linspace(0.0, 1.0, ts.size)
+
+    # Single actuator_outputs instance with multi_id=1 (auxiliary servos) must not match verified PWM_MAIN bank;
+    # fallback actuator_motors must use causal publication timestamp rather than timestamp_sample.
+    single_aux_log = write_synthetic_ulog(
+        tmp_path / "single_aux_main_params.ulg",
+        params={
+            "THR_MDL_FAC": 0.0,
+            **{f"PWM_MAIN_FUNC{i}": 100 + i for i in range(1, 5)},
+            **{f"PWM_MAIN_MIN{i}": 1000.0 for i in range(1, 5)},
+            **{f"PWM_MAIN_MAX{i}": 2000.0 for i in range(1, 5)},
+        },
+        topics=[
+            (
+                "actuator_outputs",
+                1,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": (1000.0 + 1000.0 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+            (
+                "actuator_motors",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("uint64_t", "timestamp_sample", 1),
+                    *[("float", f"control[{i}]", 1) for i in range(4)],
+                ],
+                {
+                    "timestamp": ts,
+                    "timestamp_sample": ts_sample,
+                    **{f"control[{i}]": (0.25 + 0.35 * ramp).astype(np.float32) for i in range(4)},
+                },
+            ),
+            (
+                "esc_status",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("uint8_t", "esc_count", 1),
+                    *[("int32_t", f"esc[{i}].esc_rpm", 1) for i in range(8)],
+                ],
+                {
+                    "timestamp": ts,
+                    "esc_count": np.zeros(ts.size, dtype=np.uint8),
+                    **{f"esc[{i}].esc_rpm": np.zeros(ts.size, dtype=np.int32) for i in range(8)},
+                },
+            ),
+        ],
+    )
+    cfg = recover_flight_config(single_aux_log)
+    # Empty 8-slot esc_status (esc_count=0) must not shadow 4 verified motor functions.
+    assert cfg.rotor_count == 4
+    ulog_obj = load_ulog(single_aux_log)
+    esc_topic = next(t for t in ulog_obj.data_list if t.name == "esc_status")
+    assert _resolve_esc_channel_indices(esc_topic, (0, 1, 2, 3)) is None
+
+    trace = extract_command_trace_us(ulog_obj, cfg)
+    assert trace is not None
+    t_cmd_us, u_cmd, src = trace
+    assert src == "actuator_motors"
+    np.testing.assert_array_equal(t_cmd_us, ts.astype(np.int64))
+    np.testing.assert_allclose(u_cmd[:, 0], 0.25 + 0.35 * ramp, atol=1e-5)
+
+    # Unbounded or negative CA_ROTOR_COUNT fails cleanly before allocating count-sized lists.
+    for bad_count in (-1, 13, 1_000_000):
+        bad_log = write_synthetic_ulog(
+            tmp_path / f"bad_ca_{bad_count}.ulg",
+            params={"CA_ROTOR_COUNT": bad_count},
+            topics=[
+                (
+                    "vehicle_local_position",
+                    0,
+                    [("uint64_t", "timestamp", 1), ("float", "z", 1)],
+                    {"timestamp": ts, "z": np.full(ts.size, -5.0, dtype=np.float32)},
+                ),
+            ],
+        )
+        with pytest.raises(ValueError, match="CA_ROTOR_COUNT"):
+            recover_flight_config(bad_log)
+
+
+def test_hover_3d_canted_moment_balance_zero_cd_implicit_battery_and_json_spec(tmp_path: Path) -> None:
+    """Covers 3D hover CG moment balance, zero ``nexus:cd`` power checks, implicit single-battery wiring, and JSON ``VehicleSpec.to_dict``."""
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+    # 1. Single battery where only rotor 0 explicitly authors inputs:bus_voltage still wires rotors 1..3 implicitly,
+    #    and rotors without nexus:cd (default 0.0) don't trip low_power_consistency_ratio.
+    zero_cd_path = author_nested_multirotor(
+        tmp_path / "implicit_bat_zero_cd.usda",
+        cant_deg=0.0,
+        battery_specs=(("MainBattery", ()),),
+    )
+    stage = Usd.Stage.Open(str(zero_cd_path))
+    bat_prim = stage.GetPrimAtPath("/multirotor/Power/MainBattery")
+    bat_prim.RemoveProperty("nexus:inputs:bus_current")
+    for idx in range(4):
+        rprim = stage.GetPrimAtPath(f"/multirotor/Geometry/airframe/rotor_{idx + 1}")
+        rprim.RemoveProperty("nexus:inputs:bus_voltage")
+        rprim.GetAttribute("nexus:cd").Set(0.0)
+    # Only rotor 0 explicitly connects to MainBattery; rotors 1..3 rely on single-battery implicit wiring.
+    r0 = stage.GetPrimAtPath("/multirotor/Geometry/airframe/rotor_1")
+    r0.CreateRelationship("nexus:inputs:bus_voltage").SetTargets([Sdf.Path("/multirotor/Power/MainBattery")])
+    stage.GetRootLayer().Save()
+
+    spec_zero_cd = load_vehicle_spec(zero_cd_path)
+    assert spec_zero_cd.battery_rotor_groups == ((0, 1, 2, 3),)
+    assert all(cd == 0.0 for cd in spec_zero_cd.per_rotor_cd0)
+
+    n = 40
+    ts = (1_000_000 + np.arange(n, dtype=np.int64) * 20_000).astype(np.uint64)
+    rpm_hov = math.sqrt(spec_zero_cd.base_mass_kg * GRAVITY_M_S2 / sum(spec_zero_cd.per_rotor_ct0))
+    esc_fields = esc_topic_fields(4)
+    esc_data = {
+        "timestamp": ts,
+        **{f"esc[{i}].esc_rpm": np.full(n, round(rpm_hov), dtype=np.int32) for i in range(4)},
+        **{f"esc[{i}].esc_voltage": np.full(n, 24.0, dtype=np.float32) for i in range(4)},
+        **{f"esc[{i}].esc_current": np.full(n, 10.0, dtype=np.float32) for i in range(4)},
+    }
+    zero_cd_log = write_synthetic_ulog(
+        tmp_path / "zero_cd_hover.ulg",
+        params={"CA_ROTOR_COUNT": 4},
+        topics=[
+            (
+                "vehicle_local_position",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "z", 1),
+                    ("float", "vx", 1),
+                    ("float", "vy", 1),
+                    ("float", "vz", 1),
+                ],
+                {
+                    "timestamp": ts,
+                    "z": np.full(n, -10.0, dtype=np.float32),
+                    "vx": np.zeros(n, dtype=np.float32),
+                    "vy": np.zeros(n, dtype=np.float32),
+                    "vz": np.zeros(n, dtype=np.float32),
+                },
+            ),
+            (
+                "vehicle_angular_velocity",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts, **{f"xyz[{i}]": np.zeros(n, dtype=np.float32) for i in range(3)}},
+            ),
+            ("esc_status", 0, esc_fields, esc_data),
+        ],
+    )
+    est_zero_cd = estimate_hover(zero_cd_log, spec=spec_zero_cd)
+    assert est_zero_cd.is_free_flight is True
+    assert "low_power_consistency_ratio" not in est_zero_cd.anomalies
+    assert est_zero_cd.per_rotor_power_mech_w is None
+    assert est_zero_cd.per_rotor_power_ratio is None
+
+    # 2. Full 3D hover moment balance accounts for horizontal cant thrust at differing hub heights.
+    canted_path = tmp_path / "canted_heights.usda"
+    st_c = Usd.Stage.CreateNew(str(canted_path))
+    UsdGeom.SetStageUpAxis(st_c, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(st_c, 1.0)
+    root_c = UsdGeom.Xform.Define(st_c, "/Craft").GetPrim()
+    st_c.SetDefaultPrim(root_c)
+    UsdPhysics.ArticulationRootAPI.Apply(root_c)
+    body_g = UsdGeom.Cube.Define(st_c, "/Craft/body")
+    body_g.GetSizeAttr().Set(0.2)
+    bp = body_g.GetPrim()
+    UsdPhysics.RigidBodyAPI.Apply(bp)
+    UsdPhysics.CollisionAPI.Apply(bp)
+    bm = UsdPhysics.MassAPI.Apply(bp)
+    bm.GetMassAttr().Set(2.4)
+    bm.GetDiagonalInertiaAttr().Set(Gf.Vec3f(0.04, 0.04, 0.07))
+    # Front rotors mounted high (z_frd = -0.30) and pitched forward 20 deg; rear rotors low (z_frd = +0.10) upright.
+    rotor_defs = [
+        (0.30, 0.30, -0.30, 0.0, -20.0),
+        (-0.30, 0.30, 0.10, 180.0, 0.0),
+        (-0.30, -0.30, 0.10, 0.0, 0.0),
+        (0.30, -0.30, -0.30, 180.0, 20.0),
+    ]
+    for idx, (rx, ry, rz, rot_x, rot_y) in enumerate(rotor_defs):
+        rp_path = f"/Craft/rotor_{idx}"
+        rg = UsdGeom.Cylinder.Define(st_c, rp_path)
+        rg.GetRadiusAttr().Set(0.12)
+        rg.GetHeightAttr().Set(0.01)
+        rg.AddTranslateOp().Set(Gf.Vec3d(rx, ry, rz))
+        if rot_y != 0.0:
+            rg.AddRotateYOp().Set(rot_y)
+        if rot_x != 0.0:
+            rg.AddRotateXOp().Set(rot_x)
+        rp = rg.GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(rp)
+        rm = UsdPhysics.MassAPI.Apply(rp)
+        rm.GetMassAttr().Set(0.15)
+        rm.GetDiagonalInertiaAttr().Set(Gf.Vec3f(8e-5, 8e-5, 1.5e-4))
+        rp.AddAppliedSchema("NexusPropellerAPI")
+        rp.CreateAttribute("nexus:ct", Sdf.ValueTypeNames.Float).Set(1.5e-6)
+        rp.CreateAttribute("nexus:cd", Sdf.ValueTypeNames.Float).Set(0.03)
+        rp.AddAppliedSchema("NexusEscAPI")
+        rp.CreateAttribute("nexus:channel", Sdf.ValueTypeNames.Int).Set(idx)
+        rp.CreateAttribute("nexus:idleDuty", Sdf.ValueTypeNames.Float).Set(0.08)
+        rp.CreateAttribute("nexus:maxDuty", Sdf.ValueTypeNames.Float).Set(0.85)
+        rp.CreateAttribute("nexus:busVoltage", Sdf.ValueTypeNames.Float).Set(24.0)
+        rp.CreateAttribute("nexus:throttleMode", Sdf.ValueTypeNames.String).Set("voltage_compensated")
+        rp.CreateAttribute("nexus:nominalVoltage", Sdf.ValueTypeNames.Float).Set(24.0)
+        rp.AddAppliedSchema("NexusMotorAPI")
+        rp.CreateAttribute("nexus:kv", Sdf.ValueTypeNames.Float).Set(240.0)
+        rp.CreateAttribute("nexus:resistance", Sdf.ValueTypeNames.Float).Set(0.06)
+        rp.CreateAttribute("nexus:currentLimit", Sdf.ValueTypeNames.Float).Set(60.0)
+        j = UsdPhysics.RevoluteJoint.Define(st_c, f"/Craft/rotor_{idx}_joint")
+        j.CreateBody0Rel().SetTargets(["/Craft/body"])
+        j.CreateBody1Rel().SetTargets([rp_path])
+        j.CreateAxisAttr("Z")
+        j.CreateLocalPos0Attr().Set(Gf.Vec3f(rx, ry, rz))
+        j.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
+        q_rot = Gf.Rotation(Gf.Vec3d(0.0, 1.0, 0.0), rot_y) * Gf.Rotation(Gf.Vec3d(1.0, 0.0, 0.0), rot_x)
+        q_quat = q_rot.GetQuat()
+        j.CreateLocalRot0Attr().Set(Gf.Quatf(float(q_quat.GetReal()), Gf.Vec3f(*q_quat.GetImaginary())))
+        j.CreateLocalRot1Attr().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+    st_c.GetRootLayer().Save()
+
+    spec_c = load_vehicle_spec(canted_path)
+    pos_c = np.asarray([r.position_frd_m for r in spec_c.rotors], dtype=np.float64)
+    tdir_c = np.asarray([r.thrust_dir_frd for r in spec_c.rotors], dtype=np.float64)
+    assert abs(tdir_c[0, 0]) > 0.3
+    z_cg_true = (
+        spec_c.base_body_mass_kg * spec_c.base_com_frd_m[2] + spec_c.non_base_mass_moment_z_frd_kg_m
+    ) / spec_c.base_mass_kg
+    true_cg = (0.04, -0.025)
+    # Solve exact 3D hover equilibrium: sum(Fz) = -mg, sum((r_i - r_cg) x F_i)_xy = 0, symmetric yaw balance.
+    a_eq = np.array(
+        [
+            tdir_c[:, 2],
+            (pos_c[:, 0] - true_cg[0]) * tdir_c[:, 2] - (pos_c[:, 2] - z_cg_true) * tdir_c[:, 0],
+            (pos_c[:, 1] - true_cg[1]) * tdir_c[:, 2] - (pos_c[:, 2] - z_cg_true) * tdir_c[:, 1],
+            np.array([1.0, -1.0, 1.0, -1.0]),
+        ],
+        dtype=np.float64,
+    )
+    b_eq = np.array([-spec_c.base_mass_kg * GRAVITY_M_S2, 0.0, 0.0, 0.0], dtype=np.float64)
+    t_eq = np.linalg.solve(a_eq, b_eq)
+    assert np.all(t_eq > 0.0)
+    rpm_eq = np.sqrt(t_eq / np.asarray(spec_c.per_rotor_ct0, dtype=np.float64))
+    # Confirm 2D XY-only formula errs by > 0.03 m on this canted geometry.
+    fz_eq = t_eq * tdir_c[:, 2]
+    xy_only_cg_x = float((fz_eq @ pos_c[:, 0]) / np.sum(fz_eq))
+    assert abs(xy_only_cg_x - true_cg[0]) > 0.03
+
+    esc_c_f = esc_topic_fields(4)
+    p_mech_eq = np.asarray(spec_c.per_rotor_cd0) * t_eq * (rpm_eq / RPM_PER_RAD_S)
+    esc_c_d = {
+        "timestamp": ts,
+        **{f"esc[{i}].esc_rpm": np.full(n, round(float(rpm_eq[i])), dtype=np.int32) for i in range(4)},
+        **{f"esc[{i}].esc_voltage": np.full(n, 24.0, dtype=np.float32) for i in range(4)},
+        **{f"esc[{i}].esc_current": np.full(n, float(p_mech_eq[i] / (0.6 * 24.0)), dtype=np.float32) for i in range(4)},
+    }
+    canted_log = write_synthetic_ulog(
+        tmp_path / "canted_hover.ulg",
+        params={"CA_ROTOR_COUNT": 4},
+        topics=[
+            (
+                "vehicle_local_position",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "z", 1),
+                    ("float", "vx", 1),
+                    ("float", "vy", 1),
+                    ("float", "vz", 1),
+                ],
+                {
+                    "timestamp": ts,
+                    "z": np.full(n, -10.0, dtype=np.float32),
+                    "vx": np.zeros(n, dtype=np.float32),
+                    "vy": np.zeros(n, dtype=np.float32),
+                    "vz": np.zeros(n, dtype=np.float32),
+                },
+            ),
+            (
+                "vehicle_angular_velocity",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts, **{f"xyz[{i}]": np.zeros(n, dtype=np.float32) for i in range(3)}},
+            ),
+            ("esc_status", 0, esc_c_f, esc_c_d),
+        ],
+    )
+    est_c = estimate_hover(canted_log, spec=spec_c)
+    assert est_c.is_free_flight is True
+    assert est_c.cg_offset_frd_m is not None
+    assert est_c.cg_offset_frd_m[0] == pytest.approx(true_cg[0], abs=1e-3)
+    assert est_c.cg_offset_frd_m[1] == pytest.approx(true_cg[1], abs=1e-3)
+
+    # 3. VehicleSpec.to_dict() stays JSON-serializable even when loaded with a live Catalog object.
+    live_cat = Catalog.from_dict({"vehicles": {"local_q": {"usd": {"path": str(zero_cd_path)}}}})
+    spec_live_cat = load_vehicle_spec("local_q", catalog=live_cat)
+    encoded_live = json.dumps(spec_live_cat.to_dict())
+    decoded_live = json.loads(encoded_live)
+    assert decoded_live["vehicle"] == "local_q"
+    assert isinstance(decoded_live["catalog"], str)
+
+    spec_default_cat = load_vehicle_spec(zero_cd_path, catalog=load_catalog())
+    assert json.loads(json.dumps(spec_default_cat.to_dict()))["default_prim"] == "multirotor"
