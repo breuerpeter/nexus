@@ -27,6 +27,7 @@ from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
 
+from nexus_rl.action_adapters import ActionModeCfg
 from nexus_rl.curriculum import CurriculumCfg, CurriculumManager
 from nexus_uav.examples._lib import CtbrParams  # CTBR params struct for the subclass's mixer
 from nexus_uav.examples._lib.observation import (  # shared single source for train+deploy
@@ -282,8 +283,9 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
 
     # Per-episode physics and observation randomization plus optional asymmetric critic observations.
     domain_randomization: DomainRandomizationCfg = DomainRandomizationCfg()
-    # Optional success-driven difficulty curriculum across episodes.
+    # Optional success-driven difficulty curriculum and selectable policy-to-rotor action interface.
     curriculum: CurriculumCfg = CurriculumCfg()
+    action_mode: ActionModeCfg = ActionModeCfg()
 
     # Vehicle frame: supplied by the concrete vehicle config, config/<vehicle>.py, together with
     # scene.robot; the env reads the thrust map from its Universal Scene Description (USD) file.
@@ -294,6 +296,7 @@ class QuadcopterNewtonEnvCfg(DirectRLEnvCfg):
     def __post_init__(self):  # configclass runs this after field init
         self.domain_randomization.check()
         self.curriculum.check()
+        self.action_mode.check()
         if (
             self.domain_randomization.enabled
             and self.curriculum.enabled
@@ -317,6 +320,9 @@ class QuadcopterNewtonEnv(DirectRLEnv):
     def __init__(self, cfg: QuadcopterNewtonEnvCfg, render_mode: str | None = None, **kwargs):
         cfg.domain_randomization.check()
         cfg.curriculum.check()
+        self._action_mode = cfg.action_mode.freeze()
+        if isinstance(cfg.action_space, bool) or not isinstance(cfg.action_space, int) or cfg.action_space < 1:
+            raise ValueError(f"action_space must be an integer >= 1, got {cfg.action_space!r}")
         if (
             cfg.domain_randomization.enabled
             and cfg.curriculum.enabled
@@ -349,7 +355,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         reward_keys = ["lin_vel", "ang_vel", "distance_to_goal"]
         if self.cfg.action_rate_reward_scale != 0.0:
             reward_keys.append("action_rate")
-        if self.cfg.rate_action_reward_scale != 0.0:
+        if self.cfg.rate_action_reward_scale != 0.0 and self._action_mode.mode == "ctbr":
             reward_keys.append("rate_action")
         if self.cfg.yaw_rate_reward_scale != 0.0:
             reward_keys.append("yaw_rate")
@@ -409,7 +415,7 @@ class QuadcopterNewtonEnv(DirectRLEnv):
         if self.cfg.action_rate_reward_scale != 0.0:
             action_delta = torch.sum(torch.square(self._actions - self._prev_actions), dim=1)
             rewards["action_rate"] = action_delta * self.cfg.action_rate_reward_scale * self.step_dt
-        if self.cfg.rate_action_reward_scale != 0.0:
+        if self.cfg.rate_action_reward_scale != 0.0 and self._action_mode.mode == "ctbr":
             rate_cmd = torch.sum(torch.square(self._actions[:, 1:4]), dim=1)
             rewards["rate_action"] = rate_cmd * self.cfg.rate_action_reward_scale * self.step_dt
         if self.cfg.yaw_rate_reward_scale != 0.0:

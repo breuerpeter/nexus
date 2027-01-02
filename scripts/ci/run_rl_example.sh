@@ -38,7 +38,7 @@ echo "===== PLANT PARITY + TRAIN (concurrent, host, kitless, nexus-rl project) =
 ( cd "$REPO" && uv run --no-sync --project nexus-rl \
     pytest -q -n 0 -p no:cacheprovider --require gpu \
     tests/examples/test_rl_plant_parity.py tests/examples/test_rl_forest_avoidance.py \
-    tests/examples/test_rl_dr_curriculum_gpu.py ) &
+    tests/examples/test_rl_dr_curriculum_gpu.py tests/examples/test_rl_action_modes_gpu.py ) &
 parity=$!
 # The trained checkpoints land under --log_dir; record_demo replays them.
 ( cd "$REPO" && uv run --no-sync --project nexus-rl python nexus-rl/scripts/rsl_rl/train.py \

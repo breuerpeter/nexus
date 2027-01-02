@@ -25,6 +25,7 @@ nexus-rl/
 ├── pyproject.toml                         # nexus-rl: deps nexus-uav (path) + isaaclab==3.1.0
 ├── config/extension.toml                  # Isaac Lab extension metadata
 ├── src/nexus_rl/
+│   ├── action_adapters.py                 # selectable CTBR, SRT, force_torque, and velocity adapters
 │   ├── curriculum.py                      # pure-Python EMA difficulty curriculum manager
 │   ├── dagger.py                          # pure-PyTorch teacher-student DAgger and export
 │   └── tasks/direct/
@@ -147,6 +148,11 @@ uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.p
   `ContactOracle` exact 3D signed clearance and swept-volume collision termination, and batched
   `WarpCameraSensor` depth on `quad`. The `"policy"` view appends normalized depth to 16-D
   kinematics, while `"critic"` supplies nearest trunk offsets and clearances.
+- **`ActionModeCfg` and `ActionAdapter`**: selects among the default `ctbr`, `srt` for single-rotor
+  thrust, `force_torque`, and `velocity` setpoint control on the shared `RotorPropulsion` plant by
+  setting `cfg.action_mode.mode` before `gym.make`. For non-quad `srt` airframes, set
+  `cfg.action_space = num_rotors` and call `cfg.sync_derived()` so observation and critic widths
+  match the rotor count.
 - **`DomainRandomizationCfg` and `CurriculumCfg`**: randomizes per-episode thrust, propeller drag,
   motor torque, body mass, base-body inertia, airframe drag, 3D wind force, disturbance torque,
   observation and gravity noise, observation dropout, and command delay on `GoToEnv` and
@@ -157,11 +163,13 @@ uv run --extra policy python nexus_uav/examples/controllers/policy/goto/flight.p
 - **Teacher-student `DAgger` distillation**: `nexus_rl.dagger` implements pure PyTorch Dataset
   Aggregation and policy export without Isaac Lab. `scripts/rsl_rl/dagger.py` distills a trained
   `rsl_rl` teacher checkpoint from the same task into `exported/policy.pt` and Open Neural Network
-  Exchange (ONNX) `exported/policy.onnx`. Policies from 16-D `GoTo` tasks load directly in
-  `CtbrPolicyOffboard.from_onnx` and `TrainedPolicyController`. Passing `--student_obs_dim 16` on
-  `Nexus-Quad-Forest-Direct-v0` feeds the teacher its full 400-D depth view while training a 16-D
-  kinematic student for those loaders. Default `Nexus-Quad-Forest-Direct-v0` exports a 400-D depth
-  student for `TorchScript` and ONNX Runtime, which 12-D or 16-D `CtbrPolicyOffboard` rejects.
+  Exchange (ONNX) `exported/policy.onnx`. Policies from 16-D `ctbr` `GoTo` tasks load directly in
+  `CtbrPolicyOffboard.from_onnx` and `TrainedPolicyController`. Non-`ctbr` modes (`srt`,
+  `force_torque`, `velocity`) need a matching mode-aware controller rather than those CTBR
+  loaders. Passing `--student_obs_dim 16` on `Nexus-Quad-Forest-Direct-v0` feeds the teacher its
+  full 400-D depth view while training a 16-D CTBR kinematic student for those loaders. Default
+  `Nexus-Quad-Forest-Direct-v0` exports a 400-D depth student for `TorchScript` and ONNX Runtime,
+  which 12-D or 16-D `CtbrPolicyOffboard` rejects.
 
 ```bash
 # Train and distill a 16-D policy compatible with CtbrPolicyOffboard.from_onnx:
