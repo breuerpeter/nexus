@@ -41,7 +41,9 @@ adds its torque into ``control.joint_f`` before ``step``, which steps the solver
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import math
+import numbers
+from collections.abc import Iterable, Mapping, Sequence
 
 import newton
 import numpy as np
@@ -60,6 +62,53 @@ from .outputs import Outputs
 STABILIZE_VEL_THRESHOLD = 0.01  # m/s
 STABILIZE_MIN_STEPS = 10
 STABILIZE_MAX_STEPS = 10000
+
+
+def _check_finite_vec(name: str, value: object, length: int) -> tuple[float, ...]:
+    items = None if isinstance(value, (str, bytes)) or not isinstance(value, Iterable) else list(value)
+    if items is None or len(items) != length or any(isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not math.isfinite(float(x)) for x in items):  # fmt: skip
+        raise ValueError(f"{name} must be a {length}-element finite numeric sequence, got {value!r}")
+    return tuple(float(x) for x in items)
+
+
+@wp.kernel
+def _apply_external_wrench_kernel(
+    bodies: wp.array(dtype=wp.int32),
+    wrench: wp.array(dtype=wp.spatial_vector),
+    rem_ns: wp.array(dtype=wp.int64),
+    substep_idx: wp.array(dtype=wp.int32),
+    period_ns: wp.int64,
+    substeps: int,
+    body_f: wp.array(dtype=wp.spatial_vector),
+):
+    e = wp.tid()
+    rem = rem_ns[e]
+    if rem > wp.int64(0) and period_ns > wp.int64(0):
+        if substeps > 1:
+            sub = wp.int64(substeps)
+            s = wp.int64(substep_idx[e]) % sub
+            end_ns = wp.int64(wp.rint(wp.float64((s + wp.int64(1)) * period_ns) / wp.float64(sub)))
+            start_ns = wp.int64(wp.rint(wp.float64(s * period_ns) / wp.float64(sub)))
+            dt_ns = end_ns - start_ns
+            substep_idx[e] = wp.int32((s + wp.int64(1)) % sub)
+        else:
+            dt_ns = period_ns
+        if dt_ns > wp.int64(0):
+            scale = wp.float32(1.0)
+            if rem < dt_ns:
+                scale = wp.float32(wp.float64(rem) / wp.float64(dt_ns))
+            w = wrench[e]
+            wp.atomic_add(
+                body_f,
+                bodies[e],
+                wp.spatial_vector(w=wp.spatial_top(w) * scale, v=wp.spatial_bottom(w) * scale),
+            )
+            if rem > dt_ns:
+                rem_ns[e] = rem - dt_ns
+            else:
+                rem_ns[e] = wp.int64(0)
+                substep_idx[e] = wp.int32(0)
+                wrench[e] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 def _deterministic_mode(value: wp.DeterministicMode | bool | str | None) -> wp.DeterministicMode | None:
@@ -239,6 +288,11 @@ class NewtonPhysics:
         self.base_index = 0
         self.base_body = ""
         self.set_base_index(base_index)
+        dev = getattr(self.model, "device", None)
+        self._ext_wrench_bodies = wp.array(np.asarray(self._base_indices(), dtype=np.int32), dtype=wp.int32, device=dev)
+        self._ext_wrench = wp.zeros((self.num_envs,), dtype=wp.spatial_vector, device=dev)
+        self._ext_wrench_rem_ns = wp.zeros((self.num_envs,), dtype=wp.int64, device=dev)
+        self._ext_wrench_substep = wp.zeros((self.num_envs,), dtype=wp.int32, device=dev)
         logger.info(f"control dim {self.model.joint_dof_count}")
 
         # Optional initial joint velocities [rad/s or m/s] keyed by model velocity degree-of-freedom index,
@@ -258,6 +312,8 @@ class NewtonPhysics:
             raise ValueError(f"base_index {index!r} out of range for model with {limit} bodies")
         self.base_index = index
         self.base_body = self._body_keys[self.base_index]
+        if hasattr(self, "_ext_wrench_bodies"):
+            self._ext_wrench_bodies.assign(np.asarray(self._base_indices(), dtype=np.int32))
 
     @property
     def base_body_index(self) -> int:
@@ -297,8 +353,195 @@ class NewtonPhysics:
             self._spawn_articulated()
         else:
             self._spawn_single_body()
+        self._clear_external_wrench()
         self._snapshot_initial_state()
         return self.state0
+
+    def _clear_external_wrench(self, env_ids: Sequence[int] | None = None) -> None:
+        if env_ids is None:
+            self._ext_wrench.zero_()
+            self._ext_wrench_rem_ns.zero_()
+            self._ext_wrench_substep.zero_()
+        else:
+            idxs = list(env_ids)
+            w_h = self._ext_wrench.numpy().copy()
+            rem_h = self._ext_wrench_rem_ns.numpy().copy()
+            sub_h = self._ext_wrench_substep.numpy().copy()
+            w_h[idxs] = 0.0
+            rem_h[idxs] = 0
+            sub_h[idxs] = 0
+            self._ext_wrench.assign(w_h)
+            self._ext_wrench_rem_ns.assign(rem_h)
+            self._ext_wrench_substep.assign(sub_h)
+
+    def _sync_env(self, env_id: int):
+        if (
+            isinstance(env_id, (bool, np.bool_))
+            or not isinstance(env_id, (int, np.integer))
+            or not (0 <= int(env_id) < self.num_envs)
+        ):
+            raise ValueError(f"env_id {env_id!r} out of range for num_envs={self.num_envs}")
+        dev = getattr(self.model, "device", None)
+        if dev is not None and dev.is_cuda:
+            wp.synchronize_device(dev)
+        return int(env_id), dev
+
+    def _articulation_members(self, root_j: int, root_b: int) -> tuple[set[int], set[int]]:
+        parents = self.model.joint_parent.numpy()
+        children = self.model.joint_child.numpy()
+        adj: dict[int, list[tuple[int, int]]] = {}
+        for j in range(len(parents)):
+            p = int(parents[j])
+            if p >= 0:
+                adj.setdefault(p, []).append((j, int(children[j])))
+        bodies: set[int] = {root_b}
+        joints: set[int] = {root_j}
+        stack = [root_b]
+        while stack:
+            cur = stack.pop()
+            for j, child in adj.get(cur, ()):
+                joints.add(j)
+                if child not in bodies:
+                    bodies.add(child)
+                    stack.append(child)
+        return bodies, joints
+
+    def set_base_pose_twist(
+        self,
+        position: Sequence[float],
+        orientation: Sequence[float] | None = None,
+        linear_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+        angular_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        env_id: int = 0,
+    ) -> None:
+        """Set world-frame pose and twist for ``env_id``'s base body (identity quaternion when ``orientation`` is ``None``)."""
+        pos = _check_finite_vec("position", position, 3)
+        lin = _check_finite_vec("linear_velocity", linear_velocity, 3)
+        ang = _check_finite_vec("angular_velocity", angular_velocity, 3)
+        q = (0.0, 0.0, 0.0, 1.0) if orientation is None else _check_finite_vec("orientation", orientation, 4)
+        norm = math.sqrt(sum(c * c for c in q))
+        if not math.isfinite(norm) or norm == 0.0:
+            raise ValueError(f"orientation quaternion must have non-zero norm, got {orientation!r}")
+        idx, dev = self._sync_env(env_id)
+        quat = tuple(c / norm for c in q)
+        base_b = self._base_indices()[idx]
+        free_roots = self._base_free_joints()
+        root_j = free_roots[idx] if len(free_roots) == self.num_envs else None
+        bf = self.state0.body_f.numpy().copy()
+        bf[base_b] = 0.0
+        with wp.ScopedDevice(dev):
+            if root_j is not None and getattr(self.state0, "joint_q", None) is not None:
+                orig_bq = self.state0.body_q.numpy().copy()
+                orig_bqd = self.state0.body_qd.numpy().copy()
+                orig_jq = self.state0.joint_q.numpy().copy()
+                orig_jqd = self.state0.joint_qd.numpy().copy()
+                q_starts = self.model.joint_q_start.numpy()
+                qd_starts = self.model.joint_qd_start.numpy()
+                q0 = int(q_starts[root_j])
+                qd0 = int(qd_starts[root_j])
+                root_b = int(self.model.joint_child.numpy()[root_j])
+                art_bodies, art_joints = self._articulation_members(root_j, root_b)
+                semi_implicit = isinstance(self.solver, newton.solvers.SolverSemiImplicit)
+                if semi_implicit:
+                    newton.eval_ik(self.model, self.state0, self.state0.joint_q, self.state0.joint_qd)
+                jq = self.state0.joint_q.numpy().copy()
+                jqd = self.state0.joint_qd.numpy().copy()
+                if semi_implicit and len(art_joints) < int(self.model.joint_count):
+                    for j in range(int(self.model.joint_count)):
+                        if j not in art_joints:
+                            jq[int(q_starts[j]) : int(q_starts[j + 1])] = orig_jq[
+                                int(q_starts[j]) : int(q_starts[j + 1])
+                            ]
+                            jqd[int(qd_starts[j]) : int(qd_starts[j + 1])] = orig_jqd[
+                                int(qd_starts[j]) : int(qd_starts[j + 1])
+                            ]
+                bf[root_b] = 0.0
+                if root_b != base_b:
+                    if not semi_implicit:
+                        newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
+                    bq = self.state0.body_q.numpy()
+                    t_wr = wp.transform(bq[root_b, :3], wp.quat(*bq[root_b, 3:7]))
+                    t_wb = wp.transform(bq[base_b, :3], wp.quat(*bq[base_b, 3:7]))
+                    t_r = wp.transform_multiply(
+                        wp.transform(pos, wp.quat(*quat)),
+                        wp.transform_multiply(wp.transform_inverse(t_wb), t_wr),
+                    )
+                    jq[q0 : q0 + 7] = (*t_r.p, *wp.normalize(t_r.q))
+                    jqd[qd0 : qd0 + 6] = 0.0
+                    self.state0.joint_q.assign(jq)
+                    self.state0.joint_qd.assign(jqd)
+                    newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
+                    rel = self.state0.body_qd.numpy()[base_b].astype(np.float64)
+                    com = self.model.body_com.numpy()
+                    bq_new = self.state0.body_q.numpy()
+                    r_off = np.asarray(
+                        wp.quat_rotate(wp.quat(*bq_new[root_b, 3:7]), wp.vec3(*com[root_b])),
+                        dtype=np.float64,
+                    )
+                    b_off = np.asarray(
+                        wp.quat_rotate(wp.quat(*bq_new[base_b, 3:7]), wp.vec3(*com[base_b])),
+                        dtype=np.float64,
+                    )
+                    p_r_com = bq_new[root_b, :3].astype(np.float64) + r_off
+                    p_b_com = bq_new[base_b, :3].astype(np.float64) + b_off
+                    w_r = np.asarray(ang, dtype=np.float64) - rel[3:6]
+                    v_r = np.asarray(lin, dtype=np.float64) - rel[:3] - np.cross(w_r, p_b_com - p_r_com)
+                    jqd[qd0 : qd0 + 6] = (*v_r, *w_r)
+                else:
+                    jq[q0 : q0 + 7] = (*pos, *quat)
+                    jqd[qd0 : qd0 + 6] = (*lin, *ang)
+                    self.state0.joint_q.assign(jq)
+                self.state0.joint_qd.assign(jqd)
+                newton.eval_fk(self.model, self.state0.joint_q, self.state0.joint_qd, self.state0)
+                if len(art_bodies) < int(self.model.body_count):
+                    new_bq = self.state0.body_q.numpy().copy()
+                    new_bqd = self.state0.body_qd.numpy().copy()
+                    for b_idx in range(int(self.model.body_count)):
+                        if b_idx not in art_bodies:
+                            new_bq[b_idx] = orig_bq[b_idx]
+                            new_bqd[b_idx] = orig_bqd[b_idx]
+                    self.state0.body_q.assign(new_bq)
+                    self.state0.body_qd.assign(new_bqd)
+            else:
+                bq = self.state0.body_q.numpy().copy()
+                bqd = self.state0.body_qd.numpy().copy()
+                bq[base_b, 0:7] = (*pos, *quat)
+                bqd[base_b, 0:6] = (*lin, *ang)
+                self.state0.body_q.assign(bq)
+                self.state0.body_qd.assign(bqd)
+            self.state0.body_f.assign(bf)
+            self._clear_external_wrench((idx,))
+            self._refresh_wired_outputs()
+
+    def apply_wrench(
+        self,
+        force: Sequence[float],
+        torque: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        duration_s: float = 0.05,
+        env_id: int = 0,
+    ) -> None:
+        """Apply a transient world-frame force and torque on ``env_id``'s base body for ``duration_s`` of sim time."""
+        f_vec = _check_finite_vec("force", force, 3)
+        t_vec = _check_finite_vec("torque", torque, 3)
+        if (
+            isinstance(duration_s, (bool, np.bool_))
+            or not isinstance(duration_s, numbers.Real)
+            or not math.isfinite(float(duration_s))
+            or float(duration_s) <= 0.0
+        ):
+            raise ValueError(f"duration_s must be a finite positive number, got {duration_s!r}")
+        idx, _ = self._sync_env(env_id)
+        w_h = self._ext_wrench.numpy().copy()
+        rem_h = self._ext_wrench_rem_ns.numpy().copy()
+        sub_h = self._ext_wrench_substep.numpy().copy()
+        w_h[idx] = (*f_vec, *t_vec)
+        rem_h[idx] = max(1, round(float(duration_s) * 1.0e9))
+        sub_h[idx] = 0
+        self._ext_wrench.assign(w_h)
+        self._ext_wrench_rem_ns.assign(rem_h)
+        self._ext_wrench_substep.assign(sub_h)
 
     def _snapshot_initial_state(self) -> None:
         """Cache post-reset host copies of state buffers so ``on_reset`` can restore selected environments."""
@@ -358,6 +601,7 @@ class NewtonPhysics:
             self.state0.joint_qd.assign(jqd)
             if jf is not None and self.control is not None:
                 self.control.joint_f.assign(jf)
+        self._clear_external_wrench(None if ids is None else target_envs)
         self._refresh_wired_outputs()
 
     def clear_forces(self, state) -> None:
@@ -368,8 +612,30 @@ class NewtonPhysics:
         if self.control is not None:
             self.control.joint_f.zero_()
 
-    def step(self, state, dt):
+    def step(self, state, dt, *, period: float | None = None):
         """Step the solver, which consumes the actuators' ``joint_f`` and the force elements' ``body_f`` in one solve."""
+        step_dt = float(dt)
+        substeps = 1
+        period_ns = wp.int64(round(step_dt * 1.0e9))
+        if period is not None and period > 0.0 and step_dt > 0.0:
+            n_sub = round(float(period) / step_dt)
+            if n_sub >= 1 and math.isclose(float(period), n_sub * step_dt, rel_tol=1e-5, abs_tol=1e-9):
+                substeps = n_sub
+                period_ns = wp.int64(round(float(period) * 1.0e9))
+        wp.launch(
+            _apply_external_wrench_kernel,
+            self.num_envs,
+            (
+                self._ext_wrench_bodies,
+                self._ext_wrench,
+                self._ext_wrench_rem_ns,
+                self._ext_wrench_substep,
+                period_ns,
+                substeps,
+            ),
+            (state.body_f,),
+            device=self._ext_wrench_bodies.device,
+        )
         if self.contacts_on and self.collision_pipeline is not None:
             self.collision_pipeline.collide(state, self.contacts)
             contacts = self.contacts
@@ -386,7 +652,11 @@ class NewtonPhysics:
         """
         return [
             Stage("clear", "device", lambda tick: self.clear_forces(tick.state)),
-            Stage("step", "device", lambda tick: self.step(tick.state, tick.dt)),
+            Stage(
+                "step",
+                "device",
+                lambda tick: self.step(tick.state, tick.dt, period=tick.period if tick.period > 0.0 else None),
+            ),
             Stage("state", "device", lambda tick: self.outputs.write(tick.state), writes=self.outputs.signals),
         ]
 
