@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.24.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.23.0...nexus-uav-v0.24.0) (2027-01-02)
+
+
+### Features
+
+* **assets:** add procedural thin-branch forest, sloped terrain, and 3DGS splat scene authors ([#612](https://github.com/breuerpeter/nexus/issues/612)) ([f4571c0](https://github.com/breuerpeter/nexus/commit/f4571c06f910ccb9a69d25005c317dc955582b32))
+* **flight:** add propeller translational lift, axial inflow, and voltage-compensated ESC mode ([#594](https://github.com/breuerpeter/nexus/issues/594)) ([aa8b72b](https://github.com/breuerpeter/nexus/commit/aa8b72b91dd89c0a8442713c8335d208abe1d15b)), closes [#589](https://github.com/breuerpeter/nexus/issues/589)
+* **gimbal:** make GimbalDevice status flags and device metadata configurable ([#613](https://github.com/breuerpeter/nexus/issues/613)) ([76ca787](https://github.com/breuerpeter/nexus/commit/76ca7873d442c7c3a7b53371fed92d17a6e95450))
+* **ouster:** add RNG19_RFL8_SIG16_NIR16_DUAL dual-return packet and server support ([#616](https://github.com/breuerpeter/nexus/issues/616)) ([b260071](https://github.com/breuerpeter/nexus/commit/b260071d6546fa936f5cbdfe1297d22e7ac343e6))
+* **peers:** add generic QemuArm64Peer and QemuArm64Fake in nexus_uav.companion ([#622](https://github.com/breuerpeter/nexus/issues/622)) ([aa9372d](https://github.com/breuerpeter/nexus/commit/aa9372d30236829362ae4dc1ec021662e57e42fa)), closes [#592](https://github.com/breuerpeter/nexus/issues/592)
+* **px4:** add GPS yaw, distance sensor, and obstacle distance bridge ([#610](https://github.com/breuerpeter/nexus/issues/610)) ([f7fef27](https://github.com/breuerpeter/nexus/commit/f7fef27c71753dadebece4f5a5c4aa334264d871))
+* **px4:** add RangefinderSensor and external ESC_INFO/ESC_STATUS telemetry bridge ([#615](https://github.com/breuerpeter/nexus/issues/615)) ([4c51b36](https://github.com/breuerpeter/nexus/commit/4c51b367ec4ca7069913681ffa9340cdbef50190))
+* **rl:** expand domain randomization and add success-driven curriculum ([#605](https://github.com/breuerpeter/nexus/issues/605)) ([dc386c9](https://github.com/breuerpeter/nexus/commit/dc386c9026c2e6c02c6e9849bebe989fecdac3da))
+* **runtime:** add C++ ONNX safety-guarded policy runtime for amd64 and arm64 ([#609](https://github.com/breuerpeter/nexus/issues/609)) ([c629e4f](https://github.com/breuerpeter/nexus/commit/c629e4f7ead41d0f11d184b782332dcc6802e359))
+* **sim2real:** add vehicle-agnostic PX4 ULog scorer and bounded aerodynamic calibrator ([#623](https://github.com/breuerpeter/nexus/issues/623)) ([6f0d6f5](https://github.com/breuerpeter/nexus/commit/6f0d6f5707422020d834776cb28f0d8036c2dca0)), closes [#591](https://github.com/breuerpeter/nexus/issues/591)
+
+
+### Bug Fixes
+
+* **ci:** raise cpu-sitl timeout to 45 minutes and save PX4 cache before tests ([#601](https://github.com/breuerpeter/nexus/issues/601)) ([1f4745a](https://github.com/breuerpeter/nexus/commit/1f4745a87e3cd584f76afd1ec3bb80ef5af05090)), closes [#600](https://github.com/breuerpeter/nexus/issues/600)
+* **logging:** bound Rerun recording size per second without dropping rows ([#607](https://github.com/breuerpeter/nexus/issues/607)) ([3c3ded4](https://github.com/breuerpeter/nexus/commit/3c3ded4a1e307a9fbe59902715b2f9481761ed72))
+* **sensors:** apply site mount rotation in MagSensor ([#606](https://github.com/breuerpeter/nexus/issues/606)) ([640c634](https://github.com/breuerpeter/nexus/commit/640c634c19b58186712b5e83d4eb723c13b74a10))
+
 ## [0.23.0](https://github.com/breuerpeter/nexus/compare/nexus-uav-v0.22.0...nexus-uav-v0.23.0) (2026-12-28)
 
 
