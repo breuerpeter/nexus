@@ -1541,3 +1541,34 @@ def test_cli_gen_schema_syntax_error_and_gimbal_only_missing_flight_controller_e
     assert msg2.startswith("nexus: "), msg2
     assert "no flight controller" in msg2
     assert exc2.value.__cause__ is None
+
+
+def test_cli_malformed_github_token_exits_cleanly_without_leaking_secret(tmp_path, monkeypatch):
+    """A malformed GitHub token exits cleanly with ``nexus:`` and never echoes the token or injected header text."""
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "gh_proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  gh_quad:\n"
+        "    usd:\n"
+        "      url: github://acme/drones/releases/v1.0/quad.usdz\n"
+        f"      sha256: {'a' * 64}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "ghp_secret\nInjected: yes")
+    for var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--vehicle", "gh_quad", "--scene", sv.SCENE, "--device", "cpu"])
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "invalid whitespace or control characters" in msg
+    assert "ghp_secret" not in msg
+    assert "Injected" not in msg
+    assert exc.value.__cause__ is None

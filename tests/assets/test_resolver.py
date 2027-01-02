@@ -2646,3 +2646,76 @@ def test_github_fetch_wraps_http_incomplete_read_as_asset_error(tmp_path, monkey
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _Utf8Opener())
     with pytest.raises(AssetError, match=re.escape(f"fetching {url} failed")):
         fetch(url, "a" * 64, cache_dir=tmp_path / "cache_utf8")
+
+
+def test_github_token_rejects_whitespace_and_control_chars_without_leaking_secret(tmp_path, monkeypatch):
+    """Malformed GitHub tokens fail with a redacted ``AssetError`` before opening requests and never echo secrets."""
+    import subprocess
+    import urllib.request
+
+    from nexus_uav._src.assets import resolver as resolver_mod
+    from nexus_uav._src.core.errors import AssetError
+
+    for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    url = "github://acme/drones/releases/v1.0/quad.usdz"
+    bad_tokens = (
+        "ghp_secret\nInjected: yes",
+        "ghp_secret\r\nInjected: yes",
+        " ghp_secret",
+        "ghp_secret ",
+        "ghp_secret\x00tail",
+    )
+
+    def _forbid_network(*_args, **_kwargs):
+        raise AssertionError("network opener must not run for malformed GitHub tokens")
+
+    def _no_ambient_cli(cmd, **_kw):
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(urllib.request, "build_opener", _forbid_network)
+    monkeypatch.setattr(subprocess, "run", _no_ambient_cli)
+
+    for bad in bad_tokens:
+        # 1) Environment variable token rejected without echoing secret (env values can't hold null bytes).
+        if "\x00" not in bad:
+            monkeypatch.setenv("NEXUS_GITHUB_TOKEN", bad)
+            with pytest.raises(AssetError, match="invalid whitespace or control characters") as exc_env:
+                fetch(url, "a" * 64, cache_dir=tmp_path / "cache_env")
+            assert "ghp_secret" not in str(exc_env.value)
+            assert "Injected" not in str(exc_env.value)
+            monkeypatch.delenv("NEXUS_GITHUB_TOKEN")
+
+        # 2) Plugin auth callback (string and mapping) rejected without echoing secret.
+        for cb in (lambda tok=bad: tok, lambda tok=bad: {"token": tok}):
+            with pytest.raises(AssetError, match="invalid whitespace or control characters") as exc_cb:
+                fetch(url, "a" * 64, cache_dir=tmp_path / "cache_cb", auth={"github": cb})
+            assert "ghp_secret" not in str(exc_cb.value)
+            assert "Injected" not in str(exc_cb.value)
+
+    # 3) Multi-line `gh auth token` output and malformed `git credential fill` password also fail redacted.
+    def _gh_multiline(cmd, **_kw):
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ghp_secret\nInjected: yes\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _gh_multiline)
+    with pytest.raises(AssetError, match="invalid whitespace or control characters") as exc_gh:
+        fetch(url, "a" * 64, cache_dir=tmp_path / "cache_gh")
+    assert "ghp_secret" not in str(exc_gh.value)
+    assert "Injected" not in str(exc_gh.value)
+
+    # 4) ValueError raised by urllib/http.client on a malformed header value converts to a redacted AssetError.
+    class _ValueErrorOpener:
+        def open(self, req, timeout=None):
+            del req, timeout
+            raise ValueError("Invalid header value b'Bearer ghp_secret\\nInjected: yes'")
+
+    monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "ghp_valid_token")
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _ValueErrorOpener())
+    with pytest.raises(AssetError, match="invalid request URL or header value") as exc_val:
+        resolver_mod._download_github(url, tmp_path / "out.usdz", 5.0)
+    assert "ghp_secret" not in str(exc_val.value)
+    assert "Injected" not in str(exc_val.value)
+    assert exc_val.value.__cause__ is None

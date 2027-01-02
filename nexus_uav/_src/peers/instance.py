@@ -27,7 +27,7 @@ from nexus_uav._src.core.locks import (
     open_lock_in,
 )
 
-COUNT = 256  # the instances a machine holds
+COUNT = 255  # instances 0..254 so 1-byte MAVLink system identifiers (instance + 1) stay in 1..255
 
 
 def port_free(host: str, port: int, *, proto: Literal["tcp", "udp"] = "tcp") -> bool:
@@ -115,8 +115,8 @@ def claim_instance(peers: Iterable[type] = (), *, instance: int | None = None) -
         An :class:`InstanceClaim` holding the exclusive lock until :meth:`InstanceClaim.stop`.
 
     Raises:
-        ValueError: ``instance`` isn't an integer from ``0`` through ``255``.
-        RuntimeError: The requested instance or all 256 instances are in use.
+        ValueError: ``instance`` isn't an integer from ``0`` through ``254``.
+        RuntimeError: The requested instance or all 255 instances are in use.
     """
     if instance is not None:
         if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < COUNT:

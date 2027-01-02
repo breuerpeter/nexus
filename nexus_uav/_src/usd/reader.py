@@ -147,8 +147,16 @@ def read_stage(source: str | Path | StageData | Any, *, cache_dir: str | Path | 
             if names:
                 _check_type(prim, schema)
                 defined.update(names)
+                inherited: set[str] = set()
+                for builtin in definition.GetAppliedAPISchemas():
+                    if builtin == schema:
+                        continue
+                    builtin_def = registry.FindAppliedAPIPrimDefinition(builtin)
+                    if builtin_def is not None:
+                        inherited.update(name for name in builtin_def.GetPropertyNames() if name.startswith(_NAMESPACE))
+                own_names = [name for name in names if name not in inherited]
                 kwargs = {
-                    _keyword(name): _value(prim, name) for name in names if definition.GetAttributeDefinition(name)
+                    _keyword(name): _value(prim, name) for name in own_names if definition.GetAttributeDefinition(name)
                 }
                 declarations.append((prim_path, schema, kwargs))
         authored = prim.GetAuthoredPropertiesInNamespace(_NAMESPACE.rstrip(":"))

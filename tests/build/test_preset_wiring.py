@@ -6772,3 +6772,134 @@ def test_mounted_physical_gimbal_payload_builds_and_steps_across_distinct_vehicl
             extra_components=[_NoopFlightController()],
             run_dir=tmp_path / "run_bad_gimbal",
         )
+
+
+def test_serial_links_rejects_outgoing_vs_incoming_collision_and_cleans_up_partial_links(monkeypatch):
+    """``_serial_links`` rejects outgoing and incoming slot collisions before creating links and cleans up partial links."""
+    from nexus_uav._src.build.launch import PeerSpec, _serial_links
+
+    class _Px4Stub:
+        name = "px4_sitl"
+
+    class _CompanionStub:
+        name = "companion"
+
+        @staticmethod
+        def default_serial_links(_kwargs=None) -> dict[str, str]:
+            return {"autopilot": "px4_sitl"}
+
+    class _BridgeStub:
+        name = "serial_bridge"
+
+        def __init__(self, target: str, label: str) -> None:
+            self._target = target
+            self.label = label
+
+        def peer_serial_links(self) -> dict[str, str]:
+            return {"uart": self._target}
+
+    px4_spec = PeerSpec("px4_sitl", "px4_sitl", _Px4Stub, {})
+    comp_spec = PeerSpec("companion", "companion", _CompanionStub, {})
+    colliding_bridge = _BridgeStub(target="companion", label="autopilot")
+    bridge_spec = PeerSpec("serial_bridge:0", "serial_bridge", _BridgeStub, {}, instance=colliding_bridge)
+
+    created_count = 0
+
+    def _forbid_serial_link(*_args, **_kwargs):
+        nonlocal created_count
+        created_count += 1
+        raise AssertionError("SerialLink must not open when serial slots collide")
+
+    monkeypatch.setattr(L, "SerialLink", _forbid_serial_link)
+
+    # 1) Collision rejected in both peer orderings before opening any SerialLink.
+    for order in ([comp_spec, bridge_spec, px4_spec], [bridge_spec, comp_spec, px4_spec]):
+        with pytest.raises(ValueError, match="autopilot"):
+            _serial_links(order)
+    assert created_count == 0
+
+    # 2) If creating the second SerialLink fails, `_serial_links` stops the first link cleanly before re-raising.
+    stopped: list[str] = []
+
+    class _FakeLink:
+        calls = 0
+
+        def __init__(self, label: str, *, link_name: str = "") -> None:
+            type(self).calls += 1
+            if type(self).calls == 2:
+                raise OSError("simulated pty exhaustion")
+            self._label = label
+            self.link_name = link_name
+            self.ends = ("/dev/pts/100", "/dev/pts/101")
+
+        def stop(self) -> None:
+            stopped.append(self._label)
+
+    monkeypatch.setattr(L, "SerialLink", _FakeLink)
+    ok_bridge = _BridgeStub(target="px4_sitl", label="radio")
+    ok_bridge_spec = PeerSpec("serial_bridge:1", "serial_bridge", _BridgeStub, {}, instance=ok_bridge)
+
+    with pytest.raises(OSError, match="simulated pty exhaustion"):
+        _serial_links([comp_spec, ok_bridge_spec, px4_spec])
+    assert stopped == ["companion.serial.autopilot"]
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_px4_instance_range_enforces_valid_mavlink_system_ids(tmp_path, monkeypatch):
+    """PX4 instance indices stay within ``0..254`` so ``target_system = instance + 1`` stays in ``1..255``."""
+    from nexus_uav._src.config.catalog import CatalogValueError
+    from nexus_uav._src.peers import instance as instance_mod
+    from nexus_uav._src.peers.px4_sitl import HIL_PORT
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.vehicle.controllers.px4 import Px4MavlinkController
+
+    assert instance_mod.COUNT == 255
+
+    # Upper boundary 254 is valid and yields MAVLink target_system 255.
+    ctrl_254 = Px4MavlinkController(instance=254)
+    assert ctrl_254.instance == 254
+    assert ctrl_254.target_system == 255
+    assert ctrl_254.port == HIL_PORT + 254
+    assert Px4Sitl(instance=254).instance == 254
+    assert Px4Fake(instance=254).instance == 254
+
+    # Instance 255 (which would overflow 1-byte target_system to 256) and -1 fail loudly everywhere.
+    for bad in (-1, 255, 256, True):
+        with pytest.raises(ValueError, match=r"0\.\.254"):
+            Px4MavlinkController(instance=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=r"0\.\.254"):
+            Px4MavlinkController.preset_peer_instance_requirement({"instance": bad})
+        with pytest.raises(ValueError, match=r"0\.\.254"):
+            Px4Sitl(instance=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=r"0\.\.254"):
+            Px4Fake(instance=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=r"0\.\.254"):
+            instance_mod.claim_instance(instance=bad)  # type: ignore[arg-type]
+
+    # Preset requesting instance 255 surfaces as CatalogValueError before claiming locks or starting peers.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  bad_inst:\n"
+        "    controllers:\n"
+        "      - name: px4\n"
+        "        kwargs:\n"
+        "          instance: 255\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        "          airframe: quad\n",
+        encoding="utf-8",
+    )
+    reg = sv.components(px4=Px4MavlinkController, px4_sitl=Px4Fake)
+    with pytest.raises(CatalogValueError, match=r"0\.\.254"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="bad_inst", runtime={"device": "cpu"}),
+            components=reg,
+            run_dir=tmp_path / "run_bad_inst",
+        )
+    assert not (tmp_path / "run_bad_inst").exists()

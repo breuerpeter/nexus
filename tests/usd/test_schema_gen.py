@@ -782,3 +782,105 @@ def test_schema_gen_rejects_unordered_schemas_collections_and_keyword_collisions
     )
     with pytest.raises(ValueError, match=r"collide on Python keyword 'gain_db'"):
         generate_schema_files([bad_spec], tmp_path / "out_kw_collision", plugin_name="kw_plug", validate=False)
+
+
+def test_schema_gen_implicit_round_trip_and_builtin_schema_kwargs_isolation(tmp_path: Path):
+    """Implicit ``Attr`` fields enforce exact attribute-to-keyword round-trip and ``read_stage`` isolates own kwargs."""
+    import subprocess
+    import sys
+
+    from nexus_uav._src.usd.schema_gen import discover_schemas
+    from nexus_uav.sdk import Attr, Schema
+
+    # 1) Implicit field names that don't round-trip back to the same Python keyword fail at class definition.
+    for bad_field in ("gain_1", "gain__a", "gain_", "gainDb"):
+        with pytest.raises(ValueError, match=r"round-trip"):
+            type(
+                "_BadFieldAPI",
+                (Schema,),
+                {
+                    "schema_id": f"Bad_{bad_field}_API",
+                    "applies_to": ("Xformable",),
+                    "__annotations__": {bad_field: float},
+                    bad_field: Attr(1.0, doc="Non-round-tripping implicit field."),
+                },
+            )
+
+    # Explicit name= opts into a custom attribute name matching the constructor parameter.
+    class _ExplicitNameAPI(Schema):
+        schema_id = "ExplicitNameAPI"
+        applies_to = ("Xformable",)
+        gain_1: float = Attr(1.0, name="gain1", doc="Explicit attribute name.")
+
+    assert discover_schemas([_ExplicitNameAPI])[0][0].properties[0].name == "nexus:gain1"
+
+    # 2) End-to-end read_stage() + resolve_components() + default Component.from_usd() on a schema declaring
+    #    builtin_schemas=("NexusDragAPI",): ResidualAeroExtAPI receives only its own fields, never NexusDragAPI's.
+    class _ResidualAeroExtAPI(Schema):
+        schema_id = "ResidualAeroExtAPI"
+        applies_to = ("Xformable",)
+        builtin_schemas = ("NexusDragAPI",)
+        residual_gain: float = Attr(0.25, doc="Residual aerodynamic gain.")
+        wind_scale: float = Attr(1.5, doc="Wind scaling factor.")
+
+    out_dir = tmp_path / "ext_aero_isolation"
+    generate_schema_files([_ResidualAeroExtAPI], out_dir, plugin_name="ext_aero_iso", validate=True)
+
+    probe_code = f"""
+import json
+from pxr import Gf, Plug, Sdf, Usd
+import nexus_uav._src.usd
+from nexus_uav._src.core.components import resolve_components
+from nexus_uav._src.core.context import BuildContext
+from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.registry import Registry
+from nexus_uav._src.usd.reader import read_stage
+
+Plug.Registry().RegisterPlugins([{str(out_dir)!r}])
+
+class _ResidualAero(Component):
+    role = "force"
+    def __init__(self, *, residual_gain: float = 0.0, wind_scale: float = 1.0) -> None:
+        self.residual_gain = residual_gain
+        self.wind_scale = wind_scale
+    def stages(self) -> list[Stage]:
+        return [Stage("residual", "host", lambda _t: None)]
+
+class _DragStub(Component):
+    role = "force"
+    def __init__(self, *, linear_drag, drag_area) -> None:
+        self.linear_drag = tuple(float(x) for x in linear_drag)
+        self.drag_area = tuple(float(x) for x in drag_area)
+    def stages(self) -> list[Stage]:
+        return [Stage("drag", "host", lambda _t: None)]
+
+stage = Usd.Stage.CreateInMemory()
+body = stage.DefinePrim("/quad/body", "Xform")
+body.ApplyAPI("ResidualAeroExtAPI")
+body.CreateAttribute("nexus:residualGain", Sdf.ValueTypeNames.Float).Set(0.75)
+body.CreateAttribute("nexus:windScale", Sdf.ValueTypeNames.Float).Set(2.25)
+body.CreateAttribute("nexus:linearDrag", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.1, 0.2, 0.3))
+
+stage_data = read_stage(stage)
+reg = Registry({{"ResidualAeroExtAPI": _ResidualAero, "NexusDragAPI": _DragStub}})
+specs = resolve_components(stage_data, reg)
+ctx = BuildContext(stage=stage)
+built = {{spec.schema: spec.cls.from_usd(ctx.for_prim(spec.prim), spec.kwargs) for spec in specs}}
+aero = built["ResidualAeroExtAPI"]
+drag = built["NexusDragAPI"]
+print(json.dumps({{
+    "schemas": sorted(built),
+    "residual_gain": aero.residual_gain,
+    "wind_scale": aero.wind_scale,
+    "linear_drag": [round(x, 4) for x in drag.linear_drag],
+}}))
+"""
+    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.strip())
+    assert payload == {
+        "schemas": ["NexusDragAPI", "ResidualAeroExtAPI"],
+        "residual_gain": 0.75,
+        "wind_scale": 2.25,
+        "linear_drag": [0.1, 0.2, 0.3],
+    }

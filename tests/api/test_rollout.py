@@ -1521,3 +1521,95 @@ def test_rollout_open_loop_preserves_aggregate_bus_voltage_signal_on_modular_pat
     assert len(bus_probe.seen) == 5
     np.testing.assert_allclose(np.stack(bus_probe.seen, axis=0), np.full((5, 4), 22.0, dtype=np.float32), atol=1e-5)
     assert len(rotor_probe.seen) == 5 and all(v > 10.0 for v in rotor_probe.seen)
+
+
+def test_rollout_open_loop_build_context_receives_canonical_device_and_cache_dir(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` passes canonical ``'cpu'``/``'cuda'`` and ``cache_dir`` into ``BuildContext``."""
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from nexus_uav import rollout_open_loop
+    from nexus_uav._src.api import rollout as rollout_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.forces.drag import AirframeDrag
+
+    seen_drag: list[tuple[str, Path | None]] = []
+    seen_probe: list[tuple[str, Path | None]] = []
+
+    class _InspectDrag(AirframeDrag):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_drag.append((ctx.device, ctx.cache_dir))
+            return super().from_usd(ctx, attrs)
+
+    class _InspectSensor(Component):
+        role = "sensor"
+        name = "ctx_probe"
+
+        def bind(self, ctx) -> None:
+            seen_probe.append((ctx.device, ctx.cache_dir))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctx_probe", "host", lambda _t: None)]
+
+    usd = _quad_usd(tmp_path, "ctx_dev_cache.usda", drag=((0.1, 0.1, 0.2), (0.05, 0.05, 0.1)))
+    init = _state([[0, 0, 10]])
+    cmds = np.full((2, 4), 0.4, dtype=np.float32)
+    explicit_cache = tmp_path / "custom_cache"
+
+    # 1) End-to-end CPU rollout forwards canonical device "cpu" and explicit Path cache_dir.
+    rollout_open_loop(
+        usd,
+        init,
+        cmds,
+        dt=0.01,
+        device="cpu",
+        cache_dir=explicit_cache,
+        registry=Registry({"NexusDragAPI": _InspectDrag}),
+        components=[_InspectSensor()],
+    )
+    assert seen_drag == [("cpu", explicit_cache)]
+    assert seen_probe == [("cpu", explicit_cache)]
+
+    # 2) CUDA-resolved launch keeps Warp's selector ("cuda:0") on ScopedDevice while passing canonical "cuda" to BuildContext.
+    captured_scoped: list[str] = []
+    captured_ctx: list[tuple[str, Path | None]] = []
+    real_resolve = rollout_mod.resolve_scenario
+
+    def _cuda_resolve(*args, **kwargs):
+        veh, res, cfg = real_resolve(*args, **kwargs)
+        res.tested_config.runtime = res.tested_config.runtime.model_copy(update={"device": "cuda"})
+        return veh, res, cfg
+
+    class _StubPhysics:
+        model = object()
+
+        def __init__(self, **_kw):
+            pass
+
+        def set_base_index(self, _idx: int) -> None:
+            pass
+
+    class _StopSentinel(RuntimeError):
+        pass
+
+    def _capture_scoped(dev: str):
+        captured_scoped.append(dev)
+        return nullcontext()
+
+    def _capture_build(*args, **kwargs):
+        ctx = kwargs["rollout_ctx"]
+        captured_ctx.append((ctx.device, ctx.cache_dir))
+        raise _StopSentinel("captured")
+
+    monkeypatch.setattr(rollout_mod, "resolve_scenario", _cuda_resolve)
+    monkeypatch.setattr(rollout_mod.wp, "ScopedDevice", _capture_scoped)
+    monkeypatch.setattr(rollout_mod, "NewtonPhysics", _StubPhysics)
+    monkeypatch.setattr(rollout_mod, "base_body_index", lambda _m, _sd: 0)
+    monkeypatch.setattr(rollout_mod, "_build_rollout_elements", _capture_build)
+
+    with pytest.raises(_StopSentinel, match="captured"):
+        rollout_open_loop(usd, init, cmds, dt=0.01, device="cpu", cache_dir=explicit_cache)
+    assert captured_scoped == ["cuda:0"]
+    assert captured_ctx == [("cuda", explicit_cache)]

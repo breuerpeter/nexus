@@ -37,6 +37,7 @@ except ImportError as exc:
 
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import COUNT as _INSTANCE_COUNT
 
 from . import HIL_PORT, bind_serial_slots, checkout, has_declared_battery, parse_params
 from .instance import hil_free, payload_free
@@ -94,7 +95,16 @@ class Px4Fake:
 
     def bind_run(self, ctx: Any) -> Px4Fake:
         """Bind a Python-constructed :class:`Px4Fake` to the run's instance, serial links, and vehicle metadata."""
-        self.instance = int(ctx.run_instance)
+        bound_instance = ctx.run_instance
+        if (
+            isinstance(bound_instance, bool)
+            or not isinstance(bound_instance, int)
+            or not 0 <= bound_instance < _INSTANCE_COUNT
+        ):
+            raise ValueError(
+                f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {bound_instance!r}"
+            )
+        self.instance = bound_instance
         self.has_battery = (
             ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
         )
@@ -115,6 +125,8 @@ class Px4Fake:
         has_battery: bool = False,
         **run: Any,
     ) -> None:
+        if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT:
+            raise ValueError(f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {instance!r}")
         if not isinstance(has_battery, bool):
             raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
         self.instance = instance

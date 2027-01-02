@@ -448,7 +448,9 @@ def test_a_peer_that_dies_fails_the_run_with_an_error_naming_the_controller(daem
     raises `RunError` naming the PX4 controller, and ``step()`` returns ``False`` after it.
     """
     port = _free_port()
-    loop = _loop(ctrl.Px4MavlinkController(instance=port - HIL_PORT), preroll_timeout=10.0)
+    controller = ctrl.Px4MavlinkController()
+    controller.port = port
+    loop = _loop(controller, preroll_timeout=10.0)
     autopilot = _Autopilot(port, ticks=5)
     autopilot.start()
 

@@ -1188,3 +1188,90 @@ def test_catalog_rejects_yaml_cycles_and_alias_bombs_while_allowing_small_anchor
     loaded_ok = Catalog.from_yaml(ok_cat)
     assert loaded_ok.presets["shared"].controllers[0].kwargs["cfg"] == {"rate": 10}
     assert loaded_ok.presets["shared"].controllers[1].kwargs["cfg"] == {"rate": 10}
+
+
+def test_inline_layer_rejects_flat_asset_fields_combined_with_nested_usd(tmp_path):
+    """Inline vehicle and preset layers reject combining nested ``usd`` with flat asset fields such as ``sha256``."""
+    base_usd = tmp_path / "base.usda"
+    base_usd.write_text('#usda 1.0\ndef Xform "quad" {}\n', encoding="utf-8")
+    pod_usd = tmp_path / "pod.usda"
+    pod_usd.write_text('#usda 1.0\nover "quad" {}\n', encoding="utf-8")
+    stale_sha = "0" * 64
+
+    # 1) Vehicle inline layer combining nested `usd` with flat `sha256` fails loudly instead of overwriting `sha256`.
+    veh_cat = tmp_path / "veh_conflict.yaml"
+    veh_cat.write_text(
+        "vehicles:\n"
+        "  base_quad:\n"
+        "    usd: { path: base.usda }\n"
+        "  pod_quad:\n"
+        "    base: base_quad\n"
+        "    layers:\n"
+        "      - usd: { path: pod.usda }\n"
+        f'        sha256: "{stale_sha}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(CatalogError, match=r"cannot combine nested 'usd' with flat asset field.*'sha256'"):
+        Catalog.from_yaml(veh_cat)
+
+    # 2) Preset inline layer combining nested `usd` with flat `sha256` or `filename` also fails loudly.
+    preset_cat = tmp_path / "preset_conflict.yaml"
+    preset_cat.write_text(
+        "presets:\n"
+        "  with_pod:\n"
+        "    layers:\n"
+        "      - usd: { path: pod.usda }\n"
+        f'        sha256: "{stale_sha}"\n'
+        "        filename: other.usda\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CatalogError, match=r"cannot combine nested 'usd' with flat asset field.*'filename'.*'sha256'"):
+        Catalog.from_yaml(preset_cat)
+
+    # 3) Explicit stale `sha256` inside nested `usd` fails loudly against the file contents.
+    nested_bad_sha = tmp_path / "nested_bad_sha.yaml"
+    nested_bad_sha.write_text(
+        "presets:\n"
+        "  with_pod:\n"
+        "    layers:\n"
+        "      - usd:\n"
+        "          path: pod.usda\n"
+        f'          sha256: "{stale_sha}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="hash mismatch"):
+        Catalog.from_yaml(nested_bad_sha)
+
+
+def test_project_catalog_without_assets_base_preserves_bundled_assets_base(tmp_path):
+    """Merging a project catalog that omits ``assets.base`` preserves the bundled ``assets.base``."""
+    from nexus_uav._src.config.catalog import _DEFAULT_CATALOG, CatalogSource, load_sources
+
+    bundled = Catalog.from_yaml(_DEFAULT_CATALOG)
+    assert bundled.assets.base
+
+    pod_usd = tmp_path / "pod.usda"
+    pod_usd.write_text('#usda 1.0\nover "quad" {}\n', encoding="utf-8")
+
+    # 1) Project catalog with no `assets.base` preserves the bundled `assets.base`.
+    proj_no_base = tmp_path / "no_base.yaml"
+    proj_no_base.write_text("layers:\n  local_pod:\n    path: pod.usda\n", encoding="utf-8")
+    merged_keep = load_sources(
+        [
+            CatalogSource(kind="bundled", name="nexus", path=_DEFAULT_CATALOG),
+            CatalogSource(kind="project", name="project", path=proj_no_base),
+        ]
+    )
+    assert merged_keep.assets.base == bundled.assets.base
+    assert "local_pod" in merged_keep.layers
+
+    # 2) Project catalog setting an explicit `assets.base` still overrides the bundled value.
+    proj_with_base = tmp_path / "with_base.yaml"
+    proj_with_base.write_text('assets:\n  base: "https://example.invalid/custom-assets"\n', encoding="utf-8")
+    merged_override = load_sources(
+        [
+            CatalogSource(kind="bundled", name="nexus", path=_DEFAULT_CATALOG),
+            CatalogSource(kind="project", name="project", path=proj_with_base),
+        ]
+    )
+    assert merged_override.assets.base == "https://example.invalid/custom-assets"

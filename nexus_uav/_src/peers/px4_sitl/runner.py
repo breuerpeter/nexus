@@ -56,6 +56,7 @@ from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import LABEL, check_peer_attrs, containers, pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, run_container
+from nexus_uav._src.peers.instance import COUNT as _INSTANCE_COUNT
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.peers.xrce_agent import AGENT_PORT
 
@@ -464,6 +465,8 @@ class Px4Sitl(ContainerPeer):
         ptrace: bool | None = None,
         **run: Any,
     ) -> None:
+        if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT:
+            raise ValueError(f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {instance!r}")
         if not isinstance(airframe, str):
             raise ValueError(f"px4_sitl airframe must be a string, got {airframe!r}")
         if clean is not None and not isinstance(clean, bool):

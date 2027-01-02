@@ -15,6 +15,7 @@ import numbers
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import newton
@@ -668,7 +669,8 @@ def rollout_open_loop(
     vehicle_usd, resolved, cfg = resolve_scenario(launch, catalog=cat, cache_dir=resolved_cache)
     cfg["physics"]["contacts"] = bool(contacts)
     cfg["physics"]["spawn"] = {"pos": [0.0, 0.0, 1.0]}
-    target_device = "cpu" if resolved.tested_config.runtime.device == "cpu" else "cuda:0"
+    ctx_device = "cpu" if resolved.tested_config.runtime.device == "cpu" else "cuda"
+    warp_device = "cpu" if ctx_device == "cpu" else "cuda:0"
     stage_data = read_stage(vehicle_usd.stage_source(), cache_dir=resolved_cache)
     vehicle_usd.stage = stage_data.stage
     vehicle_usd.stage_data = stage_data
@@ -725,7 +727,7 @@ def rollout_open_loop(
     engine: TickEngine | None = None
 
     try:
-        with wp.ScopedDevice(target_device):
+        with wp.ScopedDevice(warp_device):
             physics = NewtonPhysics(
                 vehicle_usd=vehicle_usd,
                 cfg=cfg,
@@ -742,10 +744,11 @@ def rollout_open_loop(
                 run_instance=0,
                 num_envs=num_envs,
                 dt=float(dt),
+                cache_dir=Path(resolved_cache) if resolved_cache is not None else None,
                 vehicle_file=resolved.vehicle_usd_path,
                 scene_file=resolved.scene_usd_path,
                 scene_start=resolved.tested_config.scene_start,
-                device=target_device,
+                device=ctx_device,
                 vehicle_metadata=resolved.raw_vehicle_metadata or resolved.tested_config.vehicle_metadata,
                 rotors=tuple(declared),
             )

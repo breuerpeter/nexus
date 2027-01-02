@@ -341,6 +341,12 @@ class Schema:
                 if prop_name in seen_names:
                     raise ValueError(f"{cls.__name__}: duplicate property {prop_name!r}")
                 kw = _keyword(prop_name)
+                if value.name is None and kw != field_name:
+                    raise ValueError(
+                        f"{cls.__name__}.{field_name}: implicit property {prop_name!r} maps back to "
+                        f"Python keyword {kw!r}, not {field_name!r}; rename the field so camelCase and "
+                        "snake_case round-trip, or pass an explicit name= matching the constructor parameter"
+                    )
                 if kw in seen_keywords:
                     raise ValueError(
                         f"{cls.__name__}: attributes {seen_keywords[kw]!r} and {prop_name!r} "

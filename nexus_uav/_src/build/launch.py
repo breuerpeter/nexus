@@ -2150,21 +2150,34 @@ def _serial_links(active_peers: list[PeerSpec]) -> tuple[list[SerialLink], dict[
                     f"({', '.join(_peer_label(c) for c in candidates)})"
                 )
             target_spec = candidates[0]
-            if (target_spec.prim, src_label) in taken:
+            link_desc = f"{src_label}.{line}"
+            out_slot = (spec.prim, line)
+            if out_slot in taken:
                 raise ValueError(
-                    f"peer {src_label!r}: serial line {line!r} and {taken[target_spec.prim, src_label]} both reach "
-                    f"{_peer_label(target_spec)!r} with label {src_label!r}; pass distinct `label=` values"
+                    f"peer {src_label!r}: serial line {line!r} collides with {taken[out_slot]} on "
+                    f"{src_label!r} with label {line!r}; pass distinct `label=` values"
                 )
-            taken[target_spec.prim, src_label] = f"{src_label}.{line}"
+            in_slot = (target_spec.prim, src_label)
+            if in_slot in taken:
+                raise ValueError(
+                    f"peer {src_label!r}: serial line {line!r} and {taken[in_slot]} both use "
+                    f"serial label {src_label!r} on {_peer_label(target_spec)!r}; pass distinct `label=` values"
+                )
+            taken[out_slot] = link_desc
+            taken[in_slot] = link_desc
             wanted.append((spec.prim, line, target_spec.prim, src_label))
 
     links: list[SerialLink] = []
     ends: dict[str, dict[str, str]] = {}
-    for src_key, line, target_key, src_label in wanted:
-        link = SerialLink(f"{src_label}.serial.{line}", link_name=line)
-        links.append(link)
-        ends.setdefault(src_key, {})[line] = link.ends[0]
-        ends.setdefault(target_key, {})[src_label] = link.ends[1]
+    try:
+        for src_key, line, target_key, src_label in wanted:
+            link = SerialLink(f"{src_label}.serial.{line}", link_name=line)
+            links.append(link)
+            ends.setdefault(src_key, {})[line] = link.ends[0]
+            ends.setdefault(target_key, {})[src_label] = link.ends[1]
+    except BaseException:
+        _stop_all(reversed(links))
+        raise
     return links, ends
 
 

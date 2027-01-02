@@ -88,6 +88,7 @@ _PX4_ACCEL_MAX = 16 * 9.80665 * 32767 / 32768
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
 _FLOAT32_MIN = -_FLOAT32_MAX
 _UINT8_MAX = 255
+_MAX_INSTANCE = 254  # instance + 1 is PX4's 1-byte MAVLink system identifier (1..255)
 _INT16_MIN = -32768
 _INT16_MAX = 32767
 _UINT16_MAX = 65535
@@ -303,8 +304,10 @@ class Px4MavlinkController(Component):
         inst_val = attrs.get("instance")
         if inst_val is None:
             return None
-        if isinstance(inst_val, bool) or not isinstance(inst_val, int) or inst_val < 0:
-            raise ValueError(f"Px4MavlinkController: instance must be a non-negative integer, got {inst_val!r}")
+        if isinstance(inst_val, bool) or not isinstance(inst_val, int) or not 0 <= inst_val <= _MAX_INSTANCE:
+            raise ValueError(
+                f"Px4MavlinkController: instance must be an integer in 0..{_MAX_INSTANCE}, got {inst_val!r}"
+            )
         return ("px4_sitl", inst_val)
 
     def bind(self, ctx) -> None:
@@ -314,7 +317,12 @@ class Px4MavlinkController(Component):
         self._reset_run_state()
         self._has_px4_peer = "px4_sitl" in getattr(ctx, "peers", ())
         if not self._explicit_instance:
-            self.instance = int(ctx.run_instance) if self._has_px4_peer else 0
+            bound_instance = int(ctx.run_instance) if self._has_px4_peer else 0
+            if not 0 <= bound_instance <= _MAX_INSTANCE:
+                raise ValueError(
+                    f"Px4MavlinkController: instance must be an integer in 0..{_MAX_INSTANCE}, got {bound_instance!r}"
+                )
+            self.instance = bound_instance
             self.port = HIL_PORT + self.instance
             self.target_system = self.instance + 1
             if not self._explicit_battery_port:
@@ -407,8 +415,12 @@ class Px4MavlinkController(Component):
             esc_connection_type: MAVLink ``ESC_CONNECTION_TYPE`` byte sent in ``ESC_INFO`` when
                 a vehicle wires ESC telemetry signals (default ``4``, Controller Area Network (CAN)).
         """
-        if instance is not None and (isinstance(instance, bool) or not isinstance(instance, int)):
-            raise ValueError(f"Px4MavlinkController: instance must be an integer, got {instance!r}")
+        if instance is not None and (
+            isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance <= _MAX_INSTANCE
+        ):
+            raise ValueError(
+                f"Px4MavlinkController: instance must be an integer in 0..{_MAX_INSTANCE}, got {instance!r}"
+            )
         self._explicit_instance = instance is not None
         resolved_instance = 0 if instance is None else int(instance)
         self._explicit_battery_port = battery_port is not None

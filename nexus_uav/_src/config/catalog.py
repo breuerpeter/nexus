@@ -256,6 +256,12 @@ def _expand_layer_item(
     if isinstance(item, Mapping):
         item_dict = _clone_owned(item)
         if "usd" in item_dict and isinstance(item_dict["usd"], dict):
+            conflicts = sorted(k for k in _ASSET_REF_KEYS if k in item_dict)
+            if conflicts:
+                raise CatalogError(
+                    "layer entry cannot combine nested 'usd' with flat asset field(s): "
+                    + ", ".join(repr(k) for k in conflicts)
+                )
             expanded_usd = _complete_ref(item_dict["usd"], "usd/layers", base, "layer", base_dir, local_paths)
             merged = {k: v for k, v in item_dict.items() if k != "usd"}
             merged.update(expanded_usd)
@@ -1252,7 +1258,7 @@ def load_sources(sources: list[CatalogSource]) -> Catalog:
                 owners[(kind, name)] = source
         pin_sources = {**pin_sources, **own_pin_sources}
         catalog = Catalog(
-            assets=own.assets if source.kind == "project" else catalog.assets,
+            assets=own.assets if (source.kind == "project" and own.assets.base) else catalog.assets,
             vehicles={**catalog.vehicles, **own.vehicles},
             layers={**catalog.layers, **own.layers},
             scenes={**catalog.scenes, **own.scenes},

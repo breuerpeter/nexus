@@ -157,6 +157,18 @@ def _github_host(api_base: str) -> tuple[str, str]:
     return scheme, host
 
 
+def _validate_github_token(token: str, *, url: str) -> str:
+    """Reject whitespace, control, or non-printable characters in a GitHub token without echoing it."""
+    if not token or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token):
+        raise AssetError(f"fetching {url} failed: GitHub token contains invalid whitespace or control characters")
+    return token
+
+
+def _redact_token(message: str, token: str) -> str:
+    """Scrub a GitHub token out of an exception message before surfacing it."""
+    return message.replace(token, "[redacted]") if token and token in message else message
+
+
 def _resolve_github_token(
     url: str,
     auth_provider: Callable[[], Any] | None = None,
@@ -174,10 +186,10 @@ def _resolve_github_token(
         if provided is not None:
             if isinstance(provided, Mapping):
                 token_val = provided.get("token")
-                if isinstance(token_val, str) and token_val.strip():
-                    return token_val.strip()
-            elif isinstance(provided, str) and provided.strip():
-                return provided.strip()
+                if isinstance(token_val, str) and token_val:
+                    return _validate_github_token(token_val, url=url)
+            elif isinstance(provided, str) and provided:
+                return _validate_github_token(provided, url=url)
             cb_name = getattr(auth_provider, "__qualname__", repr(auth_provider))
             raise AssetError(
                 f"fetching {url}: plugin github auth callback {cb_name} returned an unusable value "
@@ -186,9 +198,9 @@ def _resolve_github_token(
             )
 
     for env_var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
-        value = os.environ.get(env_var, "").strip()
+        value = os.environ.get(env_var)
         if value:
-            return value
+            return _validate_github_token(value, url=url)
 
     effective_api = (
         api_base if api_base is not None else os.environ.get("NEXUS_GITHUB_API_URL", "https://api.github.com")
@@ -204,9 +216,9 @@ def _resolve_github_token(
             check=False,
         )
         if proc.returncode == 0:
-            lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-            if lines:
-                return lines[0]
+            raw_out = proc.stdout.removesuffix("\r\n").removesuffix("\n")
+            if raw_out:
+                return _validate_github_token(raw_out, url=url)
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         pass
 
@@ -224,9 +236,9 @@ def _resolve_github_token(
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
                 if line.startswith("password="):
-                    password = line.partition("=")[2].strip()
+                    password = line.partition("=")[2]
                     if password:
-                        return password
+                        return _validate_github_token(password, url=url)
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         pass
 
@@ -257,21 +269,21 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
     """Download a private GitHub Release asset via the GitHub Releases API."""
     owner, repo, tag, filename = _parse_github_url(url)
     api_base = os.environ.get("NEXUS_GITHUB_API_URL", "https://api.github.com").rstrip("/")
-    token = _resolve_github_token(url, auth_provider, api_base=api_base)
+    token = _validate_github_token(_resolve_github_token(url, auth_provider, api_base=api_base), url=url)
     quoted_tag = urllib.parse.quote(tag, safe="/")
     release_url = f"{api_base}/repos/{owner}/{repo}/releases/tags/{quoted_tag}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(), _NoAuthRedirectHandler())
 
-    meta_req = urllib.request.Request(
-        release_url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "nexus-uav",
-        },
-    )
     try:
+        meta_req = urllib.request.Request(
+            release_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "nexus-uav",
+            },
+        )
         with opener.open(meta_req, timeout=timeout) as resp:
             release = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -286,6 +298,8 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
                 "(HTTP 404; verify repository, tag, and token access)"
             ) from exc
         raise AssetError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
+    except ValueError:
+        raise AssetError(f"fetching {url} failed: invalid request URL or header value") from None
     except (
         urllib.error.URLError,
         http.client.HTTPException,
@@ -293,7 +307,7 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
         UnicodeDecodeError,
         OSError,
     ) as exc:
-        raise AssetError(f"fetching {url} failed: {exc}") from exc
+        raise AssetError(f"fetching {url} failed: {_redact_token(str(exc), token)}") from exc
 
     assets = release.get("assets") if isinstance(release, dict) else None
     if not isinstance(assets, list):
@@ -307,16 +321,16 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
             f"(available assets: {listed})"
         )
 
-    download_req = urllib.request.Request(
-        asset["url"],
-        headers={
-            "Accept": "application/octet-stream",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "nexus-uav",
-        },
-    )
     try:
+        download_req = urllib.request.Request(
+            asset["url"],
+            headers={
+                "Accept": "application/octet-stream",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "nexus-uav",
+            },
+        )
         with opener.open(download_req, timeout=timeout) as resp, open(dst, "wb") as out:
             shutil.copyfileobj(resp, out)
     except urllib.error.HTTPError as exc:
@@ -327,8 +341,10 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
         if exc.code == 404:
             raise AssetError(f"fetching {url} failed: release asset {filename!r} returned HTTP 404") from exc
         raise AssetError(f"fetching {url} failed: asset download returned HTTP {exc.code}") from exc
+    except ValueError:
+        raise AssetError(f"fetching {url} failed: invalid request URL or header value") from None
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-        raise AssetError(f"fetching {url} failed: {exc}") from exc
+        raise AssetError(f"fetching {url} failed: {_redact_token(str(exc), token)}") from exc
 
 
 def _download_s3(url: str, dst: Path, timeout: float, credentials: Callable[[], dict[str, str]] | None) -> None:
