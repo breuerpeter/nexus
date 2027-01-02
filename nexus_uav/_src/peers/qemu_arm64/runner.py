@@ -28,7 +28,9 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
+import sys
 import tarfile
 import time
 from collections.abc import Callable, Mapping
@@ -377,7 +379,15 @@ def _image_files(folder: Path, source: str) -> tuple[Path, Path, Path | None]:
     if len(rootfs_by_target) > 1:
         names = ", ".join(sorted(target.name for target in rootfs_by_target))
         raise ValueError(
-            f"{source}: {folder} holds multiple distinct .ext4 rootfs images ({names}); "
+            f"{source}: {folder} holds ambiguous .ext4 rootfs images ({names}); "
+            "pass a directory with a single rootfs image"
+        )
+    zst_by_target = _dedupe_by_target(sorted(p for p in folder.glob("*.ext4.zst") if p.is_file()))
+    unmatched_zst = [target for target in zst_by_target if target.with_suffix("") not in rootfs_by_target]
+    if unmatched_zst:
+        names = ", ".join(sorted([*(t.name for t in rootfs_by_target), *(t.name for t in unmatched_zst)]))
+        raise ValueError(
+            f"{source}: {folder} holds ambiguous .ext4 and .ext4.zst rootfs candidates ({names}); "
             "pass a directory with a single rootfs image"
         )
     (rootfs_target, rootfs_entries) = next(iter(rootfs_by_target.items()))
@@ -593,6 +603,66 @@ _SSH_PROBE_MAX_BYTES = 4096
 _SSH_PROBE_TIMEOUT = 2.0
 
 
+def _pid_owns_tcp_listener(pid: int, host: str, port: int) -> bool | None:
+    """Return whether ``pid`` (or a direct child) owns a TCP listening socket on ``host:port`` on Linux.
+
+    Returns ``None`` on platforms or environments where ``/proc/net/tcp`` or ``/proc/<pid>/fd`` isn't readable.
+    """
+    if sys.platform != "linux":
+        return None
+    proc_tcp = Path("/proc/net/tcp")
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        tcp_lines = proc_tcp.read_text(encoding="ascii").splitlines()[1:]
+        if not fd_dir.is_dir():
+            return False
+    except OSError:
+        return None
+
+    target_port_hex = f"{port:04X}"
+    if host in ("", "0.0.0.0", "*"):
+        allowed_hosts: set[str] | None = None
+    else:
+        host_hex = f"{struct.unpack('=I', socket.inet_aton(host))[0]:08X}"
+        allowed_hosts = {host_hex, "00000000"}
+
+    listener_inodes: set[str] = set()
+    for line in tcp_lines:
+        cols = line.split()
+        if len(cols) < 10 or cols[3] != "0A":
+            continue
+        addr_hex, _, port_hex = cols[1].partition(":")
+        if port_hex != target_port_hex:
+            continue
+        if allowed_hosts is not None and addr_hex not in allowed_hosts:
+            continue
+        listener_inodes.add(cols[9])
+    if not listener_inodes:
+        return False
+
+    candidate_pids: list[int] = [pid]
+    task_dir = Path(f"/proc/{pid}/task")
+    with contextlib.suppress(OSError):
+        for tid_dir in task_dir.iterdir():
+            with contextlib.suppress(OSError):
+                for tok in (tid_dir / "children").read_text(encoding="ascii").split():
+                    if tok.isdigit():
+                        candidate_pids.append(int(tok))
+
+    for check_pid in candidate_pids:
+        p_fd_dir = Path(f"/proc/{check_pid}/fd")
+        try:
+            entries = os.listdir(p_fd_dir)
+        except OSError:
+            continue
+        for entry in entries:
+            with contextlib.suppress(OSError):
+                link = os.readlink(p_fd_dir / entry)
+                if link.startswith("socket:[") and link.endswith("]") and link[8:-1] in listener_inodes:
+                    return True
+    return False
+
+
 def _sshd_answers(port: int, *, host: str = "127.0.0.1") -> bool:
     """Return whether a TCP listener on ``host:port`` answers with an SSH identification line."""
     connect_host = "127.0.0.1" if host in ("", "0.0.0.0", "*") else host
@@ -651,14 +721,62 @@ def _expand(zst: Path) -> Path:
     return out
 
 
-def _flatten_single_wrapper_dir(staging: Path) -> Path:
-    """Unwrap a single top-level directory inside an extracted tar archive when ``Image`` sits one level down."""
-    if (staging / "Image").is_file():
-        return staging
-    entries = list(staging.iterdir())
-    if len(entries) == 1 and entries[0].is_dir() and (entries[0] / "Image").is_file():
-        return entries[0]
-    return staging
+def _deploy_dir(root: Path) -> Path:
+    """Return ``root`` or its single top-level extracted wrapper subdirectory holding ``Image``."""
+    if (root / "Image").is_file():
+        return root
+    if root.is_dir():
+        entries = sorted(root.iterdir())
+        if len(entries) == 1 and entries[0].is_dir() and (entries[0] / "Image").is_file():
+            return entries[0]
+    return root
+
+
+def _check_contained_symlinks(root: Path, source: str) -> None:
+    """Verify every symlink inside extracted archive directory ``root`` resolves strictly within ``root``."""
+    resolved_root = root.resolve()
+    for current_root, dirnames, filenames in os.walk(root):
+        base = Path(current_root)
+        for entry_name in (*dirnames, *filenames):
+            candidate = base / entry_name
+            if not candidate.is_symlink():
+                continue
+            resolved = candidate.resolve()
+            try:
+                resolved.relative_to(resolved_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{source}: extracted archive symlink {candidate.relative_to(root)} escapes cache root"
+                ) from exc
+
+
+def _prepare_archive_rootfs(content: Path, source: str, *, fresh_extract: bool) -> None:
+    """Check raw ``.ext4`` and compressed ``.ext4.zst`` candidates together and expand a sole ``.ext4.zst``."""
+    raw_by_target = _dedupe_by_target(sorted(p for p in content.glob("*.ext4") if p.is_file()))
+    zst_by_target = _dedupe_by_target(sorted(p for p in content.glob("*.ext4.zst") if p.is_file()))
+    if fresh_extract:
+        if raw_by_target and zst_by_target:
+            names = ", ".join(sorted([*(t.name for t in raw_by_target), *(t.name for t in zst_by_target)]))
+            raise ValueError(
+                f"{source}: archive holds both raw .ext4 and compressed .ext4.zst rootfs candidates ({names}); "
+                "package a single rootfs image"
+            )
+        if len(zst_by_target) > 1:
+            names = ", ".join(sorted(t.name for t in zst_by_target))
+            raise ValueError(f"{source}: archive holds ambiguous .ext4.zst rootfs images ({names})")
+        if zst_by_target:
+            _expand(next(iter(zst_by_target)))
+        return
+    unmatched_zst = [target for target in zst_by_target if target.with_suffix("") not in raw_by_target]
+    if raw_by_target and unmatched_zst:
+        names = ", ".join(sorted([*(t.name for t in raw_by_target), *(t.name for t in unmatched_zst)]))
+        raise ValueError(f"{source}: {content} holds ambiguous .ext4 and .ext4.zst rootfs candidates ({names})")
+    if not raw_by_target:
+        if len(zst_by_target) > 1:
+            names = ", ".join(sorted(t.name for t in zst_by_target))
+            raise ValueError(f"{source}: {content} holds ambiguous .ext4.zst rootfs images ({names})")
+        if zst_by_target:
+            _expand(next(iter(zst_by_target)))
 
 
 def _fetch_archive(
@@ -726,7 +844,8 @@ def image(
 
     with open(root / f"{sha}.lock", "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if not (folder / "Image").is_file():
+        deploy = _deploy_dir(folder)
+        if not (deploy / "Image").is_file():
             effective_auth = auth if auth is not None else _resolve_plugin_auth(checked.source, urlparse(url).scheme)
             downloads_root = root / "_downloads"
             logger.info(f"fetching the {NAME} image {sanitize_url(url)} -> {folder} (once per pin) ...")
@@ -737,21 +856,10 @@ def image(
             try:
                 with tarfile.open(tar_path) as archive:
                     archive.extractall(staging, filter="data")
-                content = _flatten_single_wrapper_dir(staging)
-                if not any(p.is_file() for p in content.glob("*.ext4")):
-                    zst_by_target = _dedupe_by_target(sorted(p for p in content.glob("*.ext4.zst") if p.is_file()))
-                    if len(zst_by_target) > 1:
-                        names = ", ".join(sorted(target.name for target in zst_by_target))
-                        raise ValueError(
-                            f"{checked.source}: archive holds multiple distinct .ext4.zst rootfs images ({names})"
-                        )
-                    if zst_by_target:
-                        _expand(next(iter(zst_by_target.values()))[0])
+                _check_contained_symlinks(staging, checked.source)
+                content = _deploy_dir(staging)
+                _prepare_archive_rootfs(content, checked.source, fresh_extract=True)
                 _image_files(content, checked.source)
-                if content is not staging:
-                    for item in list(content.iterdir()):
-                        os.replace(item, staging / item.name)
-                    content.rmdir()
                 if folder.exists():
                     shutil.rmtree(folder)
                 os.replace(staging, folder)
@@ -768,16 +876,11 @@ def image(
                     shutil.rmtree(downloads_root / sha, ignore_errors=True)
                     with contextlib.suppress(OSError):
                         downloads_root.rmdir()
-        elif not any(p.is_file() for p in folder.glob("*.ext4")):
-            zst_by_target = _dedupe_by_target(sorted(p for p in folder.glob("*.ext4.zst") if p.is_file()))
-            if len(zst_by_target) > 1:
-                names = ", ".join(sorted(target.name for target in zst_by_target))
-                raise ValueError(
-                    f"{checked.source}: {folder} holds multiple distinct .ext4.zst rootfs images ({names})"
-                )
-            if zst_by_target:
-                _expand(next(iter(zst_by_target.values()))[0])
-    return _image_files(folder, checked.source)
+        else:
+            _check_contained_symlinks(folder, checked.source)
+            _prepare_archive_rootfs(deploy, checked.source, fresh_extract=False)
+        _check_contained_symlinks(folder, checked.source)
+        return _image_files(_deploy_dir(folder), checked.source)
 
 
 def prepare(
@@ -851,6 +954,29 @@ class QemuArm64Peer(ProcessPeer):
     )
     preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"serial", "auth", "image", "cache"})
     instance_free = _InstanceFreeDescriptor()
+
+    @classmethod
+    def check_launch_trust(cls, pin: PeerPin | None, attrs: Mapping[str, Any] | None = None) -> None:
+        """Refuse untrusted project pins and untrusted project presets binding non-loopback host forwards."""
+        super().check_launch_trust(pin, attrs)
+        if not attrs or attrs.get("_preset_origin_kind") != "project" or pins.project_pins_trusted():
+            return
+        raw_forwards = attrs.get("forwards")
+        if raw_forwards is None:
+            return
+        try:
+            resolved = parse_forwards(raw_forwards, ssh_port=attrs.get("ssh_port", SSH_PORT))
+        except (TypeError, ValueError):
+            return
+        non_loopback = sorted(
+            f"{name} ({fwd.host}:{fwd.host_port})" for name, fwd in resolved.items() if fwd.host != "127.0.0.1"
+        )
+        if non_loopback:
+            exposed = ", ".join(non_loopback)
+            raise RunError(
+                f"refusing to expose non-loopback {NAME} forward(s) {exposed} from an untrusted project preset: "
+                f"set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly for trusted projects"
+            )
 
     @classmethod
     def instance_free_for(cls, attrs: Mapping[str, Any]) -> Callable[[int], bool]:
@@ -1068,6 +1194,15 @@ class QemuArm64Peer(ProcessPeer):
             return {}
         return {f"{NAME}_console": str(self.log_path)}
 
+    def _check_ports_free(self) -> None:
+        for link_name, fwd in self._forwards.items():
+            host_port = _check_instance_port(fwd.host_port, self.instance, label=f"forward {link_name!r} host_port")
+            if not port_free(fwd.host, host_port):
+                raise RunError(
+                    f"{NAME} forward {link_name!r} port {fwd.host}:{host_port} is already in use; "
+                    "free the port or choose another instance"
+                )
+
     def command(self) -> list[str]:
         """Resolve the configured guest image and build the ``qemu-system-aarch64`` argument vector."""
         self.check_launch_trust(self.pin)
@@ -1079,15 +1214,25 @@ class QemuArm64Peer(ProcessPeer):
         kernel, rootfs, conf = image(self.pin, cache=self._cache_override, auth=self._auth)
         logger.info(f"booting {NAME} guest from {kernel.parent} (instance {self.instance}) -> {self.log_path}")
         argv = command(kernel, rootfs, knobs(conf), self.serial_end, self.instance, port_forwards=self._forwards)
+        if self._starting:
+            self._check_ports_free()
         self._emulator = argv[0]
         return argv
 
     def ready(self) -> bool:
         """Return whether the guest SSH daemon answers on the forwarded SSH port (or ``True`` when config omits SSH)."""
+        proc = self._proc
+        if proc is not None and proc.poll() is not None:
+            return False
         ssh = self._forwards.get("ssh")
         if ssh is None:
             return True
-        return _sshd_answers(ssh.host_port + self.instance, host=ssh.host)
+        ssh_port = ssh.host_port + self.instance
+        if proc is not None and _pid_owns_tcp_listener(proc.pid, ssh.host, ssh_port) is False:
+            return False
+        if not _sshd_answers(ssh_port, host=ssh.host):
+            return False
+        return proc is None or proc.poll() is None
 
     def start(self) -> None:
         """Resolve the image, boot the ARM64 guest, and wait until its SSH daemon answers.
@@ -1099,13 +1244,7 @@ class QemuArm64Peer(ProcessPeer):
             RuntimeError: Fetching, hash verification, extraction, or ``zstd`` decompression failed.
         """
         self.check_launch_trust(self.pin)
-        for link_name, fwd in self._forwards.items():
-            host_port = _check_instance_port(fwd.host_port, self.instance, label=f"forward {link_name!r} host_port")
-            if not port_free(fwd.host, host_port):
-                raise RunError(
-                    f"{NAME} forward {link_name!r} port {fwd.host}:{host_port} is already in use; "
-                    "free the port or choose another instance"
-                )
+        self._check_ports_free()
         try:
             super().start()
         except FileNotFoundError as exc:

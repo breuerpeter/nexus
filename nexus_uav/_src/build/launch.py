@@ -861,6 +861,8 @@ def build_from_launch(
                     inst_backend = getattr(spec.instance, "_raw_backend", None)
                     if inst_backend is not None:
                         trust_attrs["backend"] = inst_backend
+                if spec.prim in preset_peer_keys and resolved.preset_origin_kind is not None:
+                    trust_attrs["_preset_origin_kind"] = resolved.preset_origin_kind
                 check_trust(pin_for_spec, trust_attrs)
 
         # Coordinate explicit component-to-peer instance requirements before claiming locks
@@ -1543,7 +1545,10 @@ def _run_required(
         catalog_peer_keys |= meta_keys
         _check_untrusted_project_pin_credentials(enriched_spec, checked)
         if callable(check_trust := getattr(cls, "check_launch_trust", None)):
-            check_trust(checked, enriched_spec.kwargs)
+            trust_attrs = dict(enriched_spec.kwargs)
+            if spec_key in preset_kwarg_keys and preset_origin_kind is not None:
+                trust_attrs["_preset_origin_kind"] = preset_origin_kind
+            check_trust(checked, trust_attrs)
         resolved_pins[cls] = checked
         req_specs_by_cls[cls] = enriched_spec
 

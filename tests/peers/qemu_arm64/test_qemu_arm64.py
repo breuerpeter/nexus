@@ -375,7 +375,7 @@ def test_image_resolves_local_deploy_dir_and_remote_tar_via_shared_fetch_artifac
     first = image(pin, auth=sentinel_auth)
     second = prepare(pin, auth=sentinel_auth)
 
-    expected_dir = custom_cache / "qemu_arm64" / sha
+    expected_dir = custom_cache / "qemu_arm64" / sha / "deploy-bundle"
     assert (
         first
         == second
@@ -487,7 +487,9 @@ def test_qemu_peer_process_lifecycle_ssh_probe_missing_binary_and_early_exit(tmp
     empty_bin.mkdir()
     monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.setattr(runner, "command", lambda *a, **kw: ["qemu-system-aarch64", "-version"])
-    missing_peer = QemuArm64Peer(image=folder, instance=0, log_dir=tmp_path / "run_missing", autopilot=None)
+    missing_peer = QemuArm64Peer(
+        image=folder, instance=0, log_dir=tmp_path / "run_missing", autopilot=None, ssh_port=None
+    )
     with pytest.raises(nx.RunError, match=r"apt install qemu-system-arm"):
         missing_peer.start()
 
@@ -715,7 +717,7 @@ def test_cli_and_run_preset_configure_qemu_peer_without_usd_schema(tmp_path, mon
                                 "ref": str(folder),
                                 "kwargs": {
                                     "autopilot": "px4_sitl",
-                                    "forwards": {"gcs": {"host_port": 5790, "guest_port": 5790, "host": "0.0.0.0"}},
+                                    "forwards": {"gcs": {"host_port": 5790, "guest_port": 5790, "host": "127.0.0.1"}},
                                 },
                             },
                         },
@@ -2259,7 +2261,7 @@ def test_image_files_deduplicates_symlinks_and_rejects_ambiguous_rootfs_or_misma
     (dup_dir / "Image").write_bytes(b"kernel")
     (dup_dir / "a-image.ext4").write_bytes(b"a")
     (dup_dir / "b-image.ext4").write_bytes(b"b")
-    with pytest.raises(ValueError, match=r"multiple distinct \.ext4.*a-image\.ext4.*b-image\.ext4"):
+    with pytest.raises(ValueError, match=r"ambiguous \.ext4.*a-image\.ext4.*b-image\.ext4"):
         image(dup_dir)
 
     # (c) Mismatched a-image.ext4 + b-image.qemuboot.conf isn't silently paired, and two unmatched confs fail loudly.
@@ -2287,7 +2289,7 @@ def test_image_files_deduplicates_symlinks_and_rejects_ambiguous_rootfs_or_misma
         for fn in ("Image", "a.ext4.zst", "b.ext4.zst"):
             archive.add(zst_src / fn, arcname=fn)
     bad_sha = hashlib.sha256(bad_tar.read_bytes()).hexdigest()
-    with pytest.raises(ValueError, match=r"multiple distinct \.ext4\.zst"):
+    with pytest.raises(ValueError, match=r"ambiguous \.ext4\.zst"):
         image(PeerPin(ref=f"{bad_tar.as_uri()}@{bad_sha}", source="test"), cache=tmp_path / "zst_cache")
 
 
@@ -2660,3 +2662,261 @@ def test_catalog_pin_replacement_warning_redacts_presigned_urls(tmp_path, caplog
     assert secret_a not in caplog.text
     assert secret_b not in caplog.text
     assert "X-Amz-Signature" not in caplog.text
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_untrusted_project_preset_refuses_non_loopback_forwards_even_with_env_ref(tmp_path, monkeypatch):
+    """Untrusted project presets can't expose non-loopback forwards even when the operator supplies ``NEXUS_QEMU_ARM64_REF``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
+
+    trusted_dir = _image_dir(tmp_path, name="trusted_env_deploy")
+    monkeypatch.setenv("NEXUS_QEMU_ARM64_REF", str(trusted_dir))
+    veh = sv.vehicle(tmp_path)
+
+    started: list[dict[str, PortForward]] = []
+
+    class _NoStartQemu(QemuArm64Peer):
+        def start(self) -> None:
+            self.check_launch_trust(self.pin)
+            started.append(self.port_forwards)
+            self._fake_up = True
+
+        def alive(self) -> bool:
+            return getattr(self, "_fake_up", False)
+
+        def stop(self) -> None:
+            self._fake_up = False
+
+    ssh_port = _free_loopback_port()
+    cat_path = tmp_path / "untrusted_fwd.catalog.yaml"
+    cat_path.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"v": {"usd": {"path": str(veh)}}},
+                "scenes": {"s": {"usd": {"path": sv.SCENE}}},
+                "presets": {
+                    "exposed_ssh": {
+                        "controllers": [{"name": "standin_ctrl"}],
+                        "peers": {
+                            "qemu_arm64": {
+                                "kwargs": {
+                                    "autopilot": None,
+                                    "forwards": {"ssh": [ssh_port, 22, "0.0.0.0"]},
+                                }
+                            }
+                        },
+                        "runtime": {"device": "cpu", "rtf": 1.0},
+                    },
+                    "loopback_only": {
+                        "controllers": [{"name": "standin_ctrl"}],
+                        "peers": {
+                            "qemu_arm64": {
+                                "kwargs": {
+                                    "autopilot": None,
+                                    "forwards": {"ssh": [ssh_port, 22, "127.0.0.1"]},
+                                }
+                            }
+                        },
+                        "runtime": {"device": "cpu", "rtf": 1.0},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = sv.components(standin_ctrl=sv.Controller, qemu_arm64=_NoStartQemu)
+
+    # 1. Without NEXUS_TRUST_PROJECT_PINS=1, the untrusted project preset binding 0.0.0.0 fails before run_dir creation.
+    refused_dir = tmp_path / "run_exposed_refused"
+    with pytest.raises(nx.RunError, match=r"non-loopback.*0\.0\.0\.0.*NEXUS_TRUST_PROJECT_PINS=1"):
+        with nx.Sim(
+            "v",
+            scene="s",
+            catalog=str(cat_path),
+            preset="exposed_ssh",
+            registry=reg,
+            run_dir=refused_dir,
+        ):
+            pass
+    assert not refused_dir.exists()
+    assert started == []
+
+    # 2. Loopback-only forwards from the same project preset succeed when the operator supplies NEXUS_QEMU_ARM64_REF.
+    with nx.Sim(
+        "v",
+        scene="s",
+        catalog=str(cat_path),
+        preset="loopback_only",
+        registry=reg,
+        run_dir=tmp_path / "run_loopback_ok",
+    ) as sim_loop:
+        sim_loop.start()
+    assert len(started) == 1 and started[0]["ssh"].host == "127.0.0.1"
+
+    # 3. With NEXUS_TRUST_PROJECT_PINS=1, the non-loopback preset is explicitly allowed.
+    started.clear()
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
+    with nx.Sim(
+        "v",
+        scene="s",
+        catalog=str(cat_path),
+        preset="exposed_ssh",
+        registry=reg,
+        run_dir=tmp_path / "run_exposed_trusted",
+    ) as sim_trusted:
+        sim_trusted.start()
+    assert len(started) == 1 and started[0]["ssh"].host == "0.0.0.0"
+
+
+def test_archive_and_local_dir_reject_mixed_raw_ext4_and_zst_rootfs_candidates(tmp_path):
+    """Archives and local directories holding both a raw ``.ext4`` and a distinct ``.ext4.zst`` fail loudly."""
+    import io
+
+    # 1. Archive with Image + guest.rootfs.ext4.zst + data.ext4 fails loudly without publishing cache.
+    bad_tar = tmp_path / "mixed_rootfs.tar"
+    with tarfile.open(bad_tar, "w") as archive:
+        for fname, payload in (
+            ("Image", b"kernel"),
+            ("guest.rootfs.ext4.zst", b"compressed-rootfs"),
+            ("data.ext4", b"data-partition"),
+        ):
+            info = tarfile.TarInfo(fname)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    sha = hashlib.sha256(bad_tar.read_bytes()).hexdigest()
+    mixed_cache = tmp_path / "mixed_cache"
+    with pytest.raises(ValueError, match=r"data\.ext4.*guest\.rootfs\.ext4\.zst"):
+        image(PeerPin(ref=f"{bad_tar.as_uri()}@{sha}", source="test"), cache=mixed_cache)
+    assert not (mixed_cache / sha).exists()
+
+    # 2. Local directory with Image + data.ext4 + guest.rootfs.ext4.zst also fails loudly instead of picking data.ext4.
+    local_mixed = tmp_path / "local_mixed"
+    local_mixed.mkdir()
+    (local_mixed / "Image").write_bytes(b"kernel")
+    (local_mixed / "data.ext4").write_bytes(b"data-partition")
+    (local_mixed / "guest.rootfs.ext4.zst").write_bytes(b"compressed-rootfs")
+    with pytest.raises(ValueError, match=r"data\.ext4.*guest\.rootfs\.ext4\.zst"):
+        image(local_mixed)
+
+
+def test_wrapped_archive_preserves_relative_symlinks_inside_digest_root(tmp_path):
+    """Preserving a single top-level archive wrapper keeps relative symlinks resolving inside the digest folder."""
+    import io
+
+    tar_path = tmp_path / "wrapped_symlink.tar"
+    with tarfile.open(tar_path, "w") as archive:
+        img_info = tarfile.TarInfo("deploy/Image-6.6")
+        img_payload = b"arm64-kernel-6.6"
+        img_info.size = len(img_payload)
+        archive.addfile(img_info, io.BytesIO(img_payload))
+
+        link_info = tarfile.TarInfo("deploy/Image")
+        link_info.type = tarfile.SYMTYPE
+        link_info.linkname = "../deploy/Image-6.6"
+        archive.addfile(link_info)
+
+        rootfs_info = tarfile.TarInfo("deploy/rootfs.ext4")
+        rootfs_payload = b"arm64-rootfs"
+        rootfs_info.size = len(rootfs_payload)
+        archive.addfile(rootfs_info, io.BytesIO(rootfs_payload))
+
+    sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+    cache_root_dir = tmp_path / "symlink_cache"
+    pin = PeerPin(ref=f"{tar_path.as_uri()}@{sha}", source="test")
+
+    first = image(pin, cache=cache_root_dir)
+    second = image(pin, cache=cache_root_dir)
+    assert first == second
+    kernel, rootfs, conf = first
+    digest_root = (cache_root_dir / sha).resolve()
+    assert kernel.is_symlink()
+    assert kernel.resolve().relative_to(digest_root) == Path("deploy/Image-6.6")
+    assert kernel.read_bytes() == img_payload
+    assert rootfs.read_bytes() == rootfs_payload
+    assert conf is None
+
+
+def test_start_rechecks_ports_after_image_prepare_and_ignores_foreign_ssh_listener(tmp_path, monkeypatch):
+    """``start()`` rechecks ports right after image fetch and ``ready()`` ignores foreign SSH listeners on Linux."""
+    tar_path, sha = _build_tar(tmp_path)
+    ssh_port = _free_loopback_port()
+
+    foreign_server: socket.socket | None = None
+    stop_srv = threading.Event()
+    srv_thread: threading.Thread | None = None
+
+    def _start_foreign_ssh(port: int) -> None:
+        nonlocal foreign_server, srv_thread
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(4)
+        foreign_server = srv
+
+        def _serve() -> None:
+            srv.settimeout(0.1)
+            while not stop_srv.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.sendall(b"SSH-2.0-ForeignServer\r\n")
+
+        srv_thread = threading.Thread(target=_serve, daemon=True)
+        srv_thread.start()
+
+    # 1. A foreign SSH server grabs ssh_port DURING image fetch; start() rechecks after image() and fails before Popen.
+    spawned = False
+
+    def _fake_fetch_then_occupy(url: str, digest: str, **_kw) -> Path:
+        del url, digest
+        _start_foreign_ssh(ssh_port)
+        return tar_path
+
+    def _fail_popen(*_a, **_kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("QEMU must not spawn after port becomes occupied during image preparation")
+
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(runner, "fetch_artifact", _fake_fetch_then_occupy)
+    monkeypatch.setattr(subprocess, "Popen", _fail_popen)
+
+    peer = QemuArm64Peer(
+        image=f"https://cdn.example.com/guest.tar@{sha}",
+        log_dir=tmp_path / "post_fetch_busy",
+        autopilot=None,
+        ssh_port=ssh_port,
+        cache=tmp_path / "post_fetch_cache",
+    )
+    try:
+        with pytest.raises(nx.RunError, match=rf"127\.0\.0\.1:{ssh_port}.*already in use"):
+            peer.start()
+        assert spawned is False
+        assert not peer.alive()
+
+        # 2. On Linux, ready() also refuses to accept a foreign SSH listener that isn't owned by the spawned child.
+        if sys.platform == "linux":
+            folder = _image_dir(tmp_path, name="foreign_owner_deploy")
+            child = real_popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            try:
+                peer2 = QemuArm64Peer(
+                    image=folder, log_dir=tmp_path / "foreign_owner_logs", autopilot=None, ssh_port=ssh_port
+                )
+                peer2._proc = child
+                assert runner._sshd_answers(ssh_port, host="127.0.0.1") is True
+                assert peer2.ready() is False
+            finally:
+                child.terminate()
+                child.wait(timeout=5.0)
+    finally:
+        stop_srv.set()
+        if foreign_server is not None:
+            foreign_server.close()
+        if srv_thread is not None:
+            srv_thread.join(timeout=2.0)
