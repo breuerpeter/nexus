@@ -75,9 +75,24 @@ class PidController(Component):
     ):
         self.gains = np.asarray(gains, dtype=np.float32)
         self._init_goal_w = np.array(goal_w, dtype=np.float64)
-        self._init_thrust_to_weight = None if thrust_to_weight is None else float(thrust_to_weight)
         self._init_mixer = mixer
         self._init_weight = float(weight)
+        if self._init_weight < 0.0:
+            raise ValueError(f"PidController weight must be non-negative, got {self._init_weight!r}")
+        if mixer is not None:
+            if self._init_weight <= 0.0:
+                raise ValueError(
+                    "PidController requires a positive weight when an explicit mixer is supplied; "
+                    "pass weight=mass * 9.81 or omit mixer to bind both from USD"
+                )
+            resolved_t2w = (
+                float(thrust_to_weight)
+                if thrust_to_weight is not None
+                else float(mixer.thrust_to_weight(self._init_weight / 9.81))
+            )
+            self._init_thrust_to_weight: float | None = resolved_t2w
+        else:
+            self._init_thrust_to_weight = None if thrust_to_weight is None else float(thrust_to_weight)
         # Owned goal on the host: obs_from_state and the exchange fallback read it.
         self.goal_w = self._init_goal_w.copy()
         # The goal the loop flies to: the setpoint a guidance writes, `goal_w` until one does. The

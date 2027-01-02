@@ -10,10 +10,21 @@ from yaml.constructor import ConstructorError
 
 MAX_YAML_DEPTH = 64
 MAX_YAML_EXPANDED_NODES = 20_000
+MAX_YAML_EXPANDED_BYTES = 16 * 1024 * 1024
 
 
 class YamlGraphError(ConstructorError):
     """YAML document has a cyclic alias, excessive nesting depth, or excessive alias expansion."""
+
+
+def _node_scalar_bytes(node: yaml.Node) -> int:
+    if isinstance(node, yaml.ScalarNode):
+        val = node.value
+        if isinstance(val, str):
+            return len(val.encode("utf-8"))
+        if isinstance(val, (bytes, bytearray)):
+            return len(val)
+    return 0
 
 
 def _check_yaml_graph(
@@ -21,13 +32,15 @@ def _check_yaml_graph(
     *,
     max_depth: int = MAX_YAML_DEPTH,
     max_nodes: int = MAX_YAML_EXPANDED_NODES,
+    max_bytes: int = MAX_YAML_EXPANDED_BYTES,
 ) -> None:
-    """Check a composed YAML node graph in ``O(V + E)`` time for cycles, depth, and expanded node count."""
+    """Check a composed YAML node graph in ``O(V + E)`` time for cycles, depth, expanded node count, and bytes."""
     visiting: set[int] = set()
     sizes: dict[int, int] = {}
+    byte_sizes: dict[int, int] = {}
     sub_depths: dict[int, int] = {}
 
-    def _walk(node: yaml.Node, depth: int) -> int:
+    def _walk(node: yaml.Node, depth: int) -> tuple[int, int]:
         node_id = id(node)
         if node_id in visiting:
             raise YamlGraphError(
@@ -44,7 +57,7 @@ def _check_yaml_graph(
                     f"YAML nesting depth exceeds limit ({max_depth})",
                     node.start_mark,
                 )
-            return sizes[node_id]
+            return sizes[node_id], byte_sizes[node_id]
         if depth > max_depth:
             raise YamlGraphError(
                 "while constructing YAML data",
@@ -54,11 +67,20 @@ def _check_yaml_graph(
             )
         visiting.add(node_id)
         total = 1
+        total_bytes = _node_scalar_bytes(node)
+        if total_bytes > max_bytes:
+            raise YamlGraphError(
+                "while constructing YAML data",
+                root.start_mark,
+                f"YAML expanded scalar size exceeds limit ({max_bytes} bytes)",
+                node.start_mark,
+            )
         max_sub = 0
         if isinstance(node, yaml.SequenceNode):
             for child in node.value:
-                child_size = _walk(child, depth + 1)
+                child_size, child_bytes = _walk(child, depth + 1)
                 total += child_size
+                total_bytes += child_bytes
                 max_sub = max(max_sub, 1 + sub_depths[id(child)])
                 if total > max_nodes:
                     raise YamlGraphError(
@@ -67,11 +89,19 @@ def _check_yaml_graph(
                         f"YAML alias expansion exceeds limit ({max_nodes} nodes)",
                         child.start_mark,
                     )
+                if total_bytes > max_bytes:
+                    raise YamlGraphError(
+                        "while constructing YAML data",
+                        root.start_mark,
+                        f"YAML expanded scalar size exceeds limit ({max_bytes} bytes)",
+                        child.start_mark,
+                    )
         elif isinstance(node, yaml.MappingNode):
             for key_node, value_node in node.value:
                 for child in (key_node, value_node):
-                    child_size = _walk(child, depth + 1)
+                    child_size, child_bytes = _walk(child, depth + 1)
                     total += child_size
+                    total_bytes += child_bytes
                     max_sub = max(max_sub, 1 + sub_depths[id(child)])
                     if total > max_nodes:
                         raise YamlGraphError(
@@ -80,10 +110,18 @@ def _check_yaml_graph(
                             f"YAML alias expansion exceeds limit ({max_nodes} nodes)",
                             child.start_mark,
                         )
+                    if total_bytes > max_bytes:
+                        raise YamlGraphError(
+                            "while constructing YAML data",
+                            root.start_mark,
+                            f"YAML expanded scalar size exceeds limit ({max_bytes} bytes)",
+                            child.start_mark,
+                        )
         visiting.remove(node_id)
         sizes[node_id] = total
+        byte_sizes[node_id] = total_bytes
         sub_depths[node_id] = max_sub
-        return total
+        return total, total_bytes
 
     _walk(root, 0)
 

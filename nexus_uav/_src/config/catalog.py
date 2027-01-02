@@ -39,6 +39,7 @@ from nexus_uav._src.core.errors import AssetValueError
 from nexus_uav._src.core.plugins import AuthConfig, discover_plugins, resolve_auth_callable
 from nexus_uav._src.core.yaml_loader import (
     MAX_YAML_DEPTH,
+    MAX_YAML_EXPANDED_BYTES,
     MAX_YAML_EXPANDED_NODES,
     YamlGraphError,
     load_yaml_unique,
@@ -133,15 +134,25 @@ def _complete_ref(
     return ref
 
 
+def _scalar_bytes(obj: Any) -> int:
+    if isinstance(obj, str):
+        return len(obj.encode("utf-8"))
+    if isinstance(obj, (bytes, bytearray)):
+        return len(obj)
+    return 0
+
+
 def _check_container_graph(
     root: Any,
     *,
     max_depth: int = MAX_YAML_DEPTH,
     max_nodes: int = MAX_YAML_EXPANDED_NODES,
+    max_bytes: int = MAX_YAML_EXPANDED_BYTES,
 ) -> None:
-    """Check nested Python containers in ``O(V + E)`` time for cycles, excessive depth, and excessive expansion."""
+    """Check nested Python containers in ``O(V + E)`` time for cycles, excessive depth, nodes, and bytes."""
     visiting: set[int] = set()
     sizes: dict[int, int] = {}
+    byte_sizes: dict[int, int] = {}
     sub_depths: dict[int, int] = {}
 
     def _children(obj: Any) -> list[Any] | None:
@@ -161,33 +172,41 @@ def _check_container_graph(
             ]
         return None
 
-    def _walk(obj: Any, depth: int) -> int:
+    def _walk(obj: Any, depth: int) -> tuple[int, int]:
         children = _children(obj)
         if children is None:
-            return 1
+            leaf_bytes = _scalar_bytes(obj)
+            if leaf_bytes > max_bytes:
+                raise CatalogValueError(f"catalog or preset expanded scalar size exceeds limit ({max_bytes} bytes)")
+            return 1, leaf_bytes
         obj_id = id(obj)
         if obj_id in visiting:
             raise CatalogValueError("cyclic reference in catalog or preset data")
         if obj_id in sizes:
             if depth + sub_depths[obj_id] > max_depth:
                 raise CatalogValueError(f"catalog or preset nesting depth exceeds limit ({max_depth})")
-            return sizes[obj_id]
+            return sizes[obj_id], byte_sizes[obj_id]
         if depth > max_depth:
             raise CatalogValueError(f"catalog or preset nesting depth exceeds limit ({max_depth})")
         visiting.add(obj_id)
         total = 1
+        total_bytes = 0
         max_sub = 0
         for child in children:
-            child_size = _walk(child, depth + 1)
+            child_size, child_bytes = _walk(child, depth + 1)
             total += child_size
+            total_bytes += child_bytes
             child_sub = sub_depths.get(id(child), 0)
             max_sub = max(max_sub, 1 + child_sub)
             if total > max_nodes:
                 raise CatalogValueError(f"catalog or preset expanded size exceeds limit ({max_nodes} nodes)")
+            if total_bytes > max_bytes:
+                raise CatalogValueError(f"catalog or preset expanded scalar size exceeds limit ({max_bytes} bytes)")
         visiting.remove(obj_id)
         sizes[obj_id] = total
+        byte_sizes[obj_id] = total_bytes
         sub_depths[obj_id] = max_sub
-        return total
+        return total, total_bytes
 
     _walk(root, 0)
 

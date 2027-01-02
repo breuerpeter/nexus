@@ -1044,3 +1044,40 @@ def test_schema_gen_resolves_attr_annotations_independently_and_rejects_unresolv
             schema_id = "UnsupportedAnnAPI"
             applies_to = ("Xformable",)
             bad: dict[str, int] = Attr(1, doc="Unsupported dict annotation.")
+
+
+def test_schema_gen_compiles_fresh_source_bytes_even_with_same_size_and_mtime(tmp_path: Path):
+    """Overwriting a ``.py`` schema source with matching byte length and restored mtime still detects drift."""
+    src_file = tmp_path / "mtime_schemas.py"
+    v1 = (
+        "from __future__ import annotations\n"
+        "from nexus_uav.sdk import Attr, Schema\n\n"
+        "class MtimeCheckAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    gain: float = Attr(1.0, doc="Gain.")\n'
+    )
+    v2 = (
+        "from __future__ import annotations\n"
+        "from nexus_uav.sdk import Attr, Schema\n\n"
+        "class MtimeCheckAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    gain: float = Attr(2.0, doc="Gain.")\n'
+    )
+    assert len(v1.encode("utf-8")) == len(v2.encode("utf-8"))
+    src_file.write_text(v1, encoding="utf-8")
+    stat_before = src_file.stat()
+
+    out_dir = tmp_path / "mtime_plug"
+    generate_schema_files(src_file, out_dir, plugin_name="mtime_plug", validate=True)
+
+    # Overwrite with the same byte length and restore exact (atime_ns, mtime_ns) so stale .pyc would fool loaders.
+    src_file.write_text(v2, encoding="utf-8")
+    os.utime(src_file, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+
+    from nexus_uav._src.usd.schema_gen import discover_schemas
+
+    fresh_specs, _ = discover_schemas(src_file)
+    with pytest.raises(ValueError, match=r"fallback 1\.0 != expected 2\.0"):
+        validate_schema_dir(out_dir, schemas=fresh_specs)
+    with pytest.raises(ValueError, match="out of date"):
+        generate_schema_files(src_file, out_dir, plugin_name="mtime_plug", check=True, validate=False)

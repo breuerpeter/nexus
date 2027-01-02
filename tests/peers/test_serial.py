@@ -13,8 +13,8 @@ import pytest
 
 from nexus_uav._src.peers.serial import SerialLink
 
-LINE = "/vehicle/Companion.nexus:serial:autopilot"
-"""The USD name of the line a test's link stands for."""
+LINE = "Companion.serial.autopilot"
+"""The qualified identifier of the serial line a test's link stands for."""
 
 
 def _open(path: str) -> int:

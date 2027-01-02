@@ -21,6 +21,17 @@ def _prim_instance_name(prim: str) -> str:
     return prim.rsplit("/", 1)[-1].lower()
 
 
+def _freeze_metadata(value: Any) -> Any:
+    """Recursively freeze nested metadata containers so components can't mutate shared run metadata."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_metadata(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_metadata(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_metadata(v) for v in value)
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class BuildContext:
     """Immutable build-time context for constructing a component or peer from USD.
@@ -112,7 +123,7 @@ class BuildContext:
         object.__setattr__(self, "pins", MappingProxyType(dict(self.pins)))
         object.__setattr__(self, "files", tuple(str(p) for p in self.files))
         object.__setattr__(self, "preset_kwargs", frozenset(str(k) for k in self.preset_kwargs))
-        object.__setattr__(self, "vehicle_metadata", MappingProxyType(dict(self.vehicle_metadata)))
+        object.__setattr__(self, "vehicle_metadata", _freeze_metadata(dict(self.vehicle_metadata)))
         object.__setattr__(self, "peers", tuple(str(p) for p in self.peers))
         object.__setattr__(self, "rotors", tuple(self.rotors))
         if self.scene_start is not None:

@@ -122,7 +122,7 @@ def test_validation_shared_between_real_and_fake(cls) -> None:
 
 def test_tcp_serial_roundtrip_fanout_halfclose_resets_and_fair_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bridge forwards bidirectionally, keeps half-closed clients open, preserves write buffers, and stays fair."""
-    link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
+    link, port = SerialLink("Radio.serial.radio"), _free_port()
     bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
     far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
     tty.setraw(far_fd)
@@ -263,7 +263,7 @@ def test_tcp_serial_roundtrip_fanout_halfclose_resets_and_fair_scheduling(monkey
 
 def test_start_cleanup_on_bind_and_thread_failures_and_fatal_worker_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed bind or thread launch releases all resources cleanly, and fatal worker errors surface in ``errors()``."""
-    link = SerialLink("/Vehicle/Radio.nexus:serial:radio")
+    link = SerialLink("Radio.serial.radio")
     far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
     tty.setraw(far_fd)
     try:
@@ -514,7 +514,7 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
 
 def test_half_close_idle_reaping_and_client_cap() -> None:
     """Half-closed clients receive delayed replies before reaping, quiet dead peers reap, and excess clients drop."""
-    link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
+    link, port = SerialLink("Radio.serial.radio"), _free_port()
     bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
     bridge._half_close_idle_s = 0.3
     bridge._max_clients = 3

@@ -87,16 +87,17 @@ def _layer_dir(raw_path: str | os.PathLike[str] | None, ctx: Any) -> Path | None
 
 def _authoring_dir(ctx: Any) -> Path | None:
     """Return the local directory outside the asset cache for *ctx*'s vehicle or layer file, or ``None``."""
-    stage, prim_path = getattr(ctx, "stage", None), getattr(ctx, "prim_path", None)
-    if stage is not None and prim_path:
-        prim = stage.GetPrimAtPath(prim_path)
-        attr = prim.GetAttribute("nexus:image") if prim and prim.IsValid() else None
-        if attr and attr.IsValid():
-            for spec in attr.GetPropertyStack():
-                if spec.HasDefaultValue():
-                    return _layer_dir(layer_real_path(spec.layer), ctx)
-    root = _layer_dir(layer_real_path(stage.GetRootLayer()), ctx) if stage is not None else None
-    return root or _layer_dir(getattr(ctx, "vehicle_file", None), ctx)
+    stage = getattr(ctx, "stage", None)
+    if stage is not None:
+        root = _layer_dir(layer_real_path(stage.GetRootLayer()), ctx)
+        if root is not None:
+            return root
+        layer_stack = stage.GetLayerStack(includeSessionLayers=False)
+        if layer_stack:
+            base = _layer_dir(layer_real_path(layer_stack[-1]), ctx)
+            if base is not None:
+                return base
+    return _layer_dir(getattr(ctx, "vehicle_file", None), ctx)
 
 
 def _parse_image_ref(raw: str, *, source: str, base_dir: Path | None = None) -> str | Path:

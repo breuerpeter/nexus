@@ -338,3 +338,82 @@ def test_preset_synthesized_pid_controller_binds_and_custom_from_usd_binds_once(
     ) as sim2:
         sim2.start()
     assert bind_calls == 1
+
+
+def test_pid_explicit_mixer_derives_thrust_to_weight_and_rejects_missing_weight(tmp_path):
+    """``PidController(mixer=..., weight=...)`` derives ``thrust_to_weight`` and rejects zero weight with a mixer."""
+    import nexus_uav as nx
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors
+    from nexus_uav.examples._lib import build_rotor_mixer_from_model
+    from nexus_uav.examples._lib.observation import WarpObservationSensor
+    from nexus_uav.examples.controllers.pid import PidController
+
+    # Build a real RotorMixer from the bundled quad plant.
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[PidController()],
+        device="cpu",
+        log=False,
+    ) as probe:
+        model = probe._orch.physics.model
+        declared_rotors = single_controller_rotors(probe._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        body_q = probe._orch.physics.state0.body_q.numpy()
+        mixer = build_rotor_mixer_from_model(model, declared_rotors, body_q)
+        mass = float(np.sum(model.body_mass.numpy()))
+
+    # 1) Explicit mixer without positive weight fails loudly at construction.
+    with pytest.raises(ValueError, match="positive weight"):
+        PidController(mixer=mixer)
+
+    # 2) Explicit mixer + positive weight derives thrust_to_weight cleanly and connects/steps through Sim.
+    ctrl = PidController(mixer=mixer, weight=mass * 9.81)
+    assert ctrl.thrust_to_weight == pytest.approx(mixer.thrust_to_weight(mass))
+    obs = WarpObservationSensor(setpoint=ctrl.setpoint)
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[obs, ctrl],
+        device="cpu",
+        log=False,
+        run_dir=tmp_path / "run_pid_explicit_mixer",
+    ) as sim:
+        sim.start()
+        sim.step()
+        assert ctrl.thrust_to_weight == pytest.approx(mixer.thrust_to_weight(mass))
+
+
+def test_sampling_mpc_honors_motor_tau_override_and_rejects_partial_plant(tmp_path):
+    """``SamplingMPCController`` honors explicit ``motor_tau`` across ``bind()`` and rejects partial plant args."""
+    import nexus_uav as nx
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+    from nexus_uav.examples._lib import motor_alpha
+    from nexus_uav.examples.controllers.sampling_mpc.controller import SamplingMPCController
+
+    # 1) Partial structural plant parameters fail loudly at construction.
+    with pytest.raises(ValueError, match="partial explicit plant parameters"):
+        SamplingMPCController(mass=2.0)
+
+    # 2) Explicit motor_tau and rotor_inertia overrides survive bind(ctx) and appear in receipt_config().
+    ctrl = SamplingMPCController(
+        num_rollouts=2,
+        control_points=2,
+        point_step=2,
+        plan_dt=0.01,
+        optim_steps=1,
+        motor_tau=0.1,
+        rotor_inertia=5.0e-5,
+    )
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), ctrl],
+        device="cpu",
+        log=False,
+        run_dir=tmp_path / "run_sampling_override",
+    ):
+        assert ctrl.motor_alpha == pytest.approx(motor_alpha(0.1, 0.01))
+        assert ctrl.rotor_inertia == pytest.approx(5.0e-5)
+        cfg = ctrl.receipt_config()
+        assert cfg["motor_tau"] == pytest.approx(0.1)
+        assert cfg["rotor_inertia"] == pytest.approx(5.0e-5)

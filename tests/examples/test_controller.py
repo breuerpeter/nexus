@@ -203,3 +203,58 @@ def test_trained_policy_controller_rebinds_across_airframes_and_records_policy_p
     pol_b = next(d for d in decl_b if d.get("schema") == "python:controller")
     assert pol_a["values"]["policy_path"] == policy_a
     assert pol_b["values"]["policy_path"] == policy_b
+
+
+def test_trained_policy_receipt_reflects_explicit_ctbr_params_and_rejects_partial_mixer(tmp_path):
+    """Explicit ``ctbr_params`` fields appear in ``receipt_config()`` and ``TestedConfig``, and mismatched pairs fail."""
+    import nexus_uav as nx
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors
+    from nexus_uav.examples._lib import CtbrParams, build_rotor_mixer_from_model
+
+    policy_path = _make_stub_policy(tmp_path)
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), TrainedPolicyController(policy_path=policy_path)],
+        device="cpu",
+        log=False,
+    ) as probe:
+        model = probe._orch.physics.model
+        declared_rotors = single_controller_rotors(probe._orch.physics.vehicle_usd.stage_source(), consumer="test")
+        body_q = probe._orch.physics.state0.body_q.numpy()
+        mixer = build_rotor_mixer_from_model(model, declared_rotors, body_q)
+
+    params = CtbrParams()
+    params.thrust_to_weight = 2.4
+    params.weight = 14.0
+    params.thrust_sign = -1.0
+    params.omega_max = 8.5
+    params.rate_gain = 7.0
+
+    # 1) Passing only mixer or only ctbr_params fails loudly at construction.
+    with pytest.raises(ValueError, match="both mixer and ctbr_params"):
+        TrainedPolicyController(policy_path=policy_path, mixer=mixer)
+    with pytest.raises(ValueError, match="both mixer and ctbr_params"):
+        TrainedPolicyController(policy_path=policy_path, ctbr_params=params)
+
+    # 2) Passing both reflects explicit CtbrParams values in receipt_config() and TestedConfig declarations.
+    ctrl = TrainedPolicyController(policy_path=policy_path, mixer=mixer, ctbr_params=params)
+    rc = ctrl.receipt_config()
+    assert rc["rate_gain"] == pytest.approx(7.0)
+    assert rc["thrust_to_weight"] == pytest.approx(2.4)
+    assert rc["omega_max"] == pytest.approx(8.5)
+
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), ctrl],
+        device="cpu",
+        log=False,
+        run_dir=tmp_path / "run_policy_ctbr_receipt",
+    ) as sim:
+        decls = sim._orch.settings["declarations"]
+        pol = next(d for d in decls if d.get("schema") == "python:controller")
+        assert pol["values"]["rate_gain"] == pytest.approx(7.0)
+        assert pol["values"]["thrust_to_weight"] == pytest.approx(2.4)
+        assert pol["values"]["omega_max"] == pytest.approx(8.5)

@@ -81,6 +81,11 @@ class TrainedPolicyController(Component):
         self.policy_path = str(policy_path)
         self._init_goal_w = np.array(goal_w, dtype=np.float64)
         self._init_policy_period = int(policy_period)
+        if (mixer is None) != (ctbr_params is None):
+            raise ValueError(
+                "TrainedPolicyController requires both mixer and ctbr_params together; "
+                "pass both or omit both to bind them from USD"
+            )
         self._init_mixer = mixer
         self._init_ctbr_params = ctbr_params
         # The goal the goal-relative observation reads, an owned, mutable buffer: `np.array`, not asarray.
@@ -187,16 +192,17 @@ class TrainedPolicyController(Component):
 
     def receipt_config(self) -> dict[str, Any]:
         """Return non-sensitive policy controller settings for ``TestedConfig`` receipts."""
+        params = self._ctbr_params
         cfg: dict[str, Any] = {
             "policy_path": self.policy_path,
             "goal_w": [float(x) for x in self._init_goal_w.reshape(-1)],
             "action_clip": float(self.action_clip),
             "device": str(self.device),
             "policy_period": int(self.policy_period),
-            "thrust_to_weight": float(self._thrust_to_weight),
-            "omega_max": float(self._omega_max),
-            "rate_gain": float(self._rate_gain),
-            "thrust_sign": float(self._thrust_sign),
+            "thrust_to_weight": float(params.thrust_to_weight) if params is not None else float(self._thrust_to_weight),
+            "omega_max": float(params.omega_max) if params is not None else float(self._omega_max),
+            "rate_gain": float(params.rate_gain) if params is not None else float(self._rate_gain),
+            "thrust_sign": float(params.thrust_sign) if params is not None else float(self._thrust_sign),
         }
         if self._policy_dt is not None:
             cfg["policy_dt"] = float(self._policy_dt)

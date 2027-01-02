@@ -1357,3 +1357,46 @@ def test_catalog_merge_excludes_derived_asset_dependencies_from_node_budget():
         scenes={"empty": {"usd": {"url": "file:///tmp/scene.usda", "sha256": "b" * 64, "filename": "scene.usda"}}},
     )
     assert len(merged.vehicles["heavy"].usd.dependencies) == dep_count
+
+
+def test_yaml_and_container_graph_reject_expanded_scalar_byte_bombs(tmp_path):
+    """Anchor-expanded scalar strings exceeding ``MAX_YAML_EXPANDED_BYTES`` fail fast even below the node cap."""
+    import time
+
+    from nexus_uav._src.cli.main import main as cli_main
+    from nexus_uav._src.config.catalog import CatalogValueError
+    from nexus_uav._src.core.yaml_loader import YamlGraphError, load_yaml_unique
+
+    # 256 KiB scalar referenced 128 times = 32 MiB expanded bytes across < 200 nodes (well below 20,000 nodes).
+    chunk = "A" * (256 * 1024)
+    refs = "\n".join("            - *big" for _ in range(128))
+    yaml_text = (
+        "presets:\n"
+        "  bomb:\n"
+        "    peers:\n"
+        "      px4_sitl:\n"
+        "        kwargs:\n"
+        f'          seed: &big "{chunk}"\n'
+        "          copies:\n"
+        f"{refs}\n"
+    )
+
+    t0 = time.monotonic()
+    with pytest.raises(YamlGraphError, match="bytes"):
+        load_yaml_unique(yaml_text)
+    assert time.monotonic() - t0 < 0.5
+
+    # In-memory container graph enforces the same byte cap through Catalog.from_dict.
+    t1 = time.monotonic()
+    with pytest.raises(CatalogValueError, match="bytes"):
+        Catalog.from_dict({"presets": {"bomb": {"peers": {"px4_sitl": {"kwargs": {"copies": [chunk] * 128}}}}}})
+    assert time.monotonic() - t1 < 0.5
+
+    # End-to-end `nexus list --catalog` surfaces the byte-limit error cleanly without hanging.
+    bomb_cat = tmp_path / "bomb.catalog.yaml"
+    bomb_cat.write_text(yaml_text, encoding="utf-8")
+    t2 = time.monotonic()
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main(["list", "--catalog", str(bomb_cat)])
+    assert time.monotonic() - t2 < 0.5
+    assert "bytes" in str(exit_info.value)

@@ -544,18 +544,18 @@ def test_round3_polish_serial_suffix_atomic_rollback_non_serial_relay_width_roll
     monkeypatch,
 ) -> None:
     """Covers all #517 Round-3 review items:
-    1. Multi-segment ``nexus:serial:`` suffixes preserved by ``SerialLink`` and ``launch._serial_links``.
+    1. Multi-segment ``.serial.`` suffixes preserved by ``SerialLink`` and ``launch._serial_links``.
     2. Atomic relay/recorder mutation in ``SessionRunner.inject`` (relay failure and record failure both roll back).
     3. ``_fault_link_registry`` unwraps ``.relay`` only for ``SerialLink`` instances, not arbitrary objects.
     4. First-fault rollback in ``TickEngine.record_link_fault`` clears widths so retries pick up new link counts.
     5. Mid-run colliding link names give both owners callable disambiguation aliases in ``aliases`` and ``ambiguous``.
     """
-    # 1. Multi-segment nexus:serial: suffix preservation.
-    direct = SerialLink("/vehicle/Companion.nexus:serial:bus.0:tx")
+    # 1. Multi-segment .serial. suffix preservation.
+    direct = SerialLink("Companion.serial.bus.0:tx")
     try:
         assert direct.link_name == "bus.0:tx"
         assert "bus.0:tx" in direct.fault_links()
-        assert "/vehicle/Companion.nexus:serial:bus.0:tx" in direct.fault_links()
+        assert "Companion.serial.bus.0:tx" in direct.fault_links()
     finally:
         direct.stop()
 

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import importlib.util
 import inspect
 import json
 import math
@@ -724,13 +723,13 @@ def _load_module_from_source(
     if candidate.is_file() and candidate.suffix == ".py":
         resolved = candidate.resolve()
         mod_name = f"_nexus_schema_src_{resolved.stem}_{abs(hash(str(resolved)))}"
-        spec = importlib.util.spec_from_file_location(mod_name, resolved)
-        if spec is None or spec.loader is None:
-            raise ValueError(f"cannot load Python schema module from {resolved}")
-        mod = importlib.util.module_from_spec(spec)
+        mod = ModuleType(mod_name)
+        mod.__file__ = str(resolved)
+        mod.__package__ = ""
+        code = compile(resolved.read_bytes(), str(resolved), "exec")
         sys.modules[mod_name] = mod
         try:
-            spec.loader.exec_module(mod)
+            exec(code, mod.__dict__)
         except BaseException:
             sys.modules.pop(mod_name, None)
             raise

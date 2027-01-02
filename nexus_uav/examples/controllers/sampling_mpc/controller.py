@@ -279,10 +279,30 @@ class SamplingMPCController(Component):
         self.lr = float(lr)
         self._goal_w = tuple(float(x) for x in goal_w)
         self._pre_spin_hover = bool(pre_spin_hover)
-        self._explicit_plant = all(
-            v is not None
-            for v in (batch_model, mass, rotor_offsets, turning_dirs, rotors, dt, motor_tau, rotor_inertia)
-        )
+        structural = {
+            "batch_model": batch_model,
+            "mass": mass,
+            "rotor_offsets": rotor_offsets,
+            "turning_dirs": turning_dirs,
+            "rotors": rotors,
+            "dt": dt,
+        }
+        provided = [k for k, v in structural.items() if v is not None]
+        if provided and len(provided) != len(structural):
+            raise ValueError(
+                f"SamplingMPCController received partial explicit plant parameters ({', '.join(provided)}); "
+                f"supply all of ({', '.join(structural)}, motor_tau, rotor_inertia) or omit all structural "
+                "plant parameters to bind from USD"
+            )
+        if provided and (motor_tau is None or rotor_inertia is None):
+            raise ValueError(
+                "SamplingMPCController requires motor_tau and rotor_inertia when explicit plant parameters are supplied"
+            )
+        self._explicit_plant = bool(provided)
+        self._init_motor_tau = None if motor_tau is None else float(motor_tau)
+        self._init_rotor_inertia = None if rotor_inertia is None else float(rotor_inertia)
+        self._motor_tau: float | None = self._init_motor_tau
+        self._rotor_inertia: float | None = self._init_rotor_inertia
         # The ACTIVE target: the setpoint, a persistent (1,) vec3 buffer the rollout reads. The guidance
         # writes it in place without invalidating the captured CUDA graph, because the rollout reads its
         # current contents. The guidance owns mission sequencing, advance on arrival, uniform with policy/pid.
@@ -366,6 +386,8 @@ class SamplingMPCController(Component):
         self._offsets_wp = wp.array(mixer.rotor_offsets.astype(np.float32), dtype=wp.vec3)  # (nr,) base-frame offsets
         self._spins_wp = wp.array(np.asarray(mixer.spins, dtype=np.float32), dtype=float)  # (nr,) spin signs
         self.rotor_inertia = float(rotor_inertia)
+        self._motor_tau = float(motor_tau)
+        self._rotor_inertia = float(rotor_inertia)
         self.thrust_sign = -1.0  # FRD-authored USD: thrust along −body-z, rotors spawned up
         # Each rotor's hover speed and the command that holds it, its share of the weight through its own thrust
         # map and command line, in channel order.
@@ -454,8 +476,12 @@ class SamplingMPCController(Component):
             cfg={"scene_usd_path": str(ctx.scene_file), "scene_start": ctx.scene_start},
         )
         mass, offsets, dirs, rotors = batch.mass, batch.offsets, batch.dirs, batch.rotors
-        tau = motor_time_constant(ctx.model, rotors)
-        inertia = rotor_spin_inertia(ctx.model, [rotor.joint for rotor in rotors])
+        tau = self._init_motor_tau if self._init_motor_tau is not None else motor_time_constant(ctx.model, rotors)
+        inertia = (
+            self._init_rotor_inertia
+            if self._init_rotor_inertia is not None
+            else rotor_spin_inertia(ctx.model, [rotor.joint for rotor in rotors])
+        )
         logger.info(
             f"sampling-mpc-loop: mass={mass:.4f} kg, goal={self._goal_w}, num_rollouts={self.num_rollouts}, "
             f"motor time constant {tau * 1000:.1f} ms"
@@ -473,7 +499,7 @@ class SamplingMPCController(Component):
 
     def receipt_config(self) -> dict[str, Any]:
         """Return non-sensitive sampling MPC settings for ``TestedConfig`` receipts."""
-        return {
+        cfg: dict[str, Any] = {
             "goal_w": [float(x) for x in self._goal_w],
             "num_rollouts": int(self.num_rollouts),
             "control_points": int(self._control_points),
@@ -487,6 +513,11 @@ class SamplingMPCController(Component):
             "collision_margin": float(self.collision_margin),
             "pre_spin_hover": bool(self._pre_spin_hover),
         }
+        if self._motor_tau is not None:
+            cfg["motor_tau"] = float(self._motor_tau)
+        if self._rotor_inertia is not None:
+            cfg["rotor_inertia"] = float(self._rotor_inertia)
+        return cfg
 
     def connect(self, links) -> None:
         pass

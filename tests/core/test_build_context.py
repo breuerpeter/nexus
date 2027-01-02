@@ -491,3 +491,103 @@ def test_every_declared_component_receives_deterministic_per_prim_seed(tmp_path,
         "/vehicle/body/LiftB": tree.seed_for("/vehicle/body/LiftB"),
     }
     assert seen_seeds["/vehicle/body/LiftA"] != seen_seeds["/vehicle/body/LiftB"]
+
+
+def test_build_context_deeply_freezes_vehicle_metadata_and_isolates_peer_kwargs(tmp_path, warp_cpu):
+    """Nested ``ctx.vehicle_metadata`` containers are immutable and isolated from peer kwargs and ``TestedConfig``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from types import MappingProxyType
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import Catalog, LaunchConfig
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers import Peer
+    from tests.usd import sensor_vehicle as sv
+
+    # 1) Direct BuildContext freezes nested dicts, lists, and sets recursively.
+    raw_meta = {"px4_params": ["MC_ROLL_P=6.5"], "nested": {"flags": {"a", "b"}}}
+    direct_ctx = BuildContext(vehicle_metadata=raw_meta)
+    assert isinstance(direct_ctx.vehicle_metadata, MappingProxyType)
+    assert isinstance(direct_ctx.vehicle_metadata["px4_params"], tuple)
+    assert isinstance(direct_ctx.vehicle_metadata["nested"], MappingProxyType)
+    assert isinstance(direct_ctx.vehicle_metadata["nested"]["flags"], frozenset)
+    with pytest.raises(TypeError):
+        direct_ctx.vehicle_metadata["nested"]["x"] = 1  # type: ignore[index]
+
+    # 2) In a real build, a component's bind(ctx) receives frozen metadata and mutating peer kwargs doesn't alter TestedConfig.
+    veh = sv.vehicle(tmp_path)
+    seen_peer_params: list[list[str]] = []
+
+    class _MetaPeer(Peer):
+        name = "meta_peer"
+        clock = "stepped"
+        uses_instance = False
+        vehicle_metadata_kwargs = MappingProxyType({"px4_params": "params"})
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx
+            inst = cls()
+            params = attrs.get("params")
+            assert isinstance(params, list)
+            params.append("MUTATED_BY_PEER=1")
+            seen_peer_params.append(params)
+            return inst
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _MetaCheckingController(Component):
+        role = "controller"
+
+        def __init__(self) -> None:
+            import warp as wp
+
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+            self.saw_frozen = False
+
+        def bind(self, ctx) -> None:
+            assert isinstance(ctx.vehicle_metadata["px4_params"], tuple)
+            assert ctx.vehicle_metadata["px4_params"] == ("MC_ROLL_P=6.5",)
+            assert isinstance(ctx.vehicle_metadata["nested"], MappingProxyType)
+            self.saw_frozen = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctrl", "host", lambda _t: None, writes=(self.controls,))]
+
+    cat = Catalog.from_dict(
+        {
+            "vehicles": {
+                "meta_v": {
+                    "usd": {"path": str(veh)},
+                    "metadata": {"px4_params": ["MC_ROLL_P=6.5"], "nested": {"group": ["x"]}},
+                }
+            },
+            "scenes": {"s": {"usd": {"path": str(sv.SCENE)}}},
+            "presets": {"with_meta": {"peers": {"meta_peer": {}}}},
+        }
+    )
+    ctrl = _MetaCheckingController()
+    loop = build_from_launch(
+        LaunchConfig(vehicle="meta_v", scene="s", preset="with_meta", runtime={"device": "cpu"}),
+        catalog=cat,
+        components=sv.components(meta_peer=_MetaPeer),
+        extra_components=[ctrl],
+        run_dir=tmp_path / "run_meta_frozen",
+    )
+    try:
+        assert ctrl.saw_frozen is True
+        assert seen_peer_params == [["MC_ROLL_P=6.5", "MUTATED_BY_PEER=1"]]
+        assert loop.settings["vehicle_metadata"]["px4_params"] == ["MC_ROLL_P=6.5"]
+    finally:
+        loop.close()

@@ -767,7 +767,7 @@ def test_app_container_imports_cleanly_without_docker() -> None:
 
 def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path, monkeypatch) -> None:
     """USD-authored relative ``Dockerfile`` paths anchor to the authoring file and fall back to cwd if anonymous."""
-    from pxr import Sdf, Usd
+    from pxr import Usd
 
     from nexus_uav._src.core.context import BuildContext
     from nexus_uav._src.peers.app_container import AppContainerPeer
@@ -776,29 +776,24 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
     for d in (bdir / "b_app", odir / "o_app", cdir / "c_app"):
         d.mkdir(parents=True)
         (d / "Dockerfile").write_text("FROM scratch\n")
-    b_usd, o_usd, o_cmd = bdir / "v.usda", odir / "o.usda", odir / "c.usda"
-    b_usd.write_text('#usda 1.0\ndef Xform "Q" {\n  def Scope "A" {\n    string nexus:image = "./b_app"\n  }\n}\n')
-    sub = f"#usda 1.0\n(\n  subLayers = [@{b_usd.as_posix()}@]\n)\n"
-    o_usd.write_text(sub + 'over "Q" {\n  over "A" {\n    string nexus:image = "./o_app"\n  }\n}\n')
-    o_cmd.write_text(sub + 'over "Q" {\n  over "A" {\n    string[] nexus:command = ["run"]\n  }\n}\n')
+    b_usd, o_usd = bdir / "v.usda", odir / "o.usda"
+    b_usd.write_text('#usda 1.0\ndef Xform "Q" {}\n')
+    o_usd.write_text(f'#usda 1.0\n(\n  subLayers = [@{b_usd.as_posix()}@]\n)\nover "Q" {{}}\n')
     monkeypatch.chdir(cdir)
 
     def _from(stage: Any, image: str, veh: Path | None = None, pin: PeerPin | None = None) -> Path | None:
-        ctx = BuildContext(
-            stage=stage, prim_path="/Q/A", run_dir=tmp_path / "r", vehicle_file=veh and str(veh), pin=pin
-        )
+        ctx = BuildContext(stage=stage, run_dir=tmp_path / "r", vehicle_file=veh and str(veh), pin=pin)
         return AppContainerPeer.from_usd(ctx, {"image": image})._image_dir
 
     for path, img, exp in (
         (b_usd, "./b_app", bdir / "b_app"),
         (o_usd, "./o_app", odir / "o_app"),
-        (o_cmd, "./b_app", bdir / "b_app"),
     ):
         assert _from(Usd.Stage.Open(str(path)), img, path) == exp.resolve()
     with pytest.raises(ValueError, match=r"resolved to .*base/c_app.*does not exist"):
         _from(Usd.Stage.Open(str(b_usd)), "./c_app", b_usd)
     anon = Usd.Stage.CreateInMemory()
-    anon.DefinePrim("/Q/A", "Scope").CreateAttribute("nexus:image", Sdf.ValueTypeNames.String).Set("./c_app")
+    anon.DefinePrim("/Q", "Xform")
     assert _from(anon, "./c_app") == (cdir / "c_app").resolve()
     assert (
         _from(Usd.Stage.Open(str(b_usd)), "./b_app", b_usd, PeerPin(ref="./c_app", source="launch"))
@@ -1138,17 +1133,11 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     from nexus_uav._src.peers.app_container import AppContainerPeer
     from nexus_uav._src.usd.reader import open_stage
 
-    def _write_usdz(dst: Path, image_ref: str) -> None:
+    def _write_usdz(dst: Path) -> None:
         with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as zf:
             zf.writestr(
                 "veh.usda",
-                '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
-                'def Xform "vehicle"\n{\n'
-                '    def Scope "App"\n'
-                "    {\n"
-                f'        string nexus:image = "{image_ref}"\n'
-                "    }\n"
-                "}\n",
+                '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\ndef Xform "vehicle"\n{\n}\n',
             )
 
     # 1. Local .usdz beside ./app/Dockerfile resolves relative to /proj even from another cwd, standalone and stacked.
@@ -1157,7 +1146,7 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     local_app.mkdir(parents=True)
     (local_app / "Dockerfile").write_text("FROM scratch\n")
     local_usdz = proj / "veh.usdz"
-    _write_usdz(local_usdz, "./app")
+    _write_usdz(local_usdz)
 
     ov = tmp_path / "ov.usda"
     ov.write_text('#usda 1.0\nover "vehicle"\n{\n    custom int flag = 1\n}\n')
@@ -1169,7 +1158,6 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     standalone_stage = open_stage(local_usdz, cache_dir=cache)
     ctx_standalone = BuildContext(
         stage=standalone_stage,
-        prim_path="/vehicle/App",
         run_instance=0,
         run_dir=tmp_path / "run_local",
         cache_dir=cache,
@@ -1187,7 +1175,6 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     stacked_stage = open_stage(composed, cache_dir=cache)
     ctx_stacked = BuildContext(
         stage=stacked_stage,
-        prim_path="/vehicle/App",
         run_instance=0,
         run_dir=tmp_path / "run_stacked",
         cache_dir=cache,
@@ -1201,7 +1188,7 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     cached_dir = asset_cache / ("a" * 64)
     cached_dir.mkdir(parents=True)
     cached_usdz = cached_dir / "veh.usdz"
-    _write_usdz(cached_usdz, "./c_app")
+    _write_usdz(cached_usdz)
 
     cwd_dir = tmp_path / "work_cwd"
     cwd_app = cwd_dir / "c_app"
@@ -1212,7 +1199,6 @@ def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usd
     cached_stage = open_stage(cached_usdz, cache_dir=asset_cache)
     ctx_cached = BuildContext(
         stage=cached_stage,
-        prim_path="/vehicle/App",
         run_instance=0,
         run_dir=tmp_path / "run_cached",
         cache_dir=asset_cache,
@@ -1232,15 +1218,7 @@ def test_byte_identical_usdz_archives_in_different_dirs_preserve_distinct_author
     from nexus_uav._src.peers.app_container import AppContainerPeer
     from nexus_uav._src.usd.reader import open_stage
 
-    content = (
-        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n'
-        'def Xform "vehicle"\n{\n'
-        '    def Scope "App"\n'
-        "    {\n"
-        '        string nexus:image = "./app"\n'
-        "    }\n"
-        "}\n"
-    )
+    content = '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\ndef Xform "vehicle"\n{\n}\n'
     dir_a = tmp_path / "a"
     dir_b = tmp_path / "b"
     (dir_a / "app").mkdir(parents=True)

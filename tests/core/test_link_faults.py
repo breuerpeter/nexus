@@ -114,7 +114,7 @@ def test_relay_rate_kbps_caps_stream_throughput_and_validates_inputs() -> None:
 @pytest.mark.usefixtures("warp_cpu")
 def test_sim_inject_cuts_degrades_and_restores_serial_link_and_records_history() -> None:
     """``sim.inject`` cuts, degrades, and restores a SerialLink peer and backfills ``faults/links``."""
-    serial = SerialLink("/vehicle/Companion.nexus:serial:autopilot")
+    serial = SerialLink("Companion.serial.autopilot")
     fd_a = os.open(serial.ends[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     fd_b = os.open(serial.ends[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
@@ -251,8 +251,8 @@ def test_sim_inject_degrades_udp_link_with_loss_and_rejects_mismatched_args() ->
 @pytest.mark.usefixtures("warp_cpu")
 def test_sim_inject_pre_start_leaves_relay_untouched_and_disambiguates_duplicate_short_names() -> None:
     """Calling ``sim.inject`` before ``start()`` leaves relays untouched, and colliding short names use full paths."""
-    s1 = SerialLink("/vehicle/CompA.nexus:serial:uart")
-    s2 = SerialLink("/vehicle/CompB.nexus:serial:uart")
+    s1 = SerialLink("CompA.serial.uart")
+    s2 = SerialLink("CompB.serial.uart")
     loop = Loop(
         clock=Clock(dt=0.1),
         physics=_StubPhysics(),
@@ -263,25 +263,25 @@ def test_sim_inject_pre_start_leaves_relay_untouched_and_disambiguates_duplicate
     )
     with sim_from_loop(loop) as sim:
         with pytest.raises(RuntimeError, match="started"):
-            sim.inject("/vehicle/CompA.nexus:serial:uart", "off")
+            sim.inject("CompA.serial.uart", "off")
         assert s1.relay.is_cut is False
 
         sim.start()
         with pytest.raises(ValueError, match="ambiguous"):
             sim.inject("uart", "off")
 
-        sim.inject("/vehicle/CompA.nexus:serial:uart", "off")
-        sim.inject("/vehicle/CompB.nexus:serial:uart", "degrade", delay_ms=25.0)
+        sim.inject("CompA.serial.uart", "off")
+        sim.inject("CompB.serial.uart", "degrade", delay_ms=25.0)
         sim.step()
         rows = sim["faults/links"].history()
-        assert int(rows["/vehicle/CompA.nexus:serial:uart"][-1]) == 1
-        assert int(rows["/vehicle/CompB.nexus:serial:uart"][-1]) == 2
+        assert int(rows["CompA.serial.uart"][-1]) == 1
+        assert int(rows["CompB.serial.uart"][-1]) == 2
 
 
 @pytest.mark.gpu
 def test_sim_inject_link_fault_recaptures_cuda_record_segment_cleanly() -> None:
     """On CUDA, first link fault allocates ``faults/links`` on device, re-captures the record segment, and records modes."""
-    serial = SerialLink("/vehicle/Companion.nexus:serial:autopilot")
+    serial = SerialLink("Companion.serial.autopilot")
     with wp.ScopedDevice("cuda"):
         loop = Loop(
             clock=Clock(dt=0.1),
@@ -336,9 +336,9 @@ def test_link_faults_rate_decrease_serial_loss_order_stability_disambiguated_ali
         r_right.close()
 
     # 2. Explicit SerialLink rejects loss > 0; generated `#0` alias is callable; reserved `"t"` doesn't clash with timestamps.
-    s_explicit = SerialLink("/vehicle/Explicit.nexus:serial:uart")
-    s_peer = SerialLink("/vehicle/Peer.nexus:serial:uart")
-    s_reserved = SerialLink("/vehicle/Timer.nexus:serial:t")
+    s_explicit = SerialLink("Explicit.serial.uart")
+    s_peer = SerialLink("Peer.serial.uart")
+    s_reserved = SerialLink("Timer.serial.t")
     unknown_stream_relay = LinkFaultRelay(name="unknown-stream")
 
     class _NoStreamAttrRelay:
@@ -416,7 +416,7 @@ def test_link_faults_rate_decrease_serial_loss_order_stability_disambiguated_ali
             # SerialLink registered in both peers= and fault_links= shares one physical relay and one recording slot.
             sim.inject("peer_alias", "off")
             assert s_peer.relay.is_cut is True
-            sim.inject("/vehicle/Peer.nexus:serial:uart", "ok")
+            sim.inject("Peer.serial.uart", "ok")
             assert s_peer.relay.is_cut is False
 
             # Signal/link name collision raises ValueError unless disambiguated with signal: or link:.

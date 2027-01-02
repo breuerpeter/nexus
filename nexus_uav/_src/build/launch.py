@@ -12,6 +12,7 @@ tick-ring placement comes from its Python ``Component.role`` attribute.
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import pathlib
@@ -2124,6 +2125,21 @@ def _resolve_preset_peers(
     return declared, preset_kwarg_keys, skipped
 
 
+def _copy_metadata_value(value: Any) -> Any:
+    """Deep-copy a metadata value into fresh containers, safely unwrapping frozen proxies."""
+    if isinstance(value, Mapping):
+        return {k: _copy_metadata_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_metadata_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_metadata_value(v) for v in value)
+    if isinstance(value, set):
+        return {_copy_metadata_value(v) for v in value}
+    if isinstance(value, frozenset):
+        return frozenset(_copy_metadata_value(v) for v in value)
+    return copy.deepcopy(value)
+
+
 def _apply_vehicle_metadata(
     declared: list[PeerSpec],
     vehicle_metadata: Mapping[str, Any],
@@ -2151,7 +2167,7 @@ def _apply_vehicle_metadata(
         for meta_key, kw_name in meta_map.items():
             if meta_key in vehicle_metadata and vehicle_metadata[meta_key] is not None:
                 if kw_name not in kwargs or kwargs[kw_name] in (None, "", (), []):
-                    kwargs[kw_name] = vehicle_metadata[meta_key]
+                    kwargs[kw_name] = _copy_metadata_value(vehicle_metadata[meta_key])
                     changed = True
         if changed:
             changed_keys.add(spec.prim)

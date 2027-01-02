@@ -17,11 +17,9 @@ from nexus_uav._src.peers.relay import LinkFaultRelay
 
 def _extract_link_name(line: str) -> str:
     """Extract the short link name from a qualified serial link identifier, preserving multi-segment suffixes."""
-    _, sep, suffix = line.partition(".nexus:serial:")
+    _, sep, suffix = line.partition(".serial.")
     if sep:
         return suffix
-    if line.startswith("nexus:serial:"):
-        return line.removeprefix("nexus:serial:")
     return line.rsplit(":", 1)[-1]
 
 
@@ -108,7 +106,7 @@ class SerialLink(_SerialLinkBase):
         return self.relay.is_stream
 
     def fault_links(self) -> dict[str, LinkFaultRelay]:
-        """Expose this serial link's relay under its short USD name and full relationship path."""
+        """Expose this serial link's relay under its short name and full link identifier."""
         return {self.link_name: self.relay, self.line: self.relay}
 
     def artifacts(self) -> dict:

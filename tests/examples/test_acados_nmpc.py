@@ -201,3 +201,48 @@ def test_acados_nmpc_controller_rebinds_across_runs_and_records_receipt_config(t
     nmpc_b = next(d for d in decl_b if d.get("schema") == "python:controller")
     assert nmpc_a["values"]["horizon"] == 16 and nmpc_a["values"]["tf"] == pytest.approx(0.8)
     assert nmpc_b["values"]["horizon"] == 24 and nmpc_b["values"]["tf"] == pytest.approx(1.2)
+
+
+def test_acados_nmpc_honors_explicit_drag_overrides_and_rejects_partial_plant(tmp_path, monkeypatch):
+    """``AcadosNMPCController`` honors explicit drag overrides across ``bind()`` and rejects partial plant args."""
+    import nexus_uav as nx
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.schema import ReferenceTrajectory
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
+    from nexus_uav.examples.controllers.acados_nmpc.controller import AcadosNMPCController
+
+    # 1) Partial structural plant parameters fail loudly at construction.
+    with pytest.raises(ValueError, match="partial explicit plant parameters"):
+        AcadosNMPCController(mass=2.0)
+
+    # 2) Explicit linear_drag / drag_area overrides survive bind(ctx) over Universal Scene Description (USD) drag.
+    seen_drag: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+
+    def _fake_build_solver(self, *, linear_drag, drag_area, **_kwargs):
+        seen_drag.append((tuple(linear_drag), tuple(drag_area)))
+        return object()
+
+    monkeypatch.setattr(AcadosNMPCController, "_build_solver", _fake_build_solver)
+
+    class _NullRefGuidance(Component):
+        role = "guidance"
+
+        def __init__(self) -> None:
+            self.setpoint = Signal("setpoint", ReferenceTrajectory)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("guidance", "host", lambda _t: None, writes=(self.setpoint,))]
+
+    ctrl = AcadosNMPCController(linear_drag=(0.1, 0.0, 0.0), drag_area=(0.02, 0.03, 0.04))
+    with nx.Sim(
+        "quad",
+        scene="empty",
+        components=[GroundTruthEstimator(), _NullRefGuidance(), ctrl],
+        device="cpu",
+        log=False,
+        run_dir=tmp_path / "run_acados_drag_override",
+    ):
+        assert seen_drag == [((0.1, 0.0, 0.0), (0.02, 0.03, 0.04))]
+        assert ctrl.receipt_config()["linear_drag"] == [0.1, 0.0, 0.0]
+        assert ctrl.receipt_config()["drag_area"] == [0.02, 0.03, 0.04]

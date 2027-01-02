@@ -178,8 +178,8 @@ class AcadosNMPCController(Component):
         horizon=20,  # N=20 shooting nodes
         tf=1.0,  # horizon length [s] → node dt = tf/N = 50 ms
         reaction_k=0.05,
-        linear_drag=(0.0, 0.0, 0.0),
-        drag_area=(0.0, 0.0, 0.0),
+        linear_drag=None,
+        drag_area=None,
         air_density=STANDARD_AIR_DENSITY,
         q_pos=(200.0, 200.0, 500.0),
         q_att=(5.0, 5.0, 200.0),
@@ -194,8 +194,10 @@ class AcadosNMPCController(Component):
         self._tf = float(tf)
         self.node_dt = self._tf / self.N
         self._reaction_k = float(reaction_k)
-        self._init_linear_drag = tuple(float(x) for x in linear_drag)
-        self._init_drag_area = tuple(float(x) for x in drag_area)
+        self._explicit_linear_drag = None if linear_drag is None else tuple(float(x) for x in linear_drag)
+        self._explicit_drag_area = None if drag_area is None else tuple(float(x) for x in drag_area)
+        self._init_linear_drag = (0.0, 0.0, 0.0) if self._explicit_linear_drag is None else self._explicit_linear_drag
+        self._init_drag_area = (0.0, 0.0, 0.0) if self._explicit_drag_area is None else self._explicit_drag_area
         self._linear_drag = self._init_linear_drag
         self._drag_area = self._init_drag_area
         self._air_density = float(air_density)
@@ -208,7 +210,21 @@ class AcadosNMPCController(Component):
             [*self._q_pos, *self._q_att, *self._q_vel, *self._q_omega, *self._r_thrust], dtype=np.float64
         )
         self._pre_spin_hover = bool(pre_spin_hover)
-        self._explicit_plant = all(v is not None for v in (mass, inertia, rotor_offsets, turning_dirs, rotors, dt))
+        structural = {
+            "mass": mass,
+            "inertia": inertia,
+            "rotor_offsets": rotor_offsets,
+            "turning_dirs": turning_dirs,
+            "rotors": rotors,
+            "dt": dt,
+        }
+        provided = [k for k, v in structural.items() if v is not None]
+        if provided and len(provided) != len(structural):
+            raise ValueError(
+                f"AcadosNMPCController received partial explicit plant parameters ({', '.join(provided)}); "
+                f"supply all of ({', '.join(structural)}) or omit all to bind from USD"
+            )
+        self._explicit_plant = bool(provided)
         self.snapshot_every = int(snapshot_every)
         self.codegen_dir = str(codegen_dir or cache_root() / "acados_codegen" / "quad_nmpc")
         self.mass = None if mass is None else float(mass)
@@ -341,8 +357,10 @@ class AcadosNMPCController(Component):
             for prim, schema, attrs in stage_data.declarations
             if prim == airframe_path and schema == "NexusDragAPI"
         ]
-        linear_drag = tuple(float(sum(d.get("linear_drag", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
-        drag_area = tuple(float(sum(d.get("drag_area", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        usd_linear_drag = tuple(float(sum(d.get("linear_drag", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        usd_drag_area = tuple(float(sum(d.get("drag_area", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        linear_drag = self._explicit_linear_drag if self._explicit_linear_drag is not None else usd_linear_drag
+        drag_area = self._explicit_drag_area if self._explicit_drag_area is not None else usd_drag_area
         logger.info(f"acados-loop: mass={mass:.4f} kg")
         self._init_plant(
             mass=mass,
