@@ -875,6 +875,25 @@ def build_from_launch(
                     if req_peer in specs_by_name:
                         explicit_peer_instances.add(int(req_inst))
                         requested_from_preset = True
+        for spec in all_pin_specs:
+            if spec.instance is not None:
+                peer_req_fn = getattr(spec.instance, "requested_instance", None)
+                if callable(peer_req_fn) and (req_inst := peer_req_fn()) is not None:
+                    if isinstance(req_inst, bool) or not isinstance(req_inst, int):
+                        raise ValueError(
+                            f"{spec.prim}: instance must be an integer in 0..{instance.COUNT - 1}, got {req_inst!r}"
+                        )
+                    explicit_peer_instances.add(req_inst)
+            elif "instance" in spec.kwargs and spec.kwargs["instance"] is not None:
+                raw_inst = spec.kwargs["instance"]
+                if isinstance(raw_inst, bool) or not isinstance(raw_inst, int):
+                    err_cls = CatalogValueError if spec.prim in catalog_peer_keys else ValueError
+                    raise err_cls(
+                        f"{spec.prim}: instance must be an integer in 0..{instance.COUNT - 1}, got {raw_inst!r}"
+                    )
+                explicit_peer_instances.add(raw_inst)
+                if spec.prim in catalog_peer_keys:
+                    requested_from_preset = True
         if len(explicit_peer_instances) > 1:
             err_cls = CatalogValueError if requested_from_preset else ValueError
             raise err_cls(f"conflicting explicit peer instance requirements: {sorted(explicit_peer_instances)}")
@@ -1835,6 +1854,41 @@ def _resolve_preset_controllers(
     return updated, added, preset_kwarg_keys
 
 
+def _check_known_preset_peer_name(
+    preset_name: str,
+    raw_name: str,
+    canonical: str,
+    registry: Registry,
+    *,
+    known_peer_keys: set[str],
+) -> None:
+    """Check that a turned-off or skipped preset peer key names a registered peer without eager imports."""
+    if raw_name in known_peer_keys or canonical in known_peer_keys:
+        return
+    peer_cls = registry.resolve(canonical)
+    if peer_cls is None:
+        raise CatalogValueError(
+            f"preset {preset_name!r}: unknown peer {raw_name!r}; register it in Registry or NexusPlugin.peers"
+        )
+    if not is_peer(peer_cls):
+        raise CatalogValueError(
+            f"preset {preset_name!r}: peer {raw_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
+        )
+
+
+def _known_preset_peer_keys(*extra_sets: set[str] | frozenset[str]) -> set[str]:
+    """Return every peer name registered by core, plugins, shipped pins, or active callers without imports."""
+    keys: set[str] = (
+        merged_peer_names()
+        | set(pins.shipped())
+        | set(BUNDLED_PLUGIN.peers)
+        | {key for loaded in discover_plugins() for key in loaded.plugin.peers}
+    )
+    for extra in extra_sets:
+        keys.update(extra)
+    return keys
+
+
 def _check_preset_disabled_peers(
     preset_name: str,
     preset_spec: PresetSpec,
@@ -1843,29 +1897,18 @@ def _check_preset_disabled_peers(
     required_peer_names: set[str],
 ) -> None:
     """Check every turned-off peer key in ``preset_spec.peers`` without importing peer modules."""
-    known_peer_keys: set[str] = (
-        merged_peer_names()
-        | set(pins.shipped())
-        | set(BUNDLED_PLUGIN.peers)
-        | {key for loaded in discover_plugins() for key in loaded.plugin.peers}
-        | configured_peer_names
-        | required_peer_names
-    )
+    known_peer_keys = _known_preset_peer_keys(configured_peer_names, required_peer_names)
     for raw_name, peer_val in preset_spec.peers.items():
         if peer_val is not None:
             continue
         canonical = canonical_peer_name(raw_name)
-        if raw_name in known_peer_keys or canonical in known_peer_keys:
-            continue
-        peer_cls = registry.resolve(canonical)
-        if peer_cls is None:
-            raise CatalogValueError(
-                f"preset {preset_name!r}: unknown peer {raw_name!r}; register it in Registry or NexusPlugin.peers"
-            )
-        if not is_peer(peer_cls):
-            raise CatalogValueError(
-                f"preset {preset_name!r}: peer {raw_name!r} resolves to {peer_cls.__name__}, expected a Peer class"
-            )
+        _check_known_preset_peer_name(
+            preset_name,
+            raw_name,
+            canonical,
+            registry,
+            known_peer_keys=known_peer_keys,
+        )
 
 
 def _merge_checked_pins(name: str, checked_list: list[Any]) -> Any:
@@ -1953,11 +1996,19 @@ def _resolve_preset_peers(
     declared: list[PeerSpec] = []
     preset_kwarg_keys: dict[str, frozenset[str]] = {}
     skipped: set[str] = set()
+    known_peer_keys = _known_preset_peer_keys(explicit_peer_names)
     for peer_name, peer_val in preset_spec.peers.items():
         canonical = canonical_peer_name(peer_name)
         if peer_val is None and canonical not in explicit_enabled and peer_name not in explicit_enabled:
             continue
         if canonical in requested_disabled or peer_name in requested_disabled:
+            _check_known_preset_peer_name(
+                preset_name,
+                peer_name,
+                canonical,
+                registry,
+                known_peer_keys=known_peer_keys,
+            )
             skipped.add(canonical)
             continue
         if canonical in explicit_peer_names:

@@ -1572,3 +1572,29 @@ def test_cli_malformed_github_token_exits_cleanly_without_leaking_secret(tmp_pat
     assert "ghp_secret" not in msg
     assert "Injected" not in msg
     assert exc.value.__cause__ is None
+
+
+def test_cli_malformed_bracket_url_exits_cleanly_without_traceback(tmp_path, monkeypatch):
+    """A malformed URL that fails ``urlparse`` exits cleanly with ``nexus:`` and no traceback."""
+    from tests.usd import sensor_vehicle as sv
+
+    proj = tmp_path / "bad_url_proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  bad_url_quad:\n"
+        "    usd:\n"
+        '      url: "github://[owner]/repo/releases/v1/quad.usdz"\n'
+        f"      sha256: {'a' * 64}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--vehicle", "bad_url_quad", "--scene", sv.SCENE, "--device", "cpu"])
+    msg = str(exc.value.code)
+    assert msg.startswith("nexus: "), msg
+    assert "invalid asset URL" in msg
+    assert exc.value.__cause__ is None

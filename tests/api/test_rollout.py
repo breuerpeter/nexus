@@ -1613,3 +1613,36 @@ def test_rollout_open_loop_build_context_receives_canonical_device_and_cache_dir
         rollout_open_loop(usd, init, cmds, dt=0.01, device="cpu", cache_dir=explicit_cache)
     assert captured_scoped == ["cuda:0"]
     assert captured_ctx == [("cuda", explicit_cache)]
+
+
+def test_rollout_open_loop_skips_duplicate_bus_voltage_link_for_explicitly_wired_actuator(tmp_path) -> None:
+    """An added actuator declaring ``component_inputs() = {'bus_voltage': ('trace',)}`` gets one bus link, not two."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    class _WiredBusActuator(Component):
+        role = "actuator"
+        name = "bus_monitor_actuator"
+
+        def __init__(self) -> None:
+            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1, 4))
+            self.seen: list[np.ndarray] = []
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"bus_voltage": ("trace",)}
+
+        def _act(self, _tick) -> None:
+            self.seen.append(np.asarray(self.bus_voltage.read(), dtype=np.float32).reshape(4).copy())
+
+        def stages(self) -> list[Stage]:
+            return [Stage("bus_monitor", "host", self._act, reads=(self.bus_voltage,))]
+
+    usd = _quad_usd(tmp_path, "wired_bus_act.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+    monitor = _WiredBusActuator()
+
+    res = _roll(usd, init, cmds, bus_voltage=22.0, components=[monitor])
+    assert res.position.shape == (1, 5, 3)
+    assert len(monitor.seen) == 4
+    np.testing.assert_allclose(np.stack(monitor.seen, axis=0), np.full((4, 4), 22.0, dtype=np.float32), atol=1e-5)

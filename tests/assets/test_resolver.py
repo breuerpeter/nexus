@@ -2719,3 +2719,89 @@ def test_github_token_rejects_whitespace_and_control_chars_without_leaking_secre
     assert "ghp_secret" not in str(exc_val.value)
     assert "Injected" not in str(exc_val.value)
     assert exc_val.value.__cause__ is None
+
+
+def test_swapped_symlink_dependencies_change_hashes_and_fail_receipt_verification(tmp_path):
+    """Swapping two symlinks to distinct calibration files updates dependency digests and fails receipt verification."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import local_usd_dependencies, stage_hash
+    from nexus_uav._src.config.catalog import _materialize_asset, load_catalog
+
+    cal_a = tmp_path / "cal_a.usda"
+    cal_a.write_text('#usda 1.0\n(\n    defaultPrim = "Cal"\n)\ndef Xform "Cal"\n{\n    custom float gain = 1.0\n}\n')
+    cal_b = tmp_path / "cal_b.usda"
+    cal_b.write_text('#usda 1.0\n(\n    defaultPrim = "Cal"\n)\ndef Xform "Cal"\n{\n    custom float gain = 9.0\n}\n')
+
+    left = tmp_path / "left.usda"
+    right = tmp_path / "right.usda"
+    left.symlink_to(cal_a)
+    right.symlink_to(cal_b)
+
+    veh = tmp_path / "veh.usda"
+    veh.write_text(
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n'
+        "{\n"
+        '    def Xform "Left" (\n        prepend references = @./left.usda@\n    ) {}\n'
+        '    def Xform "Right" (\n        prepend references = @./right.usda@\n    ) {}\n'
+        "}\n"
+    )
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text("vehicles:\n  v:\n    usd: { path: veh.usda }\n")
+
+    deps_before = local_usd_dependencies(veh)
+    hash_before = stage_hash(veh)
+    assert deps_before == {"left.usda": sha256_file(cal_a), "right.usda": sha256_file(cal_b)}
+
+    cat = load_catalog(cat_file)
+    ref = cat.vehicles["v"].usd
+    assert ref is not None
+    assert _materialize_asset(ref) == veh.resolve()
+
+    # Swap symlink targets: same file bytes on disk, opposite authored bindings.
+    left.unlink()
+    right.unlink()
+    left.symlink_to(cal_b)
+    right.symlink_to(cal_a)
+
+    deps_after = local_usd_dependencies(veh)
+    hash_after = stage_hash(veh)
+    assert deps_after == {"left.usda": sha256_file(cal_b), "right.usda": sha256_file(cal_a)}
+    assert deps_after != deps_before
+    assert hash_after != hash_before
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        _materialize_asset(ref)
+
+    # Wrapper files with the same bytes reached through swapped symlinks still distinguish their distinct child assets.
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "cal.bin").write_bytes(b"calib-a")
+    (dir_b / "cal.bin").write_bytes(b"calib-b")
+    wrap_text = '#usda 1.0\n(\n    defaultPrim = "Wrap"\n)\ndef Xform "Wrap"\n{\n    asset nexus:cal = @./cal.bin@\n}\n'
+    (dir_a / "wrap.usda").write_text(wrap_text)
+    (dir_b / "wrap.usda").write_text(wrap_text)
+    w_left = tmp_path / "w_left.usda"
+    w_right = tmp_path / "w_right.usda"
+    w_left.symlink_to(dir_a / "wrap.usda")
+    w_right.symlink_to(dir_b / "wrap.usda")
+    veh_wrap = tmp_path / "veh_wrap.usda"
+    veh_wrap.write_text(
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n'
+        "{\n"
+        '    def Xform "Left" (\n        prepend references = @./w_left.usda@\n    ) {}\n'
+        '    def Xform "Right" (\n        prepend references = @./w_right.usda@\n    ) {}\n'
+        "}\n"
+    )
+    wrap_deps_before = local_usd_dependencies(veh_wrap)
+    w_left.unlink()
+    w_right.unlink()
+    w_left.symlink_to(dir_b / "wrap.usda")
+    w_right.symlink_to(dir_a / "wrap.usda")
+    wrap_deps_after = local_usd_dependencies(veh_wrap)
+    assert wrap_deps_after != wrap_deps_before

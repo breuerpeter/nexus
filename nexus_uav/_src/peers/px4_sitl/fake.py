@@ -93,6 +93,10 @@ class Px4Fake:
             extra["serial"] = dict(ctx.serial)
         return cls(**attrs, **extra)
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> Px4Fake:
         """Bind a Python-constructed :class:`Px4Fake` to the run's instance, serial links, and vehicle metadata."""
         bound_instance = ctx.run_instance
@@ -118,18 +122,21 @@ class Px4Fake:
     def __init__(
         self,
         *,
-        instance: int = 0,
+        instance: int | None = None,
         serial: Mapping[str, str] = (),
         serial_slots: Sequence[str] = (),
         params: Sequence[str] = (),
         has_battery: bool = False,
         **run: Any,
     ) -> None:
-        if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT:
+        if instance is not None and (
+            isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT
+        ):
             raise ValueError(f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {instance!r}")
         if not isinstance(has_battery, bool):
             raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
-        self.instance = instance
+        self._explicit_instance: int | None = instance
+        self.instance = 0 if instance is None else instance
         self._init_serial = dict(serial)
         self._init_serial_slots = tuple(serial_slots)
         self._init_params = tuple(params)

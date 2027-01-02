@@ -99,7 +99,9 @@ class Peer(Protocol):
     for host execution during build preflight, before any run folder creation, instance claim, or
     peer startup (so ``clean=True`` never wipes another peer's store before aborting). Optional
     ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
-    schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Setting
+    schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Optional
+    ``requested_instance()`` returns an explicit run instance index (or ``None`` for automatic allocation) so
+    Python peer instances such as ``Px4Sitl(instance=3)`` claim that exact instance before startup. Setting
     ``uses_instance = False`` marks an instance-independent service (such as the in-process render stage)
     so it doesn't claim a numbered run instance on its own. Setting
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional

@@ -796,6 +796,7 @@ def rollout_open_loop(
                         "use Sim(..., components=[...], peers=[...]) for runs that need peers"
                     )
 
+            wired_bus_readers = {id(link[0]) for link in links if len(link) >= 2 and link[1] == "bus_voltage"}
             use_per_rotor_bus = bus_v is not None and used_modular
             if use_per_rotor_bus:
                 channel_to_idx = {r.channel: idx for idx, r in enumerate(declared)}
@@ -803,7 +804,7 @@ def rollout_open_loop(
                 comp_to_prim = {id(c): p for p, comps in by_prim.items() for c in comps}
                 bus_links = []
                 for comp in cmd_els:
-                    if not assembly._reads(comp, "bus_voltage"):
+                    if id(comp) in wired_bus_readers or not assembly._reads(comp, "bus_voltage"):
                         continue
                     prim = comp_to_prim.get(id(comp))
                     idx = prim_to_idx.get(prim) if prim is not None else None
@@ -816,7 +817,7 @@ def rollout_open_loop(
                 fused_links = [
                     (comp, "bus_voltage", controller, "bus_voltage")
                     for comp in act_els
-                    if assembly._reads(comp, "bus_voltage")
+                    if id(comp) not in wired_bus_readers and assembly._reads(comp, "bus_voltage")
                 ]
                 links = [*links, *fused_links]
             recorder = Recorder(staging=min(steps + 1, 1024))

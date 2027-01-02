@@ -417,6 +417,29 @@ def _escape_usda_single(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _escape_usda_triple(text: str) -> str:
+    """Escape backslashes, runs of three or more double quotes, and trailing double quotes for triple-quoted docs."""
+    escaped = text.replace("\\", "\\\\")
+    out: list[str] = []
+    i = 0
+    n = len(escaped)
+    while i < n:
+        if escaped[i] == '"':
+            j = i
+            while j < n and escaped[j] == '"':
+                j += 1
+            run = j - i
+            if run >= 3 or j == n:
+                out.append('\\"' * run)
+            else:
+                out.append('"' * run)
+            i = j
+        else:
+            out.append(escaped[i])
+            i += 1
+    return "".join(out)
+
+
 def _format_usda_doc(doc: str, indent: str, *, value_range: str = "", units: str = "") -> str:
     if value_range or units:
         lines = [doc] if doc else []
@@ -433,11 +456,11 @@ def _format_usda_doc(doc: str, indent: str, *, value_range: str = "", units: str
         rendered = f"\n{indent}".join(line if line else "" for line in body_lines)
         # Keep blank lines free of trailing spaces.
         rendered = "\n".join(line.rstrip() if not line.strip() else line for line in rendered.splitlines())
-        return f'"""{rendered}"""'
+        return f'"""{_escape_usda_triple(rendered)}"""'
     if "\n" in doc:
         rendered = f"\n{indent}".join(doc.splitlines())
         rendered = "\n".join(line.rstrip() if not line.strip() else line for line in rendered.splitlines())
-        return f'"""{rendered}"""'
+        return f'"""{_escape_usda_triple(rendered)}"""'
     return f'"{_escape_usda_single(doc)}"'
 
 

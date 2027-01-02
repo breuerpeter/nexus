@@ -884,3 +884,44 @@ print(json.dumps({{
         "wind_scale": 2.25,
         "linear_drag": [0.1, 0.2, 0.3],
     }
+
+
+def test_schema_gen_triple_quoted_doc_escapes_backslashes_and_quotes_losslessly(tmp_path: Path):
+    """Triple-quoted docstrings escape backslashes, triple quotes, and trailing quotes cleanly for OpenUSD."""
+    import subprocess
+    import sys
+
+    from nexus_uav.sdk import Attr, Schema
+
+    class _EscapedDocAPI(Schema):
+        schema_id = "EscapedDocAPI"
+        applies_to = ("Xformable",)
+        alpha_gain: float = Attr(0.0, doc=r"Gain in \alpha units.", units="none")
+        quoted_gain: float = Attr(1.0, doc='Has """triple""" quotes and ends with "', units="none")
+        multiline_note: float = Attr(2.0, doc='Line 1 with \\beta\nLine 2 ending with ""')
+
+    out_dir = tmp_path / "esc_doc_plug"
+    generate_schema_files([_EscapedDocAPI], out_dir, plugin_name="esc_doc_plug", validate=True)
+
+    probe_code = f"""
+import json
+from pxr import Plug, Usd
+import nexus_uav._src.usd
+
+Plug.Registry().RegisterPlugins([{str(out_dir)!r}])
+defn = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("EscapedDocAPI")
+assert defn is not None
+docs = {{
+    name: defn.GetAttributeDefinition(name).GetDocumentation()
+    for name in ("nexus:alphaGain", "nexus:quotedGain", "nexus:multilineNote")
+}}
+print(json.dumps(docs))
+"""
+    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    docs = json.loads(proc.stdout.strip())
+    assert r"Gain in \alpha units." in docs["nexus:alphaGain"]
+    assert "Units: none" in docs["nexus:alphaGain"]
+    assert 'Has """triple""" quotes and ends with "' in docs["nexus:quotedGain"]
+    assert "Line 1 with \\beta" in docs["nexus:multilineNote"]
+    assert docs["nexus:multilineNote"].endswith('Line 2 ending with ""')

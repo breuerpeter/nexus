@@ -6903,3 +6903,96 @@ def test_px4_instance_range_enforces_valid_mavlink_system_ids(tmp_path, monkeypa
             run_dir=tmp_path / "run_bad_inst",
         )
     assert not (tmp_path / "run_bad_inst").exists()
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_python_peer_explicit_instance_claimed_and_conflicts_rejected(tmp_path, monkeypatch):
+    """Explicit ``instance=`` on Python peers claims that exact run instance and rejects conflicts before startup."""
+    import nexus_uav as nx
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.peers import instance as instance_mod
+    from nexus_uav._src.peers.px4_sitl import HIL_PORT
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.vehicle.controllers.px4 import Px4MavlinkController
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+
+    # 1) Sim(..., preset="sitl", peers=[Px4Fake(instance=3)]) claims instance 3 and binds controller + peer to 3.
+    peer3 = Px4Fake(instance=3)
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        peers=[peer3],
+        run_dir=tmp_path / "run_inst3",
+    ) as sim:
+        assert sim._orch is not None
+        ctrls = [c for c in sim._orch.engine.controllers if isinstance(c, Px4MavlinkController)]
+        assert len(ctrls) == 1
+        assert ctrls[0].instance == 3
+        assert ctrls[0].port == HIL_PORT + 3
+        assert ctrls[0].target_system == 4
+        assert peer3.instance == 3
+
+    # 2) Held instance 3 fails fast before Px4Sitl(instance=3, clean=True) starts or wipes instance 0's store.
+    store0 = tmp_path / "home" / ".cache" / "nexus" / "px4_sitl" / "0" / "parameters.bson"
+    store0.parent.mkdir(parents=True)
+    store0.write_bytes(b"keep-instance-0")
+    with instance_mod.claim_instance(instance=3):
+        with pytest.raises(RunError, match="requested run instance 3 is already in use"):
+            with nx.Sim(
+                veh,
+                scene=sv.SCENE,
+                preset="sitl",
+                device="cpu",
+                peers=[Px4Sitl(airframe="iris", instance=3, clean=True)],
+                run_dir=tmp_path / "run_held3",
+            ):
+                pass
+    assert store0.read_bytes() == b"keep-instance-0"
+
+    # 3) Conflicting explicit component and peer instances fail loudly before startup.
+    with pytest.raises(ValueError, match=r"conflicting explicit peer instance requirements.*\[1, 2\]"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[Px4MavlinkController(instance=1)],
+            peers=[Px4Fake(instance=2)],
+            run_dir=tmp_path / "run_conflict",
+        ):
+            pass
+    assert not (tmp_path / "run_conflict").exists()
+
+
+def test_preset_disabled_typo_peer_rejected_with_no_peer_override(tmp_path, monkeypatch):
+    """Disabling a typo peer name from a preset with ``peers={name: None}`` still raises ``CatalogValueError``."""
+    from nexus_uav._src.config.catalog import CatalogValueError
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n  typo_preset:\n    controllers: [px4]\n    peers:\n      px4_silt: {}\n",
+        encoding="utf-8",
+    )
+    reg = sv.components(px4=_PresetTestController)
+    with pytest.raises(CatalogValueError, match=r"unknown peer 'px4_silt'"):
+        L.build_from_launch(
+            LaunchConfig(
+                vehicle=veh,
+                scene=sv.SCENE,
+                catalog=str(cat),
+                preset="typo_preset",
+                peers={"px4_silt": None},
+                runtime={"device": "cpu"},
+            ),
+            components=reg,
+            run_dir=tmp_path / "run_typo_peer",
+        )
+    assert not (tmp_path / "run_typo_peer").exists()

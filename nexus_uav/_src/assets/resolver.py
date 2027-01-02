@@ -422,10 +422,14 @@ def fetch(
         or Path(sha256).name != sha256
     ):
         raise AssetValueError(f"invalid asset sha256 {sha256!r}: must be a single safe path segment")
+    try:
+        parsed_url = urllib.parse.urlparse(url)
+    except ValueError as exc:
+        raise AssetValueError(f"invalid asset URL {url!r}: {exc}") from exc
     if filename is not None:
         name = filename
     else:
-        name = os.path.basename(urllib.parse.urlparse(url).path) or "asset"
+        name = os.path.basename(parsed_url.path) or "asset"
     if (
         not isinstance(name, str)
         or not name
@@ -449,7 +453,7 @@ def fetch(
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{aux_tag}.", suffix=".tmp", dir=dst.parent)
         tmp = Path(tmp_name)
         try:
-            scheme = urllib.parse.urlparse(url).scheme
+            scheme = parsed_url.scheme
             if scheme == "s3":
                 os.close(tmp_fd)
                 s3_creds = credentials if credentials is not None else resolve_auth_callable(auth, "s3")
@@ -618,31 +622,71 @@ def _collect_asset_paths(
                 out.append(item.path)
 
 
-def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
-    """Recursively collect existing local host files reached by a USD file's sublayers, references, payloads,
-    asset-valued attributes, and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
+def _logical_local_usd_path(layer_path: Path, raw_ref: str, dep_path: Path, ar_mod: Any) -> Path:
+    """Return the un-resolved local filesystem path for *raw_ref* anchored at *layer_path*, preserving symlinks."""
+    raw_outer = ar_mod.SplitPackageRelativePathOuter(raw_ref)[0] if ar_mod.IsPackageRelativePath(raw_ref) else raw_ref
+    if not raw_outer or "://" in raw_outer or raw_outer.startswith("anon:"):
+        return dep_path
+    is_relative = (
+        not Path(raw_outer).is_absolute()
+        and not raw_outer.startswith(("/", "\\"))
+        and ":" not in raw_outer.split("/", 1)[0].split("\\", 1)[0]
+    )
+    if is_relative:
+        candidate = Path(os.path.normpath(os.path.join(str(layer_path.parent), raw_outer)))
+        try:
+            if candidate.is_file() and candidate.resolve() == dep_path:
+                return candidate
+        except OSError:
+            pass
+    elif Path(raw_outer).is_absolute():
+        candidate = Path(os.path.normpath(raw_outer))
+        try:
+            if candidate.is_file() and candidate.resolve() == dep_path:
+                return candidate
+        except OSError:
+            pass
+    try:
+        ar_resolved = str(ar_mod.GetResolver().Resolve(raw_outer))
+    except Exception:
+        ar_resolved = ""
+    if ar_resolved:
+        ar_outer = (
+            ar_mod.SplitPackageRelativePathOuter(ar_resolved)[0]
+            if ar_mod.IsPackageRelativePath(ar_resolved)
+            else ar_resolved
+        )
+        candidate = Path(os.path.normpath(ar_outer))
+        try:
+            if candidate.is_file() and candidate.resolve() == dep_path:
+                return candidate
+        except OSError:
+            pass
+    return dep_path
 
-    Reads each layer through ``Sdf.Layer.OpenAsAnonymous`` under a root-anchored ``Ar.ResolverContext`` so
-    globally cached layers with unsaved edits remain untouched and root-relative search paths match
-    ``Usd.Stage.Open``. Returns an ordered list of unique resolved :class:`Path` objects, excluding ``path``
-    itself. Returns ``[]`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
-    """
+
+def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str, str]]:
+    """Collect both deduplicated resolved host dependency paths and authored-path-bound sha256 digests."""
     root_path = Path(path).resolve()
     if root_path.suffix.lower() not in USD_LAYER_EXTENSIONS or not root_path.is_file():
-        return []
+        return [], {}
     # Fast path for plain-text .usda files without any @asset@ paths, avoiding a pxr import on simple overlays.
     if root_path.suffix.lower() == ".usda" and b"@" not in root_path.read_bytes():
-        return []
+        return [], {}
     try:
         from pxr import Ar, Sdf
     except ImportError:
-        return []
+        return [], {}
 
+    root_dir = root_path.parent
     deps: list[Path] = []
-    visited: set[Path] = {root_path}
+    seen_paths: set[Path] = {root_path}
+    digest_by_path: dict[Path, str] = {}
+    keyed_digests: dict[str, str] = {}
+    visited_layers: set[tuple[str, Path]] = {("", root_path)}
     asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
 
-    def _walk(layer_path: Path) -> None:
+    def _walk(layer_path: Path, layer_prefix: str) -> None:
         try:
             layer = Sdf.Layer.OpenAsAnonymous(str(layer_path))
         except Exception:
@@ -685,34 +729,54 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
 
         for raw_ref in referenced:
             dep_path = resolve_local_usd_asset(layer, raw_ref, anchor_path=layer_path)
-            if dep_path is None or dep_path in visited:
+            if dep_path is None:
                 continue
-            visited.add(dep_path)
-            deps.append(dep_path)
-            if dep_path.suffix.lower() in USD_LAYER_EXTENSIONS:
-                _walk(dep_path)
+            logical_path = _logical_local_usd_path(layer_path, raw_ref, dep_path, Ar)
+            if dep_path == root_path and logical_path == root_path:
+                continue
+            if dep_path not in seen_paths:
+                seen_paths.add(dep_path)
+                deps.append(dep_path)
+            digest = digest_by_path.get(dep_path)
+            if digest is None:
+                digest = sha256_file(dep_path)
+                digest_by_path[dep_path] = digest
+            logical_rel = Path(os.path.relpath(logical_path, root_dir)).as_posix()
+            dep_key = f"{layer_prefix} -> {logical_rel}" if layer_prefix else logical_rel
+            keyed_digests[dep_key] = digest
+            child_prefix = dep_key if (layer_prefix or logical_path != dep_path) else ""
+            if dep_path.suffix.lower() in USD_LAYER_EXTENSIONS and (child_prefix, dep_path) not in visited_layers:
+                visited_layers.add((child_prefix, dep_path))
+                _walk(dep_path, child_prefix)
 
     with Ar.ResolverContextBinder(resolver_context_for_asset(root_path)):
         try:
-            _walk(root_path)
+            _walk(root_path, "")
         except UsdAssetResolutionError as exc:
             raise AssetError(str(exc)) from exc
-    return deps
+    return deps, dict(sorted(keyed_digests.items()))
+
+
+def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
+    """Recursively collect existing local host files reached by a USD file's sublayers, references, payloads,
+    asset-valued attributes, and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
+
+    Reads each layer through ``Sdf.Layer.OpenAsAnonymous`` under a root-anchored ``Ar.ResolverContext`` so
+    globally cached layers with unsaved edits remain untouched and root-relative search paths match
+    ``Usd.Stage.Open``. Returns an ordered list of unique resolved :class:`Path` objects, excluding ``path``
+    itself. Returns ``[]`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
+    """
+    return _walk_local_usd_dependencies(path)[0]
 
 
 def local_usd_dependencies(path: str | Path) -> dict[str, str]:
     """Recursively hash external local sublayers, references, payloads, and ``variantSets`` of a local USD file.
 
-    Returns a sorted mapping of relative slash-separated paths (relative to ``path.parent``) to sha256 hex digests.
-    Returns ``{}`` for non-USD files, self-contained ``.usdz`` archives, or when ``pxr`` isn't installed.
+    Returns a sorted mapping of relative slash-separated logical paths (preserving authored symlink paths relative
+    to ``path.parent``) to sha256 hex digests. Returns ``{}`` for non-USD files, self-contained ``.usdz``
+    archives, or when ``pxr`` isn't installed.
     """
-    root_path = Path(path).resolve()
-    root_dir = root_path.parent
-    deps = {
-        Path(os.path.relpath(dep_path, root_dir)).as_posix(): sha256_file(dep_path)
-        for dep_path in collect_local_usd_dependencies(root_path)
-    }
-    return dict(sorted(deps.items()))
+    return _walk_local_usd_dependencies(path)[1]
 
 
 def _check_payload_prim(

@@ -404,6 +404,10 @@ class Px4Sitl(ContainerPeer):
         has_bat = ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
         return super().from_usd(ctx, {**attrs, "has_battery": has_bat})
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> Px4Sitl:
         """Bind a Python-constructed :class:`Px4Sitl` to the run's pin, instance, log dir, serial links, and metadata."""
         init_state = (
@@ -415,6 +419,7 @@ class Px4Sitl(ContainerPeer):
             self._init_params,
             self._init_backend,
             self._init_ptrace,
+            self._explicit_instance,
         )
         airframe = self._init_airframe or str(ctx.vehicle_metadata.get("px4_airframe") or "")
         params = self._init_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
@@ -446,6 +451,7 @@ class Px4Sitl(ContainerPeer):
             self._init_params,
             self._init_backend,
             self._init_ptrace,
+            self._explicit_instance,
         ) = init_state
         return self
 
@@ -454,7 +460,7 @@ class Px4Sitl(ContainerPeer):
         *,
         airframe: str = "",
         pin: PeerPin | None = None,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: Path | None = None,
         serial: Mapping[str, str] = (),
         serial_slots: Sequence[str] = (),
@@ -465,8 +471,12 @@ class Px4Sitl(ContainerPeer):
         ptrace: bool | None = None,
         **run: Any,
     ) -> None:
-        if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT:
+        if instance is not None and (
+            isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT
+        ):
             raise ValueError(f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {instance!r}")
+        self._explicit_instance: int | None = instance
+        resolved_instance = 0 if instance is None else instance
         if not isinstance(airframe, str):
             raise ValueError(f"px4_sitl airframe must be a string, got {airframe!r}")
         if clean is not None and not isinstance(clean, bool):
@@ -504,9 +514,9 @@ class Px4Sitl(ContainerPeer):
                 raise ValueError(
                     "px4_sitl has no airframe; set px4_airframe in catalog metadata or pass airframe=... to Px4Sitl"
                 )
-            super().__init__(instance=instance, log_dir=log_dir)
+            super().__init__(instance=resolved_instance, log_dir=log_dir)
         else:
-            self.instance = int(instance)
+            self.instance = resolved_instance
             self.dir = None
             self.log_path = None
             self._container = None
