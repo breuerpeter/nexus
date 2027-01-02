@@ -257,7 +257,7 @@ class Radio(ContainerPeer):
     name = "radio"
     clock = "free"
 
-    def __init__(self, *, instance=0, log_dir=None, **run):
+    def __init__(self, *, instance: int | None = None, log_dir=None, **run):
         super().__init__(instance=instance, log_dir=log_dir)
 
     def run_options(self):

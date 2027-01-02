@@ -676,7 +676,7 @@ class OusterUdpPeer:
         lidar_prim = ctx.inputs[_SIGNAL_LIDAR][0]
         intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
         stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
-        merged = dict(attrs)
+        merged: dict[str, Any] = dict(attrs)
         if merged.get("prod_line") is None and stage_line is not None:
             merged["prod_line"] = stage_line
         if merged.get("prod_sn") is None and stage_sn is not None:
@@ -685,8 +685,7 @@ class OusterUdpPeer:
         imu_xform: list[float] | None = None
         if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
             imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
-        return cls(
-            **merged,
+        merged.update(
             instance=ctx.run_instance,
             log_dir=ctx.run_dir,
             inputs=ctx.input_names,
@@ -695,6 +694,7 @@ class OusterUdpPeer:
             imu_mount_rotation=imu_rot,
             imu_to_sensor_transform=imu_xform,
         )
+        return cls(**merged)
 
     def requested_instance(self) -> int | None:
         """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""

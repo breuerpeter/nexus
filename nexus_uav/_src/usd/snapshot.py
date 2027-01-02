@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -564,6 +564,156 @@ def _iter_asset_strings(value: Any, asset_path_cls: type, asset_array_cls: type,
     return []
 
 
+def _iter_clip_refs(
+    prim_spec: Any,
+    asset_path_cls: type,
+    asset_array_cls: type,
+    value_block_cls: type,
+) -> tuple[list[str], list[str]]:
+    """Return ``(asset_refs, template_refs)`` authored in ``prim_spec``'s OpenUSD ``clips`` metadata."""
+    if not prim_spec.HasInfo("clips"):
+        return [], []
+    clips_info = prim_spec.GetInfo("clips")
+    if not isinstance(clips_info, Mapping):
+        return [], []
+    asset_refs: list[str] = []
+    template_refs: list[str] = []
+    for clip_set in clips_info.values():
+        if not isinstance(clip_set, Mapping):
+            continue
+        for key in ("assetPaths", "manifestAssetPath"):
+            if key in clip_set:
+                asset_refs.extend(_iter_asset_strings(clip_set[key], asset_path_cls, asset_array_cls, value_block_cls))
+        template = clip_set.get("templateAssetPath")
+        if isinstance(template, str) and template:
+            if "#" in template:
+                template_refs.append(template)
+            else:
+                asset_refs.append(template)
+    return asset_refs, template_refs
+
+
+def _resolve_clip_template_dir(
+    template: str,
+    anchor_path: Path,
+    search_paths: Sequence[str] = (),
+) -> tuple[Path | None, str, bool]:
+    """Return ``(resolved_dir, basename, is_anchor_local)`` for a ``templateAssetPath`` containing ``#``."""
+    if not template or "://" in template or template.startswith("anon:"):
+        return None, "", True
+    norm = template.replace("\\", "/")
+    dir_part, base_name = posixpath.split(norm)
+    if not base_name:
+        return None, "", True
+    if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
+        return Path(dir_part).resolve(), base_name, True
+    if dir_part and ":" in dir_part.split("/", 1)[0]:
+        return None, "", True
+    anchor_parent = anchor_path.resolve().parent
+    local_dir = (anchor_parent / (dir_part or ".")).resolve()
+    if local_dir.is_dir():
+        return local_dir, base_name, True
+    is_explicit = dir_part.startswith(("./", "../")) or dir_part in (".", "..", "")
+    if not is_explicit:
+        for sp in (
+            *search_paths,
+            *(p for p in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep) if p),
+        ):
+            sp_dir = (Path(sp) / dir_part).resolve()
+            if sp_dir.is_dir():
+                return sp_dir, base_name, False
+    return local_dir, base_name, True
+
+
+def _rewrite_clip_template(
+    template: str,
+    *,
+    anchor_path: Path,
+    resolve_target: Callable[[str], str | None],
+    search_paths: Sequence[str] = (),
+) -> str | None:
+    """Anchor or resolve a relative ``templateAssetPath`` string in ``clips`` metadata."""
+    if not template or "://" in template or template.startswith("anon:"):
+        return None
+    if "#" not in template:
+        return resolve_target(template)
+    norm = template.replace("\\", "/")
+    dir_part, _ = posixpath.split(norm)
+    if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
+        return None
+    parent_dir, base_name, _ = _resolve_clip_template_dir(template, anchor_path, search_paths)
+    if parent_dir is None or not base_name:
+        return None
+    return str(parent_dir / base_name)
+
+
+def _rewrite_clips_info(
+    prim_spec: Any,
+    *,
+    anchor_path: Path,
+    resolve_target: Callable[[str], str | None],
+    asset_path_cls: type,
+    asset_array_cls: type,
+    value_block_cls: type,
+    search_paths: Sequence[str] = (),
+) -> None:
+    """Rewrite relative/search-path value-clip paths in ``prim_spec``'s ``clips`` metadata in place."""
+    if not prim_spec.HasInfo("clips"):
+        return
+    clips_info = prim_spec.GetInfo("clips")
+    if not isinstance(clips_info, Mapping):
+        return
+    new_clips: dict[str, Any] = {}
+    clips_changed = False
+    for set_name, clip_set in clips_info.items():
+        if not isinstance(clip_set, Mapping):
+            new_clips[set_name] = clip_set
+            continue
+        new_set = dict(clip_set)
+        set_changed = False
+        for key in ("assetPaths", "manifestAssetPath"):
+            if key not in new_set:
+                continue
+            val = new_set[key]
+            if val is None or isinstance(val, value_block_cls):
+                continue
+            if isinstance(val, asset_path_cls):
+                if val.path:
+                    rep = resolve_target(val.path)
+                    if rep is not None and rep != val.path:
+                        new_set[key] = asset_path_cls(rep)
+                        set_changed = True
+            elif isinstance(val, asset_array_cls):
+                out_items: list[Any] = []
+                arr_changed = False
+                for item in val:
+                    if isinstance(item, asset_path_cls) and item.path:
+                        rep = resolve_target(item.path)
+                        if rep is not None and rep != item.path:
+                            out_items.append(asset_path_cls(rep))
+                            arr_changed = True
+                            continue
+                    out_items.append(item)
+                if arr_changed:
+                    new_set[key] = asset_array_cls(out_items)
+                    set_changed = True
+        template = new_set.get("templateAssetPath")
+        if isinstance(template, str) and template:
+            rep_tpl = _rewrite_clip_template(
+                template,
+                anchor_path=anchor_path,
+                resolve_target=resolve_target,
+                search_paths=search_paths,
+            )
+            if rep_tpl is not None and rep_tpl != template:
+                new_set["templateAssetPath"] = rep_tpl
+                set_changed = True
+        new_clips[set_name] = new_set if set_changed else clip_set
+        clips_changed = clips_changed or set_changed
+    if clips_changed:
+        prim_spec.SetInfo("clips", new_clips)
+
+
 def _context_search_paths(ctx: Any) -> tuple[str, ...]:
     """Return normalized search paths carried by *ctx*'s ``Ar.DefaultResolverContext`` items."""
     from pxr import Ar
@@ -634,6 +784,7 @@ def materialize_self_contained_source(
         visiting.add(layer_path)
         try:
             raw_arcs: list[tuple[str, bool]] = [(sub, False) for sub in anon.subLayerPaths]
+            clip_templates: list[str] = []
 
             def _scan_prim(prim_spec: Any) -> None:
                 for list_op in (prim_spec.referenceList, prim_spec.payloadList):
@@ -641,6 +792,9 @@ def materialize_self_contained_source(
                         for item in getattr(list_op, field):
                             if item.assetPath:
                                 raw_arcs.append((item.assetPath, False))
+                clip_assets, clip_tpls = _iter_clip_refs(prim_spec, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock)
+                raw_arcs.extend((path_str, False) for path_str in clip_assets)
+                clip_templates.extend(clip_tpls)
                 for attr_spec in prim_spec.attributes:
                     if attr_spec.typeName not in asset_types:
                         continue
@@ -692,6 +846,10 @@ def materialize_self_contained_source(
                     if not _is_anchor_local(layer_path, raw_ref, target_path):
                         needs_rewrite = True
                 elif not _is_anchor_local(layer_path, raw_ref, target_path):
+                    needs_rewrite = True
+            for tpl in clip_templates:
+                _, _, is_local = _resolve_clip_template_dir(tpl, layer_path, search_paths)
+                if not is_local:
                     needs_rewrite = True
 
             if not needs_rewrite:
@@ -759,6 +917,16 @@ def materialize_self_contained_source(
                             new_payloads.append(new_pl)
                         if changed:
                             setattr(prim_spec.payloadList, field, new_payloads)
+
+                _rewrite_clips_info(
+                    prim_spec,
+                    anchor_path=layer_path,
+                    resolve_target=_resolve_rewritten_target,
+                    asset_path_cls=Sdf.AssetPath,
+                    asset_array_cls=Sdf.AssetPathArray,
+                    value_block_cls=Sdf.ValueBlock,
+                    search_paths=search_paths,
+                )
 
                 for attr_spec in prim_spec.attributes:
                     if attr_spec.typeName not in asset_types:
@@ -967,6 +1135,16 @@ def clone_anonymous_layer_stack(
                             new_payloads.append(new_pl)
                         if changed:
                             setattr(prim_spec.payloadList, field, new_payloads)
+
+                _rewrite_clips_info(
+                    prim_spec,
+                    anchor_path=layer_path,
+                    resolve_target=_resolve_arc_target,
+                    asset_path_cls=Sdf.AssetPath,
+                    asset_array_cls=Sdf.AssetPathArray,
+                    value_block_cls=Sdf.ValueBlock,
+                    search_paths=_context_search_paths(resolver_ctx),
+                )
 
                 for attr_spec in prim_spec.attributes:
                     if attr_spec.typeName not in asset_types:

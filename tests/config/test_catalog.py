@@ -1275,3 +1275,65 @@ def test_project_catalog_without_assets_base_preserves_bundled_assets_base(tmp_p
         ]
     )
     assert merged_override.assets.base == "https://example.invalid/custom-assets"
+
+
+def test_preset_spec_model_dump_preserves_local_path_with_empty_dependencies(tmp_path, monkeypatch):
+    """Round-tripping a ``PresetSpec`` with a plain local ``.usda`` (no dependencies) keeps ``local_path`` offline."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.config import LaunchConfig, resolve
+    from nexus_uav._src.config.catalog import PresetSpec
+    from nexus_uav._src.core.errors import AssetValueError
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = proj / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh" {}\n', encoding="utf-8")
+    scn = proj / "scene.usda"
+    scn.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n', encoding="utf-8")
+    cal = proj / "calibration.usda"
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom float trimGain = 2.25\n}\n', encoding="utf-8")
+
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n"
+        "  v:\n"
+        "    usd: { path: veh.usda }\n"
+        "scenes:\n"
+        "  s:\n"
+        "    usd: { path: scene.usda }\n"
+        "presets:\n"
+        "  cal:\n"
+        "    layers:\n"
+        "      - { path: calibration.usda }\n",
+        encoding="utf-8",
+    )
+    src_cat = Catalog.from_yaml(cat_path)
+    orig_layer = src_cat.presets["cal"].layers[0]
+    assert orig_layer.dependencies == {}
+    assert orig_layer.local_path == cal.resolve()
+
+    from_dict = PresetSpec.model_validate(src_cat.presets["cal"].model_dump())
+    from_json = PresetSpec.model_validate_json(src_cat.presets["cal"].model_dump_json())
+    assert from_dict.layers[0].local_path == cal.resolve()
+    assert from_json.layers[0].local_path == cal.resolve()
+
+    in_mem_cat = Catalog(
+        vehicles=src_cat.vehicles,
+        scenes=src_cat.scenes,
+        presets={"cal": from_dict},
+    )
+    other_cwd = tmp_path / "other"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    launch = LaunchConfig(vehicle="v", scene="s", preset="cal", runtime={"device": "cpu"})
+    resolved_offline = resolve(launch, catalog=in_mem_cat, cache_dir=tmp_path / "cache", fetch=False)
+    assert resolved_offline.vehicle_usd_path is not None
+    stage = Usd.Stage.Open(resolved_offline.vehicle_usd_path)
+    assert stage.GetPrimAtPath("/veh").GetAttribute("trimGain").Get() == pytest.approx(2.25)
+
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom float trimGain = 9.0\n}\n', encoding="utf-8")
+    with pytest.raises(AssetValueError, match="hash mismatch"):
+        resolve(launch, catalog=in_mem_cat, cache_dir=tmp_path / "cache", fetch=False)

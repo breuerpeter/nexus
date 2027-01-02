@@ -740,7 +740,8 @@ class ContainerPeer(Peer):
             extra["serial"] = dict(ctx.serial)
         if ctx.inputs:
             extra["inputs"] = ctx.input_names
-        return cls(**attrs, **extra)
+        merged: dict[str, Any] = {**attrs, **extra}
+        return cls(**merged)
 
     def __init__(self, *, instance: int | None = None, log_dir: str | os.PathLike | None = None) -> None:
         self._explicit_instance: int | None = check_instance(instance, owner=self.name or type(self).__name__)

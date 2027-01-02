@@ -87,15 +87,16 @@ class CompanionFake:
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> CompanionFake:
         """Construct the fake companion peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
         check_peer_attrs(cls, attrs)
-        return cls(
+        merged: dict[str, Any] = {
             **attrs,
-            pin=ctx.pin,
-            instance=ctx.run_instance,
-            log_dir=ctx.run_dir,
-            serial=dict(ctx.serial),
-            inputs=ctx.input_names,
-            device=getattr(ctx, "device", None),
-        )
+            "pin": ctx.pin,
+            "instance": ctx.run_instance,
+            "log_dir": ctx.run_dir,
+            "serial": dict(ctx.serial),
+            "inputs": ctx.input_names,
+            "device": getattr(ctx, "device", None),
+        }
+        return cls(**merged)
 
     def peer_serial_links(self) -> dict[str, str]:
         """Return the autopilot serial link requested by this fake companion peer."""

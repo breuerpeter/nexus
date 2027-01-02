@@ -945,3 +945,54 @@ def test_schema_gen_rejects_property_overlap_with_builtin_schema(tmp_path: Path)
     generate_schema_files([_OverlappingDragExtAPI], out_dir, plugin_name="overlap_plug", validate=False)
     with pytest.raises(ValueError, match=r"property overlap with builtin schema 'NexusDragAPI'.*nexus:linearDrag"):
         validate_schema_dir(out_dir)
+
+
+def test_schema_gen_escapes_asset_default_paths_with_at_signs_and_rejects_control_chars(tmp_path: Path):
+    """Asset defaults containing ``@`` or ``@@@`` use OpenUSD triple-at literals and round-trip via ``SchemaRegistry``."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class _AssetPathsAPI(Schema):
+        schema_id = "AssetPathsAPI"
+        applies_to = ("Xformable",)
+        rotor_tex: Path = Attr(Path("textures/rotor@2x.png"), doc="Single at-sign path.")
+        triple_at: Path = Attr(Path("textures/a@@@b.png"), doc="Triple at-sign path.")
+        trailing_at: Path = Attr(Path("textures/end@"), doc="Trailing at-sign path.")
+        trailing_triple: Path = Attr(Path("textures/end@@@"), doc="Trailing triple at-sign path.")
+
+    out_dir = tmp_path / "asset_paths_plug"
+    _, usda_path = generate_schema_files([_AssetPathsAPI], out_dir, plugin_name="asset_paths_plug", validate=True)
+    usda_text = usda_path.read_text(encoding="utf-8")
+    assert "@@@textures/rotor@2x.png@@@" in usda_text
+    assert r"@@@textures/a\@@@b.png@@@" in usda_text
+
+    probe_code = f"""
+import json
+from pxr import Plug, Usd
+import nexus_uav._src.usd
+
+Plug.Registry().RegisterPlugins([{str(out_dir)!r}])
+defn = Usd.SchemaRegistry().FindAppliedAPIPrimDefinition("AssetPathsAPI")
+assert defn is not None
+out = {{
+    name: defn.GetAttributeFallbackValue(name).path
+    for name in ("nexus:rotorTex", "nexus:tripleAt", "nexus:trailingAt", "nexus:trailingTriple")
+}}
+print(json.dumps(out))
+"""
+    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == {
+        "nexus:rotorTex": "textures/rotor@2x.png",
+        "nexus:tripleAt": "textures/a@@@b.png",
+        "nexus:trailingAt": "textures/end@",
+        "nexus:trailingTriple": "textures/end@@@",
+    }
+
+    for bad_path in ("textures/bad\npath.png", "textures/bad\rpath.png", "textures/bad\x00path.png"):
+        with pytest.raises(ValueError, match="NUL or line breaks"):
+
+            class _BadAssetAPI(Schema):
+                schema_id = "BadAssetAPI"
+                applies_to = ("Xformable",)
+                tex: Path = Attr(Path(bad_path), doc="Invalid path.")

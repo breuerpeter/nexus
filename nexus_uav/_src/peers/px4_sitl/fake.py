@@ -91,7 +91,8 @@ class Px4Fake:
         }
         if ctx.serial:
             extra["serial"] = dict(ctx.serial)
-        return cls(**attrs, **extra)
+        merged = {**attrs, **extra}
+        return cls(**merged)
 
     def requested_instance(self) -> int | None:
         """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""

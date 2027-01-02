@@ -138,6 +138,9 @@ def _validate_default_value(usd_type: str, value: Any, *, owner: str = "") -> No
             raise ValueError(
                 f"{prefix}default for {usd_type!r} must be a str or Path, got {type(value).__name__} ({value!r})"
             )
+        text = str(value)
+        if "\x00" in text or "\r" in text or "\n" in text:
+            raise ValueError(f"{prefix}asset default path cannot contain NUL or line breaks, got {value!r}")
         return
     if usd_type.endswith("[]"):
         if not isinstance(value, (tuple, list)):
@@ -488,6 +491,17 @@ def _json_default(value: Any) -> Any:
     return str(value)
 
 
+def _format_usda_asset(value: str | pathlib.Path) -> str:
+    """Format an OpenUSD ``asset`` literal using ``@...@`` or triple-at ``@@@...@@@`` delimiters."""
+    text = str(value)
+    if "\x00" in text or "\r" in text or "\n" in text:
+        raise ValueError(f"OpenUSD asset default path cannot contain NUL or line breaks, got {value!r}")
+    if "@" not in text:
+        return f"@{text}@"
+    escaped = text.replace("@@@", r"\@@@")
+    return f"@@@{escaped}@@@"
+
+
 def _format_usda_value(usd_type: str, value: Any) -> str:
     _validate_default_value(usd_type, value)
     if usd_type == "bool":
@@ -499,7 +513,7 @@ def _format_usda_value(usd_type: str, value: Any) -> str:
     if usd_type in ("string", "token"):
         return json.dumps(value)
     if usd_type == "asset":
-        return f"@{value}@"
+        return _format_usda_asset(value)
     if usd_type.endswith("[]"):
         elem_type = usd_type[:-2]
         items = [_format_usda_value(elem_type, item) for item in value]

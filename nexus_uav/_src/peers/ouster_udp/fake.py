@@ -85,14 +85,15 @@ class OusterUdpFake:
         lidar_prim = ctx.inputs["lidar"][0]
         _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
         stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
-        merged = dict(attrs)
+        merged: dict[str, Any] = dict(attrs)
         if merged.get("prod_line") is None and stage_line is not None:
             merged["prod_line"] = stage_line
         if merged.get("prod_sn") is None and stage_sn is not None:
             merged["prod_sn"] = stage_sn
         if (imu_targets := ctx.inputs.get("imu", ())) and ctx.stage is not None:
             _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
-        return cls(**merged, instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
+        merged.update(instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
+        return cls(**merged)
 
     def requested_instance(self) -> int | None:
         """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""

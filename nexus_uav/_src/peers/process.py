@@ -127,7 +127,8 @@ class ProcessPeer(Peer):
             extra["serial"] = dict(ctx.serial)
         if ctx.inputs:
             extra["inputs"] = ctx.input_names
-        peer = cls(**attrs, **extra)
+        merged: dict[str, Any] = {**attrs, **extra}
+        peer = cls(**merged)
         if ctx.pin is not None and getattr(peer, "pin", None) is None:
             peer.pin = ctx.pin
         return peer

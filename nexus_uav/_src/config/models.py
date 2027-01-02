@@ -32,7 +32,12 @@ from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
 def _file_uri_to_path(url: str) -> pathlib.Path | None:
     """Convert a local ``file://`` URI to a resolved filesystem path, or ``None`` for other schemes."""
-    parsed = urllib.parse.urlparse(url)
+    if not url.lower().startswith("file:"):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
     if parsed.scheme != "file" or parsed.netloc not in ("", "localhost") or not parsed.path:
         return None
     return pathlib.Path(urllib.request.url2pathname(parsed.path)).resolve()

@@ -124,10 +124,25 @@ def fetch(dest: Path, *, url: str, sha: str) -> None:
         _git(dest, "checkout", "-q", "FETCH_HEAD")
         _git(dest, "submodule", "update", "--quiet", "--init", "--recursive")
     airframe = dest / _AIRFRAME
-    if airframe.is_file() and "EKF2_MAG_TYPE" not in airframe.read_text():
-        with airframe.open("a") as f:
-            f.write(f"\n{_MAG_PATCH}\n")
-        logger.info(f"patched {airframe.name} with {_MAG_PATCH} (interim, PX4 PR #27706)")
+    if airframe.is_symlink() or airframe.exists():
+        resolved_dest = dest.resolve()
+        resolved_airframe = airframe.resolve()
+        has_symlink_parent = any(
+            parent.is_symlink() for parent in airframe.parents if parent != dest and parent.is_relative_to(dest)
+        )
+        if (
+            airframe.is_symlink()
+            or has_symlink_parent
+            or not airframe.is_file()
+            or not resolved_airframe.is_relative_to(resolved_dest)
+        ):
+            raise RuntimeError(
+                f"refusing to patch unsafe PX4 airframe path {airframe} (must be a regular file inside {resolved_dest})"
+            )
+        if "EKF2_MAG_TYPE" not in airframe.read_text():
+            with airframe.open("a") as f:
+                f.write(f"\n{_MAG_PATCH}\n")
+            logger.info(f"patched {airframe.name} with {_MAG_PATCH} (interim, PX4 PR #27706)")
 
 
 def tree(pin: PeerPin | None = None, *, fetch_missing: bool = True) -> Path | None:

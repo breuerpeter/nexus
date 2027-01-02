@@ -557,6 +557,16 @@ class PresetSpec(_Base):
                 cleaned[name] = raw_val
         return cleaned
 
+    @model_validator(mode="after")
+    def _recover_local_layer_paths(self) -> PresetSpec:
+        """Restore ``local_path`` on local ``file://`` preset layers across dump/validate round-trips."""
+        for layer in self.layers:
+            if isinstance(layer, AssetRef) and layer.local_path is None:
+                uri_path = _file_uri_to_path(layer.url)
+                if uri_path is not None and (layer.dependencies or uri_path.is_file()):
+                    layer.local_path = uri_path
+        return self
+
 
 def _validate_px4_airframe(value: Any, *, field_name: str = "px4_airframe") -> str:
     """Validate that a catalog ``px4_airframe`` value is a non-empty trimmed single-line string."""

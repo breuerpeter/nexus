@@ -23,6 +23,7 @@ import http.client
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import tempfile
@@ -665,14 +666,61 @@ def _logical_local_usd_path(layer_path: Path, raw_ref: str, dep_path: Path, ar_m
     return dep_path
 
 
+def _expand_clip_template_paths(template: str, layer_path: Path, ar_mod: Any) -> list[str]:
+    """Expand an OpenUSD ``templateAssetPath`` containing ``#`` placeholders into matching relative file paths."""
+    if not template or "://" in template or template.startswith("anon:"):
+        return []
+    norm = template.replace("\\", "/")
+    dir_part, base_name = posixpath.split(norm)
+    if not base_name or "#" not in base_name:
+        return []
+    parts = re.split(r"(#+)", base_name)
+    pattern = re.compile("^" + "".join(r"-?[0-9]+" if p.startswith("#") else re.escape(p) for p in parts) + "$")
+
+    cand_dirs: list[Path] = []
+    if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
+        cand_dirs.append(Path(dir_part).resolve())
+    else:
+        local_dir = (layer_path.parent / (dir_part or ".")).resolve()
+        if local_dir.is_dir():
+            cand_dirs.append(local_dir)
+        is_explicit = dir_part.startswith(("./", "../")) or dir_part in (".", "..", "")
+        if not cand_dirs and not is_explicit:
+            ctx = ar_mod.GetResolver().GetCurrentContext()
+            for item in ctx.Get():
+                if isinstance(item, ar_mod.DefaultResolverContext):
+                    for sp in item.GetSearchPath():
+                        sp_dir = (Path(sp) / dir_part).resolve()
+                        if sp_dir.is_dir() and sp_dir not in cand_dirs:
+                            cand_dirs.append(sp_dir)
+            for sp in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep):
+                if sp:
+                    sp_dir = (Path(sp) / dir_part).resolve()
+                    if sp_dir.is_dir() and sp_dir not in cand_dirs:
+                        cand_dirs.append(sp_dir)
+
+    matches: list[str] = []
+    for cand_dir in cand_dirs:
+        try:
+            entries = sorted(cand_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_file() and pattern.fullmatch(entry.name):
+                matches.append(f"{dir_part}/{entry.name}" if dir_part else entry.name)
+    return matches
+
+
 def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str, str]]:
     """Collect both deduplicated resolved host dependency paths and authored-path-bound sha256 digests."""
     root_path = Path(path).resolve()
     if root_path.suffix.lower() not in USD_LAYER_EXTENSIONS or not root_path.is_file():
         return [], {}
-    # Fast path for plain-text .usda files without any @asset@ paths, avoiding a pxr import on simple overlays.
-    if root_path.suffix.lower() == ".usda" and b"@" not in root_path.read_bytes():
-        return [], {}
+    # Fast path for plain-text .usda files without any @asset@ paths or value clips, avoiding a pxr import.
+    if root_path.suffix.lower() == ".usda":
+        raw_bytes = root_path.read_bytes()
+        if b"@" not in raw_bytes and b"clips" not in raw_bytes:
+            return [], {}
     try:
         from pxr import Ar, Sdf
     except ImportError:
@@ -709,6 +757,23 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
                 ):
                     if item.assetPath:
                         referenced.append(item.assetPath)
+            if prim_spec.HasInfo("clips"):
+                clips_info = prim_spec.GetInfo("clips")
+                if isinstance(clips_info, Mapping):
+                    for clip_set in clips_info.values():
+                        if not isinstance(clip_set, Mapping):
+                            continue
+                        for key in ("assetPaths", "manifestAssetPath"):
+                            if key in clip_set:
+                                _collect_asset_paths(
+                                    clip_set[key], referenced, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock
+                                )
+                        template = clip_set.get("templateAssetPath")
+                        if isinstance(template, str) and template:
+                            if "#" in template:
+                                referenced.extend(_expand_clip_template_paths(template, layer_path, Ar))
+                            else:
+                                referenced.append(template)
             for attr_spec in prim_spec.attributes:
                 if attr_spec.typeName not in asset_types:
                     continue
@@ -770,7 +835,7 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
 
 def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
     """Recursively collect existing local host files reached by a USD file's sublayers, references, payloads,
-    asset-valued attributes, and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
+    value clips (``clips``), asset-valued attributes, and ``variantSets`` through OpenUSD's ``Ar.Resolver``.
 
     Reads each layer through ``Sdf.Layer.OpenAsAnonymous`` under a root-anchored ``Ar.ResolverContext`` so
     globally cached layers with unsaved edits remain untouched and root-relative search paths match
@@ -781,7 +846,7 @@ def collect_local_usd_dependencies(path: str | Path) -> list[Path]:
 
 
 def local_usd_dependencies(path: str | Path) -> dict[str, str]:
-    """Recursively hash external local sublayers, references, payloads, and ``variantSets`` of a local USD file.
+    """Recursively hash external local sublayers, references, payloads, value clips, and ``variantSets`` of a local USD file.
 
     Returns a sorted mapping of relative slash-separated logical paths (preserving authored symlink paths relative
     to ``path.parent``) to sha256 hex digests. Returns ``{}`` for non-USD files, self-contained ``.usdz``

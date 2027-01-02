@@ -110,7 +110,13 @@ class SerialBridge:
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridge:
         """Construct the serial bridge peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
         check_peer_attrs(cls, attrs)
-        return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
+        merged: dict[str, Any] = {
+            **attrs,
+            "instance": ctx.run_instance,
+            "log_dir": ctx.run_dir,
+            "serial": dict(ctx.serial),
+        }
+        return cls(**merged)
 
     def peer_serial_links(self) -> dict[str, str]:
         """Return the serial link requested by this serial bridge peer."""

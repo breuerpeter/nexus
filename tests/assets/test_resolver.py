@@ -2882,3 +2882,94 @@ def test_deleted_and_ordered_symlink_refs_and_self_referencing_symlink_pod(tmp_p
     assert len(stage_hash(veh_self)) == 64
     assert local_usd_dependencies(pod_link) == {"pod_link.usda": sha256_file(real_pod)}
     assert len(stage_hash(pod_link)) == 64
+
+
+def test_local_usd_value_clips_tracked_in_dependencies_stage_hash_and_materialization(tmp_path, monkeypatch):
+    """OpenUSD value clips (``clips``) enter dependency hashes, ``stage_hash``, and snapshot anchoring."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from pxr import Usd
+
+    from nexus_uav._src.assets.resolver import local_usd_dependencies, stage_hash
+    from nexus_uav._src.config.catalog import _materialize_asset, load_catalog
+    from nexus_uav._src.usd.snapshot import materialize_self_contained_source, open_isolated_stage
+
+    scene_dir = tmp_path / "scene_proj"
+    scene_dir.mkdir()
+    clip = scene_dir / "clip.usda"
+    clip.write_text('#usda 1.0\ndef Xform "World" {\n    double val.timeSamples = { 1: 42.0 }\n}\n')
+    manifest = scene_dir / "manifest.usda"
+    manifest.write_text('#usda 1.0\ndef Xform "World" {\n    double val\n}\n')
+    tpl_clip = scene_dir / "tpl_clip.001.usda"
+    tpl_clip.write_text('#usda 1.0\ndef Xform "World" {\n    double tplVal.timeSamples = { 1: 7.0 }\n}\n')
+    # Add a small .usdz reference so materialize_self_contained_source writes a rewritten copy in out_dir.
+    prop_usdz = scene_dir / "prop.usdz"
+    with zipfile.ZipFile(prop_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("prop.usda", '#usda 1.0\n(\n    defaultPrim = "Prop"\n)\ndef Xform "Prop" {}\n')
+
+    scene = scene_dir / "scene.usda"
+    scene.write_text(
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "World"\n)\n'
+        'def Xform "World" (\n'
+        "    clips = {\n"
+        "        dictionary default = {\n"
+        "            asset[] assetPaths = [@./clip.usda@]\n"
+        "            asset manifestAssetPath = @./manifest.usda@\n"
+        '            string primPath = "/World"\n'
+        "            double2[] times = [(1, 1)]\n"
+        "            double2[] active = [(1, 0)]\n"
+        "        }\n"
+        "        dictionary tpl = {\n"
+        '            string templateAssetPath = "./tpl_clip.###.usda"\n'
+        '            string primPath = "/World"\n'
+        "            double templateStartTime = 1\n"
+        "            double templateEndTime = 1\n"
+        "            double templateStride = 1\n"
+        "        }\n"
+        "    }\n"
+        ")\n"
+        "{\n"
+        '    def Xform "PropRef" (\n'
+        "        prepend references = @./prop.usdz@\n"
+        "    ) {}\n"
+        "}\n"
+    )
+    cat_file = scene_dir / "nexus.catalog.yaml"
+    cat_file.write_text("scenes:\n  clipped:\n    usd: { path: scene.usda }\n")
+
+    deps_before = local_usd_dependencies(scene)
+    assert deps_before["clip.usda"] == sha256_file(clip)
+    assert deps_before["manifest.usda"] == sha256_file(manifest)
+    assert deps_before["tpl_clip.001.usda"] == sha256_file(tpl_clip)
+    hash_before = stage_hash(scene)
+
+    cat = load_catalog(cat_file)
+    ref = cat.scenes["clipped"].usd
+    assert _materialize_asset(ref) == scene.resolve()
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    # Opening through open_isolated_stage and materialize_self_contained_source resolves relative clips cleanly.
+    iso_stage = open_isolated_stage(scene, cache_dir=tmp_path / "cache")
+    assert iso_stage.GetPrimAtPath("/World").GetAttribute("val").Get(1) == pytest.approx(42.0)
+
+    mat_path = materialize_self_contained_source(scene, out_dir=tmp_path / "mat_out", cache_dir=tmp_path / "cache")
+    assert mat_path.parent == (tmp_path / "mat_out").resolve()
+    mat_stage = Usd.Stage.Open(str(mat_path))
+    assert mat_stage.GetPrimAtPath("/World").GetAttribute("val").Get(1) == pytest.approx(42.0)
+
+    # Editing clip.usda updates local_usd_dependencies() and stage_hash(), and fails receipt verification.
+    clip.write_text('#usda 1.0\ndef Xform "World" {\n    double val.timeSamples = { 1: 99.0 }\n}\n')
+    deps_after = local_usd_dependencies(scene)
+    assert deps_after["clip.usda"] == sha256_file(clip)
+    assert deps_after != deps_before
+    assert stage_hash(scene) != hash_before
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        _materialize_asset(ref)
+
+    # Earlier isolated stage stays isolated from the later edit on disk.
+    assert iso_stage.GetPrimAtPath("/World").GetAttribute("val").Get(1) == pytest.approx(42.0)

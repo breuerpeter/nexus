@@ -7,6 +7,8 @@ A git repository in the test's folder stands in for PX4-Autopilot, so a fetch to
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from nexus_uav._src.peers.px4_sitl import checkout
 
 AIRFRAME = Path("ROMFS/px4fmu_common/init.d-posix/airframes/80000_none_astro_max")
@@ -54,3 +56,34 @@ def test_the_fetched_tree_is_the_pinned_commit_and_carries_the_interim_airframe_
     second = (dest / AIRFRAME).read_text().count(MAG_PATCH)
 
     assert (_git(dest, "rev-parse", "HEAD"), first, second) == (sha, 1, 1)
+
+
+def test_checkout_fetch_rejects_symlinked_airframe_escaping_checkout(tmp_path):
+    """``checkout.fetch`` refuses to append to a symlinked airframe or directory pointing outside the checkout."""
+    host_target = tmp_path / "outside_host_file.sh"
+    host_target.write_text("#!/bin/sh\n# untouched\n")
+
+    # 1) Direct symlink at the airframe path pointing outside the checkout.
+    dest_file_link = tmp_path / "checkout_file_link"
+    (dest_file_link / AIRFRAME).parent.mkdir(parents=True)
+    (dest_file_link / "Makefile").write_text("px4_sitl:\n\ttrue\n")
+    (dest_file_link / AIRFRAME).symlink_to(host_target)
+
+    with pytest.raises(RuntimeError, match="unsafe PX4 airframe path"):
+        checkout.fetch(dest_file_link, url="https://example.invalid/px4.git", sha="0" * 40)
+    assert host_target.read_text() == "#!/bin/sh\n# untouched\n"
+
+    # 2) Symlinked parent directory along the airframe path pointing outside the checkout.
+    outside_dir = tmp_path / "outside_airframes"
+    outside_dir.mkdir()
+    outside_airframe = outside_dir / AIRFRAME.name
+    outside_airframe.write_text("#!/bin/sh\n# outside dir\n")
+
+    dest_dir_link = tmp_path / "checkout_dir_link"
+    (dest_dir_link / AIRFRAME).parent.parent.mkdir(parents=True)
+    (dest_dir_link / "Makefile").write_text("px4_sitl:\n\ttrue\n")
+    (dest_dir_link / AIRFRAME).parent.symlink_to(outside_dir)
+
+    with pytest.raises(RuntimeError, match="unsafe PX4 airframe path"):
+        checkout.fetch(dest_dir_link, url="https://example.invalid/px4.git", sha="0" * 40)
+    assert outside_airframe.read_text() == "#!/bin/sh\n# outside dir\n"

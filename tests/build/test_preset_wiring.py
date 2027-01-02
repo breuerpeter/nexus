@@ -5943,16 +5943,16 @@ def test_radio_container_peer_doc_snippet_constructs_and_binds_cleanly(tmp_path)
         name = "radio"
         clock = "free"
 
-        def __init__(self, *, instance=0, log_dir=None, **run):
+        def __init__(self, *, instance: int | None = None, log_dir=None, **run):
             super().__init__(instance=instance, log_dir=log_dir)
 
         def run_options(self):
             return {"image": "radio:latest", "command": ["radio", "--serve"]}
 
     peer = Radio()
-    assert peer.dir is None and peer.instance == 0
+    assert peer.dir is None and peer.instance == 0 and peer.requested_instance() is None
     peer.bind_run(BuildContext(run_instance=2, run_dir=tmp_path / "run_radio"))
-    assert peer.instance == 2
+    assert peer.instance == 2 and peer.requested_instance() is None
     assert peer.dir == tmp_path / "run_radio" / "radio"
     assert peer.log_path == tmp_path / "run_radio" / "radio" / "console.log"
     assert peer.container.endswith("-2")
@@ -7387,3 +7387,115 @@ def test_explicit_python_peer_satisfies_requires_without_importing_broken_plugin
             assert sim.step() is True
     finally:
         plugins_mod.clear_plugin_cache()
+
+
+def test_preset_peer_kwargs_instance_constructs_container_and_process_peers_cleanly(tmp_path, monkeypatch):
+    """Preset peer ``kwargs: {instance: 2}`` constructs ``ContainerPeer`` and ``ProcessPeer`` subclasses cleanly."""
+    import nexus_uav as nx
+    from nexus_uav import ContainerPeer
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav.sdk import ProcessPeer
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    built_container: list[ContainerPeer] = []
+    built_process: list[ProcessPeer] = []
+
+    class _PresetRadio(ContainerPeer):
+        name = "preset_radio"
+        clock = "stepped"
+
+        def __init__(self, *, instance: int | None = None, log_dir=None, **run):
+            super().__init__(instance=instance, log_dir=log_dir)
+            built_container.append(self)
+
+        def run_options(self) -> dict:
+            return {"image": "radio:latest", "command": ["radio"]}
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _PresetDaemon(ProcessPeer):
+        name = "preset_daemon"
+        clock = "stepped"
+
+        def __init__(self, *, instance: int | None = None, log_dir=None, pin=None, **run):
+            super().__init__(instance=instance, log_dir=log_dir, pin=pin)
+            built_process.append(self)
+
+        def command(self) -> list[str]:
+            return ["true"]
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    veh = sv.vehicle(tmp_path)
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(
+        f"vehicles:\n"
+        f"  v:\n"
+        f"    usd: {{ path: {veh} }}\n"
+        f"scenes:\n"
+        f"  s:\n"
+        f"    usd: {{ path: {sv.SCENE} }}\n"
+        f"presets:\n"
+        f"  radio_inst2:\n"
+        f"    peers:\n"
+        f"      preset_radio:\n"
+        f"        kwargs:\n"
+        f"          instance: 2\n"
+        f"  daemon_inst2:\n"
+        f"    peers:\n"
+        f"      preset_daemon:\n"
+        f"        kwargs:\n"
+        f"          instance: 2\n",
+        encoding="utf-8",
+    )
+    reg = Registry({"preset_radio": _PresetRadio, "preset_daemon": _PresetDaemon})
+
+    with nx.Sim(
+        "v",
+        scene="s",
+        preset="radio_inst2",
+        catalog=str(cat_file),
+        registry=reg,
+        device="cpu",
+        components=[_PresetTestController()],
+        run_dir=tmp_path / "run_preset_radio",
+    ) as sim_c:
+        assert len(built_container) == 1
+        assert built_container[0].instance == 2
+        assert built_container[0].requested_instance() == 2
+        assert sim_c._orch is not None and sim_c._orch.settings is not None
+        decls = [d for d in sim_c._orch.settings["declarations"] if d["schema"] == "preset_radio"]
+        assert len(decls) == 1 and decls[0]["values"].get("instance") == 2
+
+    with nx.Sim(
+        "v",
+        scene="s",
+        preset="daemon_inst2",
+        catalog=str(cat_file),
+        registry=reg,
+        device="cpu",
+        components=[_PresetTestController()],
+        run_dir=tmp_path / "run_preset_daemon",
+    ) as sim_p:
+        assert len(built_process) == 1
+        assert built_process[0].instance == 2
+        assert built_process[0].requested_instance() == 2
+        assert sim_p._orch is not None and sim_p._orch.settings is not None
+        decls = [d for d in sim_p._orch.settings["declarations"] if d["schema"] == "preset_daemon"]
+        assert len(decls) == 1 and decls[0]["values"].get("instance") == 2
