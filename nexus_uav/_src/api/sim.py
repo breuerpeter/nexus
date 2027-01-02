@@ -239,9 +239,9 @@ class Sim:
         self._peer_instances: tuple[Any, ...] = ()
         self._launch = LaunchConfig()
         self._launch.set_vehicle(vehicle)  # a catalog *name* or a local .usd path
-        if layers is not None and isinstance(layers, (str, bytes, os.PathLike)):
+        if layers is not None and (isinstance(layers, (str, bytes, os.PathLike)) or not isinstance(layers, Sequence)):
             raise TypeError(
-                "Sim(layers=): expected a sequence of layer names or paths, not a single string or path; "
+                f"Sim(layers=): expected an ordered sequence of layer names or paths, got {type(layers).__name__}; "
                 "use layer= for one layer"
             )
         if layer is not None and layers:

@@ -925,3 +925,23 @@ print(json.dumps(docs))
     assert 'Has """triple""" quotes and ends with "' in docs["nexus:quotedGain"]
     assert "Line 1 with \\beta" in docs["nexus:multilineNote"]
     assert docs["nexus:multilineNote"].endswith('Line 2 ending with ""')
+
+
+def test_schema_gen_rejects_property_overlap_with_builtin_schema(tmp_path: Path):
+    """Schema validation fails loudly when a schema declares a property already defined by a ``builtin_schemas`` entry."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class _OverlappingDragExtAPI(Schema):
+        schema_id = "OverlappingDragExtAPI"
+        applies_to = ("Xformable",)
+        builtin_schemas = ("NexusDragAPI",)
+        linear_drag: tuple[float, float, float] = Attr((0.1, 0.2, 0.3), doc="Colliding drag property.")
+
+    out_dir = tmp_path / "overlap_plug"
+    with pytest.raises(ValueError, match=r"property overlap with builtin schema 'NexusDragAPI'.*nexus:linearDrag"):
+        generate_schema_files([_OverlappingDragExtAPI], out_dir, plugin_name="overlap_plug", validate=True)
+
+    # Standalone validate_schema_dir() catches the same property overlap even when called without Schema classes.
+    generate_schema_files([_OverlappingDragExtAPI], out_dir, plugin_name="overlap_plug", validate=False)
+    with pytest.raises(ValueError, match=r"property overlap with builtin schema 'NexusDragAPI'.*nexus:linearDrag"):
+        validate_schema_dir(out_dir)

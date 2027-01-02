@@ -683,6 +683,7 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
     seen_paths: set[Path] = {root_path}
     digest_by_path: dict[Path, str] = {}
     keyed_digests: dict[str, str] = {}
+    active_realpaths: set[Path] = {root_path}
     visited_layers: set[tuple[str, Path]] = {("", root_path)}
     asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
 
@@ -703,6 +704,8 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
                     *list_op.prependedItems,
                     *list_op.appendedItems,
                     *list_op.addedItems,
+                    *list_op.deletedItems,
+                    *list_op.orderedItems,
                 ):
                     if item.assetPath:
                         referenced.append(item.assetPath)
@@ -745,9 +748,17 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
             dep_key = f"{layer_prefix} -> {logical_rel}" if layer_prefix else logical_rel
             keyed_digests[dep_key] = digest
             child_prefix = dep_key if (layer_prefix or logical_path != dep_path) else ""
-            if dep_path.suffix.lower() in USD_LAYER_EXTENSIONS and (child_prefix, dep_path) not in visited_layers:
+            if (
+                dep_path.suffix.lower() in USD_LAYER_EXTENSIONS
+                and dep_path not in active_realpaths
+                and (child_prefix, dep_path) not in visited_layers
+            ):
                 visited_layers.add((child_prefix, dep_path))
-                _walk(dep_path, child_prefix)
+                active_realpaths.add(dep_path)
+                try:
+                    _walk(dep_path, child_prefix)
+                finally:
+                    active_realpaths.remove(dep_path)
 
     with Ar.ResolverContextBinder(resolver_context_for_asset(root_path)):
         try:

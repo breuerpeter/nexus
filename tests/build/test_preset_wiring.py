@@ -6996,3 +6996,109 @@ def test_preset_disabled_typo_peer_rejected_with_no_peer_override(tmp_path, monk
             run_dir=tmp_path / "run_typo_peer",
         )
     assert not (tmp_path / "run_typo_peer").exists()
+
+
+def test_peer_sensor_inputs_reject_duplicate_writer_names_and_sim_rejects_unordered_layers(tmp_path, monkeypatch):
+    """Peer sensor inputs reject duplicate peer-facing writer names and ``Sim(layers=...)`` requires an ordered sequence."""
+    import warp as wp
+
+    import nexus_uav as nx
+    from nexus_uav._src.config.catalog import CatalogValueError
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    # 1) Unordered collections for Sim(layers=...) fail loudly with TypeError.
+    for bad_layers in ({"a", "b"}, frozenset({"a"}), {"a": 1}):
+        with pytest.raises(TypeError, match="ordered sequence of layer names or paths"):
+            nx.Sim("quad", scene="empty", layers=bad_layers)  # type: ignore[arg-type]
+
+    # 2) Two components with the same peer-facing name (`front`) on distinct roles fail before any peer starts.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+
+    class _FrontSensor(Component):
+        role = "sensor"
+        name = "front"
+
+        def __init__(self) -> None:
+            self.camera_rgb = Signal("camera_rgb", wp.uint8, shape=(1, 4, 4, 3))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense_front", "host", lambda _t: None, writes=(self.camera_rgb,))]
+
+    class _FrontEstimator(Component):
+        role = "estimator"
+        name = "front"
+
+        def __init__(self) -> None:
+            self.camera_rgb = Signal("camera_rgb", wp.uint8, shape=(1, 4, 4, 3))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("est_front", "host", lambda _t: None, writes=(self.camera_rgb,))]
+
+    started: list[bool] = []
+
+    class _DupInputPeer:
+        name = "dup_cam_peer"
+        clock = "on_request"
+        uses_instance = False
+        allowed_attrs = frozenset({"cameras"})
+
+        def __init__(self, *, cameras=(), **_kw) -> None:
+            self._cameras = tuple(cameras)
+
+        @classmethod
+        def from_usd(cls, _ctx, attrs):
+            return cls(**attrs)
+
+        @staticmethod
+        def default_sensor_inputs(attrs) -> dict[str, tuple[str, ...]]:
+            cams = attrs.get("cameras") or ()
+            return {"camera_rgb": tuple(cams)} if cams else {}
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"camera_rgb": self._cameras} if self._cameras else {}
+
+        def start(self) -> None:
+            started.append(True)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    peer_inst = _DupInputPeer(cameras=("/Python/sensor/front", "/Python/estimator/front"))
+    with pytest.raises(ValueError, match=r"same peer-facing name 'front'"):
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_PresetTestController(), _FrontSensor(), _FrontEstimator()],
+            peers=[peer_inst],
+            run_dir=tmp_path / "run_dup_peer_input",
+        ):
+            pass
+    assert started == []
+
+    # Same collision configured through a preset raises CatalogValueError before any peer starts.
+    cat = tmp_path / "nexus.catalog.yaml"
+    cat.write_text(
+        "presets:\n"
+        "  dup_cam:\n"
+        "    controllers: [px4]\n"
+        "    peers:\n"
+        "      dup_cam_peer:\n"
+        "        kwargs:\n"
+        "          cameras: ['/Python/sensor/front', '/Python/estimator/front']\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CatalogValueError, match=r"same peer-facing name 'front'"):
+        L.build_from_launch(
+            LaunchConfig(vehicle=veh, scene=sv.SCENE, catalog=str(cat), preset="dup_cam", runtime={"device": "cpu"}),
+            components=sv.components(px4=_PresetTestController, dup_cam_peer=_DupInputPeer),
+            extra_components=[_FrontSensor(), _FrontEstimator()],
+            run_dir=tmp_path / "run_dup_preset_input",
+        )
+    assert started == []

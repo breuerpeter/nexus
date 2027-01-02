@@ -646,10 +646,10 @@ def rollout_open_loop(
     launch.set_scene(os.fspath(scene))
     if catalog is not None and not isinstance(catalog, Catalog):
         launch.catalog = os.fspath(catalog)
-    if layers is not None and isinstance(layers, (str, bytes, os.PathLike)):
+    if layers is not None and (isinstance(layers, (str, bytes, os.PathLike)) or not isinstance(layers, Sequence)):
         raise TypeError(
-            "rollout_open_loop(layers=): expected a sequence of layer names or paths, not a single string or path; "
-            "use layer= for one layer"
+            f"rollout_open_loop(layers=): expected an ordered sequence of layer names or paths, "
+            f"got {type(layers).__name__}; use layer= for one layer"
         )
     if layer is not None and layers:
         raise ValueError("rollout_open_loop: pass `layer` or `layers`, not both")

@@ -1012,14 +1012,23 @@ def validate_schema_dir(
                         if name not in declared_builtins:
                             declared_builtins.append(name)
             applied_schemas = list(defn.GetAppliedAPISchemas())
+            own_prop_names = [prop.name for prop in spec.properties]
             for bname in declared_builtins:
-                if reg.FindAppliedAPIPrimDefinition(bname) is None:
+                bdef = reg.FindAppliedAPIPrimDefinition(bname)
+                if bdef is None:
                     raise SystemExit(
                         f"{sid}: builtin schema {bname!r} is not a registered OpenUSD applied API schema"
                     )
                 if bname not in applied_schemas:
                     raise SystemExit(
                         f"{sid}: builtin schema {bname!r} did not resolve onto {sid} (resolved: {applied_schemas})"
+                    )
+                builtin_props = set(bdef.GetPropertyNames())
+                overlaps = [name for name in own_prop_names if name in builtin_props]
+                if overlaps:
+                    raise SystemExit(
+                        f"{sid}: property overlap with builtin schema {bname!r}: {overlaps}; "
+                        "rename the property or drop the conflicting builtin schema"
                     )
             sid_types = expected_types.get(sid, {})
             sid_defaults = expected_defaults.get(sid, {})

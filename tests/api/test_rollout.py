@@ -1646,3 +1646,16 @@ def test_rollout_open_loop_skips_duplicate_bus_voltage_link_for_explicitly_wired
     assert res.position.shape == (1, 5, 3)
     assert len(monitor.seen) == 4
     np.testing.assert_allclose(np.stack(monitor.seen, axis=0), np.full((4, 4), 22.0, dtype=np.float32), atol=1e-5)
+
+
+def test_rollout_open_loop_rejects_unordered_layers_collection(tmp_path) -> None:
+    """``rollout_open_loop(layers=...)`` rejects unordered collections such as sets and dicts."""
+    from nexus_uav import rollout_open_loop
+
+    usd = _quad_usd(tmp_path, "unordered_layers.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((2, 4), 0.4, dtype=np.float32)
+
+    for bad_layers in ({"a", "b"}, frozenset({"a"}), {"a": 1}):
+        with pytest.raises(TypeError, match="ordered sequence of layer names or paths"):
+            rollout_open_loop(usd, init, cmds, layers=bad_layers, device="cpu")  # type: ignore[arg-type]

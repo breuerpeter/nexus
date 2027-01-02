@@ -2805,3 +2805,80 @@ def test_swapped_symlink_dependencies_change_hashes_and_fail_receipt_verificatio
     w_right.symlink_to(dir_a / "wrap.usda")
     wrap_deps_after = local_usd_dependencies(veh_wrap)
     assert wrap_deps_after != wrap_deps_before
+
+
+def test_deleted_and_ordered_symlink_refs_and_self_referencing_symlink_pod(tmp_path):
+    """Redirected ``deletedItems``/``orderedItems`` symlinks update dependency digests and self-referencing pods terminate."""
+    pytest.importorskip("pxr")
+
+    from nexus_uav._src.assets.resolver import local_usd_dependencies, stage_hash
+    from nexus_uav._src.config.catalog import _materialize_asset, load_catalog
+
+    # 1) Redirecting a symlink referenced only through `deletedItems` or `orderedItems` updates dependency digests.
+    pod_a = tmp_path / "pod_a.usda"
+    pod_a.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" { custom int v = 1 }\n')
+    pod_b = tmp_path / "pod_b.usda"
+    pod_b.write_text('#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod" { custom int v = 2 }\n')
+    del_link = tmp_path / "removed_pod.usda"
+    ord_link = tmp_path / "ordered_pod.usda"
+    del_link.symlink_to(pod_a)
+    ord_link.symlink_to(pod_a)
+
+    veh = tmp_path / "veh_listops.usda"
+    veh.write_text(
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n'
+        "{\n"
+        '    def Xform "Mount" (\n'
+        "        delete references = @./removed_pod.usda@\n"
+        "        reorder references = [@./ordered_pod.usda@]\n"
+        "    ) {}\n"
+        "}\n"
+    )
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text("vehicles:\n  v:\n    usd: { path: veh_listops.usda }\n")
+
+    deps_before = local_usd_dependencies(veh)
+    assert deps_before == {"ordered_pod.usda": sha256_file(pod_a), "removed_pod.usda": sha256_file(pod_a)}
+    cat = load_catalog(cat_file)
+    ref = cat.vehicles["v"].usd
+    assert ref is not None
+    assert _materialize_asset(ref) == veh.resolve()
+
+    del_link.unlink()
+    del_link.symlink_to(pod_b)
+    deps_after_del = local_usd_dependencies(veh)
+    assert deps_after_del["removed_pod.usda"] == sha256_file(pod_b)
+    assert deps_after_del != deps_before
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        _materialize_asset(ref)
+
+    ord_link.unlink()
+    ord_link.symlink_to(pod_b)
+    deps_after_ord = local_usd_dependencies(veh)
+    assert deps_after_ord["ordered_pod.usda"] == sha256_file(pod_b)
+    assert deps_after_ord != deps_after_del
+
+    # 2) A symlinked pod carrying an asset-valued attribute pointing back to itself terminates without RecursionError.
+    real_pod = tmp_path / "real_pod.usda"
+    real_pod.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    asset nexus:selfRef = @./pod_link.usda@\n}\n'
+    )
+    pod_link = tmp_path / "pod_link.usda"
+    pod_link.symlink_to(real_pod)
+    veh_self = tmp_path / "veh_self.usda"
+    veh_self.write_text(
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n'
+        "{\n"
+        '    def Xform "PodMount" (\n        prepend references = @./pod_link.usda@\n    ) {}\n'
+        "}\n"
+    )
+    self_deps = local_usd_dependencies(veh_self)
+    assert self_deps["pod_link.usda"] == sha256_file(real_pod)
+    assert self_deps["pod_link.usda -> pod_link.usda"] == sha256_file(real_pod)
+    assert len(stage_hash(veh_self)) == 64
+    assert local_usd_dependencies(pod_link) == {"pod_link.usda": sha256_file(real_pod)}
+    assert len(stage_hash(pod_link)) == 64

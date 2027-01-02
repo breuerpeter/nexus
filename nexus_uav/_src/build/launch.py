@@ -327,6 +327,16 @@ def _resolve_peer_sensor_inputs(
             ]
             chosen = [_match_signal_target(peer_label, signal, target, writers, kind="sensor") for target in targets]
             if chosen:
+                seen_names: dict[str, str] = {}
+                for prim, writer in chosen:
+                    writer_name = str(getattr(writer, "name", None) or type(writer).__name__)
+                    if writer_name in seen_names:
+                        raise ValueError(
+                            f"{peer_label}: input {signal!r} resolves multiple writers with the same "
+                            f"peer-facing name {writer_name!r} ({seen_names[writer_name]} and {prim}); "
+                            "give each wired writer a distinct `name`"
+                        )
+                    seen_names[writer_name] = prim
                 peer_prims[signal] = [prim for prim, _ in chosen]
                 peer_targets[signal] = chosen
         if peer_prims:

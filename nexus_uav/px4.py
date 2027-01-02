@@ -197,10 +197,12 @@ def replay(
     sim.setdefault("clean", True)  # what an earlier run stored would boot PX4 on other parameters than the log's
     under = sim.pop("layer", None)
     under_layers = sim.pop("layers", None)
-    if under_layers is not None and isinstance(under_layers, (str, bytes, os.PathLike)):
+    if under_layers is not None and (
+        isinstance(under_layers, (str, bytes, os.PathLike)) or not isinstance(under_layers, Sequence)
+    ):
         raise TypeError(
-            "replay(layers=): expected a sequence of layer names or paths, not a single string or path; "
-            "use layer= for one layer"
+            f"replay(layers=): expected an ordered sequence of layer names or paths, "
+            f"got {type(under_layers).__name__}; use layer= for one layer"
         )
     if under is not None and under_layers:
         raise ValueError("replay: pass `layer` or `layers`, not both")
