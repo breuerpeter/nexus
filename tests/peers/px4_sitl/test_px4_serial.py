@@ -1,4 +1,4 @@
-"""The serial link between the PX4 Software In The Loop (SITL) peer and a declared peer, from the far end: PX4
+"""The serial link between the PX4 Software In The Loop (SITL) peer and a configured peer, from the far end: PX4
 opens a MAVLink instance on its end of the link the run owns, and PX4's fake answers heartbeats on it as it answers
 the Hardware In The Loop (HIL) link.
 
@@ -241,7 +241,7 @@ class _Companion:
 def test_px4s_fake_answers_heartbeats_on_the_serial_link_as_on_the_hil_link(daemon, tmp_path):
     """PX4's fake answers heartbeats on the serial link as on the HIL link.
 
-    Given the PX4 fake and a stand-in declared peer whose prim wires its serial line to the fake's, when the stand-in
+    Given the PX4 fake and a stand-in configured peer requesting a serial line to the fake's, when the stand-in
     writes a MAVLink heartbeat to its end, then a heartbeat from the fake comes back on it within 2 s.
     """
     companion = sv.radio()

@@ -333,7 +333,7 @@ def _link_ends(
     *,
     peer_targets: dict[str, dict[str, list[tuple[str, Any]]]] | None = None,
 ) -> dict:
-    """The loop end of each declared peer's wired inputs, by the peer's prim: for each connection on a peer's prim,
+    """The loop end of each configured peer's wired inputs, by the peer's prim: for each connection on a peer's prim,
     the outputs its targets' components declare under the signal's name, from which the end declares what it reads.
     A peer whose prim wires nothing has no end.
 
@@ -625,7 +625,7 @@ def build_loop(
         peers: Peers already started by the caller, owned and stopped by the returned loop.
         deferred_peers: Pass-two peers defining ``set_peer_ports`` started after components connect and proxies bind.
         peer_links: Required peers by name, such as ``ovrtx``, handed to components at ``connect``.
-        peer_inputs: Declared peers by prim path whose ``nexus:inputs:*`` relationships wire into the loop.
+        peer_inputs: Configured peers by key whose sensor inputs wire into the loop.
         connections: Authored ``nexus:inputs:*`` map of reader prim to signal name to target prim paths.
         prims: Mapping of already-constructed scope prim paths to component instances.
         preroll_timeout: Seconds to wait for peers to dial in and answer on the first tick.

@@ -685,7 +685,6 @@ def build_from_launch(
             required_peers,
             applied_overrides,
             skipped_names=skipped_peer_names,
-            preset_only_overrides={name for name in effective_preset_disabled if name not in launch_overrides},
         )
 
         # Merge configured peers that match component-required peers (such as preset-configured ovrtx).
@@ -1749,12 +1748,10 @@ def _apply_peer_overrides(
     overrides: dict[str, str | bool | None],
     *,
     skipped_names: set[str] | None = None,
-    preset_only_overrides: set[str] | None = None,
 ) -> tuple[list[PeerSpec], list[str], dict[str, str | bool | None]]:
     """Re-check ``launch.peers`` overrides and drop turned-off peers before launch."""
     if not overrides:
         return configured, [], {}
-    del preset_only_overrides
     cleaned = LaunchConfig._check_peers(overrides)
     skipped = skipped_names or set()
     configured_names = {spec.name for spec in configured} | skipped

@@ -106,8 +106,8 @@ class Peer(Protocol):
     so it doesn't claim a numbered run instance on its own. Setting
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
-    names or overlapping endpoints across declared peers, required peers, and components before any peer
-    starts. Optional ``set_peer_ports(ports)`` opts a declared peer into second-pass startup: pass-one
+    names or overlapping endpoints across configured peers, required peers, and components before any peer
+    starts. Optional ``set_peer_ports(ports)`` opts a configured peer into second-pass startup: pass-one
     peers start at build, components connect, graph capture and pass-one ``warm_up(state)`` hooks finish,
     waiting components connect, and fault proxies bind. Unless the run received a stop request, pass-two
     peers then start sequentially in USD declaration order before waiting components attach: each receives

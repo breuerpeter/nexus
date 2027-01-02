@@ -1,8 +1,7 @@
-"""A declared peer takes a component's output over a link the vehicle wires: the peer's schema declares each
-input as a relationship ``nexus:inputs:<signal>``, the vehicle targets the prims whose sensors write it, and the
-loop hands the peer's end each writer's value, each tick, after the writers. No writer changes. A project's
-companion peer takes a camera's frames this way, as the companion computer on the drone takes them over a USB
-cable.
+"""A configured peer reads a component's output over a wired link: the peer requests each
+input by signal name and physical sensor target, and the loop hands the peer's end each writer's value each tick
+after the writers. No writer changes. A project's companion peer takes a camera's frames this way, as the companion
+computer on the drone takes them over a Universal Serial Bus (USB) cable.
 
 The docker daemon and the network are the system boundaries: the stand-in daemon of the pin tests records any
 container a run starts, and every fetch fails at once on a cut network. Real builds on the Warp CPU backend of
@@ -23,7 +22,7 @@ from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
 
-# A declared peer claims a PX4 instance, whose locks and ports are the machine's, so these runs share the one worker.
+# A configured peer claims a PX4 instance, whose locks and ports are the machine's, so these runs share the one worker.
 pytestmark = [pytest.mark.xdist_group("px4_ports"), pytest.mark.usefixtures("warp_cpu")]
 
 # The stand-in docker daemon of the pin tests, with a home folder in the test's folder and the network cut.

@@ -23,7 +23,6 @@ import http.client
 import json
 import os
 import posixpath
-import re
 import shutil
 import subprocess
 import tempfile
@@ -43,10 +42,12 @@ from nexus_uav._src.usd.snapshot import (
     SOURCE_PATH_KEY,
     USD_LAYER_EXTENSIONS,
     UsdAssetResolutionError,
+    _context_search_paths,
     clone_anonymous_layer_stack,
     layer_real_path,
     materialize_self_contained_source,
     open_isolated_stage,
+    resolve_clip_template_matches,
     resolve_local_usd_asset_parts,
     resolver_context_for_asset,
 )
@@ -299,8 +300,6 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
                 "(HTTP 404; verify repository, tag, and token access)"
             ) from exc
         raise AssetError(f"fetching {url} failed: GitHub API returned HTTP {exc.code}") from exc
-    except ValueError:
-        raise AssetError(f"fetching {url} failed: invalid request URL or header value") from None
     except (
         urllib.error.URLError,
         http.client.HTTPException,
@@ -309,6 +308,8 @@ def _download_github(url: str, dst: Path, timeout: float, auth_provider: Callabl
         OSError,
     ) as exc:
         raise AssetError(f"fetching {url} failed: {_redact_token(str(exc), token)}") from exc
+    except ValueError:
+        raise AssetError(f"fetching {url} failed: invalid request URL or header value") from None
 
     assets = release.get("assets") if isinstance(release, dict) else None
     if not isinstance(assets, list):
@@ -668,47 +669,13 @@ def _logical_local_usd_path(layer_path: Path, raw_ref: str, dep_path: Path, ar_m
 
 def _expand_clip_template_paths(template: str, layer_path: Path, ar_mod: Any) -> list[str]:
     """Expand an OpenUSD ``templateAssetPath`` containing ``#`` placeholders into matching relative file paths."""
-    if not template or "://" in template or template.startswith("anon:"):
+    search_paths = _context_search_paths(ar_mod.GetResolver().GetCurrentContext())
+    _, _, matched_files, _ = resolve_clip_template_matches(template, layer_path, search_paths)
+    if not matched_files:
         return []
     norm = template.replace("\\", "/")
-    dir_part, base_name = posixpath.split(norm)
-    if not base_name or "#" not in base_name:
-        return []
-    parts = re.split(r"(#+)", base_name)
-    pattern = re.compile("^" + "".join(r"-?[0-9]+" if p.startswith("#") else re.escape(p) for p in parts) + "$")
-
-    cand_dirs: list[Path] = []
-    if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
-        cand_dirs.append(Path(dir_part).resolve())
-    else:
-        local_dir = (layer_path.parent / (dir_part or ".")).resolve()
-        if local_dir.is_dir():
-            cand_dirs.append(local_dir)
-        is_explicit = dir_part.startswith(("./", "../")) or dir_part in (".", "..", "")
-        if not cand_dirs and not is_explicit:
-            ctx = ar_mod.GetResolver().GetCurrentContext()
-            for item in ctx.Get():
-                if isinstance(item, ar_mod.DefaultResolverContext):
-                    for sp in item.GetSearchPath():
-                        sp_dir = (Path(sp) / dir_part).resolve()
-                        if sp_dir.is_dir() and sp_dir not in cand_dirs:
-                            cand_dirs.append(sp_dir)
-            for sp in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep):
-                if sp:
-                    sp_dir = (Path(sp) / dir_part).resolve()
-                    if sp_dir.is_dir() and sp_dir not in cand_dirs:
-                        cand_dirs.append(sp_dir)
-
-    matches: list[str] = []
-    for cand_dir in cand_dirs:
-        try:
-            entries = sorted(cand_dir.iterdir(), key=lambda p: p.name)
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.is_file() and pattern.fullmatch(entry.name):
-                matches.append(f"{dir_part}/{entry.name}" if dir_part else entry.name)
-    return matches
+    dir_part, _ = posixpath.split(norm)
+    return [f"{dir_part}/{entry.name}" if dir_part else entry.name for entry in matched_files]
 
 
 def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str, str]]:
@@ -1171,7 +1138,8 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
         return sha256_file(resolved)
 
     ctx = resolver_context_for_asset(resolved)
-    anon_root, origin_by_id, _keep_alive = clone_anonymous_layer_stack(
+    ctx_search_paths = _context_search_paths(ctx)
+    anon_root, origin_by_id, keep_alive = clone_anonymous_layer_stack(
         resolved,
         ctx,
         clone_references=False,
@@ -1204,7 +1172,68 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
         digest = f"sha256:{_canonical_stage_hash(candidate, next_seen)}"
         return f"{digest}[{inner}]" if inner else digest
 
+    def _canonicalize_clip_templates(anon_layer: Any) -> None:
+        anchor = origin_by_id.get(anon_layer.identifier, resolved)
+        layer_custom = getattr(anon_layer, "customLayerData", None)
+        anchored_map = layer_custom.get(ANCHORED_REFS_KEY) if isinstance(layer_custom, dict) else None
+
+        def _visit_prim(prim_spec: Any) -> None:
+            if prim_spec.HasInfo("clips"):
+                clips_info = prim_spec.GetInfo("clips")
+                if isinstance(clips_info, Mapping):
+                    new_clips: dict[str, Any] = {}
+                    changed = False
+                    for set_name, clip_set in clips_info.items():
+                        if not isinstance(clip_set, Mapping):
+                            new_clips[set_name] = clip_set
+                            continue
+                        template = clip_set.get("templateAssetPath")
+                        if isinstance(template, str) and template:
+                            if "#" in template:
+                                _, base_name, matched_files, _ = resolve_clip_template_matches(
+                                    template, anchor, ctx_search_paths
+                                )
+                                if matched_files:
+                                    hasher = hashlib.sha256()
+                                    hasher.update(base_name.encode("utf-8") + b"\0")
+                                    for entry in matched_files:
+                                        entry_hash = _canonical_stage_hash(entry.resolve(), next_seen)
+                                        hasher.update(f"{entry.name}\0{entry_hash}\n".encode())
+                                    canonical = f"sha256:{hasher.hexdigest()}"
+                                elif isinstance(anchored_map, dict) and template in anchored_map:
+                                    canonical = str(anchored_map[template])
+                                elif "://" not in template and not template.startswith("anon:"):
+                                    norm = template.replace("\\", "/")
+                                    canonical = (
+                                        posixpath.normpath(norm)
+                                        if norm.startswith(("./", "../")) or norm in (".", "..")
+                                        else template
+                                    )
+                                else:
+                                    canonical = template
+                            else:
+                                canonical = _resolve_asset(anon_layer, template)
+                            if canonical != template:
+                                new_set = dict(clip_set)
+                                new_set["templateAssetPath"] = canonical
+                                new_clips[set_name] = new_set
+                                changed = True
+                                continue
+                        new_clips[set_name] = clip_set
+                    if changed:
+                        prim_spec.SetInfo("clips", new_clips)
+            for child in prim_spec.nameChildren:
+                _visit_prim(child)
+            for variant_set in prim_spec.variantSets.values():
+                for variant in variant_set.variants.values():
+                    _visit_prim(variant.primSpec)
+
+        for root_prim in anon_layer.rootPrims:
+            _visit_prim(root_prim)
+
     with Ar.ResolverContextBinder(ctx):
+        for anon_layer in keep_alive:
+            _canonicalize_clip_templates(anon_layer)
         stage = Usd.Stage.Open(anon_root, ctx, Usd.Stage.LoadNone)
         flat = UsdUtils.FlattenLayerStack(stage, resolveAssetPathFn=_resolve_asset)
     flat.comment = ""  # the flattener names the root file's path in both

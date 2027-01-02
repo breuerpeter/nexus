@@ -1738,3 +1738,56 @@ def test_rollout_open_loop_raises_before_step_1_when_run_start_sets_tick_done(tm
     with pytest.raises(RuntimeError, match="terminated at start before step 1"):
         _roll(usd, init, cmds, components=[_StartStopEstimator(), _StepCounterForce()])
     assert force_steps == 0
+
+
+def test_rollout_open_loop_registered_drag_reading_rotor_current_selects_modular_propulsion(tmp_path) -> None:
+    """A ``Registry``-registered ``NexusDragAPI`` reading ``rotor_0`` current selects modular propulsion cleanly."""
+    import warp as wp
+
+    from nexus_uav import rollout_open_loop
+    from nexus_uav._src.core.interfaces import Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.forces.drag import AirframeDrag
+
+    from_usd_calls = 0
+    seen_currents: list[float] = []
+
+    class _RotorCurrentDrag(AirframeDrag):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.current = Signal("current", wp.float32, shape=(self.num_envs,))
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            nonlocal from_usd_calls
+            from_usd_calls += 1
+            return super().from_usd(ctx, attrs)
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"current": ("rotor_0",)}
+
+        def _record_current(self, _tick) -> None:
+            seen_currents.append(float(np.asarray(self.current.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [
+                *super().stages(),
+                Stage("record_rotor_current", "host", self._record_current, reads=(self.current,)),
+            ]
+
+    usd = _quad_usd(tmp_path, "drag_reads_current.usda", drag=((0.1, 0.1, 0.2), (0.05, 0.05, 0.1)))
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.7, dtype=np.float32)
+
+    rollout_open_loop(
+        usd,
+        init,
+        cmds,
+        dt=0.004,
+        device="cpu",
+        registry=Registry({"NexusDragAPI": _RotorCurrentDrag}),
+    )
+    assert from_usd_calls == 1
+    assert len(seen_currents) == 5
+    assert any(c > 0.0 for c in seen_currents)

@@ -2973,3 +2973,124 @@ def test_local_usd_value_clips_tracked_in_dependencies_stage_hash_and_materializ
 
     # Earlier isolated stage stays isolated from the later edit on disk.
     assert iso_stage.GetPrimAtPath("/World").GetAttribute("val").Get(1) == pytest.approx(42.0)
+
+
+def test_template_asset_path_clips_canonicalize_stage_hash_and_isolate_open_stages(tmp_path, monkeypatch):
+    """``templateAssetPath`` clips hash by content across directories/copies and isolate open stages from edits."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf
+
+    from nexus_uav._src.assets.resolver import (
+        StageLayer,
+        materialize_standalone_asset,
+        stack_layers,
+        stage_hash,
+    )
+    from nexus_uav._src.usd.snapshot import open_isolated_stage
+
+    scene_text = (
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "World"\n)\n'
+        'def Xform "World" (\n'
+        "    clips = {\n"
+        "        dictionary tpl = {\n"
+        '            string templateAssetPath = "./tpl_clip.###.usda"\n'
+        '            string primPath = "/World"\n'
+        "            double templateStartTime = 1\n"
+        "            double templateEndTime = 1\n"
+        "            double templateStride = 1\n"
+        "        }\n"
+        "    }\n"
+        ")\n"
+        "{\n"
+        "    double tplVal\n"
+        "}\n"
+    )
+    clip_v1 = '#usda 1.0\ndef Xform "World" {\n    double tplVal.timeSamples = { 1: 7.0 }\n}\n'
+    clip_v2 = '#usda 1.0\ndef Xform "World" {\n    double tplVal.timeSamples = { 1: 19.0 }\n}\n'
+
+    dir_a = tmp_path / "checkout_a"
+    dir_b = tmp_path / "checkout_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    scene_a = dir_a / "scene.usda"
+    scene_b = dir_b / "scene.usda"
+    clip_a = dir_a / "tpl_clip.001.usda"
+    clip_b = dir_b / "tpl_clip.001.usda"
+    scene_a.write_text(scene_text)
+    scene_b.write_text(scene_text)
+    clip_a.write_text(clip_v1)
+    clip_b.write_text(clip_v1)
+
+    overlay = tmp_path / "noop_overlay.usda"
+    overlay.write_text("#usda 1.0\n")
+
+    # 1) Same stage_hash across two checkouts and materialized standalone / stacked copies.
+    hash_a = stage_hash(scene_a)
+    hash_b = stage_hash(scene_b)
+    assert hash_a == hash_b
+
+    mat_a = materialize_standalone_asset(scene_a, sha256_file(scene_a), cache_dir=tmp_path / "cache_mat")
+    assert stage_hash(mat_a) == hash_a
+
+    stacked_a = stack_layers(
+        [StageLayer(path=overlay, sha256=sha256_file(overlay))],
+        scene_a,
+        sha256_file(scene_a),
+        cache_dir=tmp_path / "cache_stack",
+    )
+    stacked_b = stack_layers(
+        [StageLayer(path=overlay, sha256=sha256_file(overlay))],
+        scene_b,
+        sha256_file(scene_b),
+        cache_dir=tmp_path / "cache_stack2",
+    )
+    assert stage_hash(stacked_a) == stage_hash(stacked_b)
+
+    # 2) open_isolated_stage ignores unsaved in-memory Sdf.Layer edits and later on-disk edits (even before lazy reads).
+    global_clip_layer = Sdf.Layer.FindOrOpen(str(clip_a))
+    assert global_clip_layer is not None
+    global_clip_layer.SetTimeSample(Sdf.Path("/World.tplVal"), 1.0, 777.0)
+
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    iso_stage = open_isolated_stage(scene_a, cache_dir=tmp_path / "cache_iso")
+    # Mutate tpl_clip.001.usda on disk BEFORE lazily reading tplVal from iso_stage.
+    clip_a.write_text(clip_v2)
+    assert iso_stage.GetPrimAtPath("/World").GetAttribute("tplVal").Get(1) == pytest.approx(7.0)
+
+    # 3) Editing only tpl_clip.001.usda changes stage_hash() and a fresh isolated stage reads the new value.
+    hash_after = stage_hash(scene_a)
+    assert hash_after != hash_a
+    fresh_stage = open_isolated_stage(scene_a, cache_dir=tmp_path / "cache_iso")
+    assert fresh_stage.GetPrimAtPath("/World").GetAttribute("tplVal").Get(1) == pytest.approx(19.0)
+
+
+def test_github_download_non_json_http_200_reports_decode_error(tmp_path, monkeypatch):
+    """HTTP 200 non-JSON responses from the GitHub Releases API report a decode error rather than URL/header error."""
+    import io
+    import urllib.request
+
+    from nexus_uav._src.core.errors import AssetError
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            return _FakeResp(b"<html>gateway page</html>")
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token_value")
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener())
+
+    with pytest.raises(AssetError) as exc_info:
+        fetch("github://acme/assets/releases/v1.0/a.usdz", "0" * 64, cache_dir=tmp_path / "cache")
+    msg = str(exc_info.value)
+    assert "invalid request URL or header value" not in msg
+    assert "Expecting value" in msg

@@ -48,13 +48,20 @@ _DEFAULT_ROTOR_CLASSES: dict[str, type[Component]] = {
 _ROTOR_SIGNALS = frozenset({"voltage", "bus_current", "esc", "torque", "current", "thrust", "rpm", "omega"})
 
 
-def _needs_modular_rotors(extra_components: Sequence[tuple[Component, str, str]], declared: Sequence[Rotor]) -> bool:
-    """Return whether any attached Python component reads or targets per-rotor signals hidden by fused propulsion."""
-    if not extra_components:
+def _needs_modular_rotors(
+    extra_components: Sequence[tuple[Component, str, str]],
+    declared: Sequence[Rotor],
+    *,
+    drag_items: Sequence[tuple[ComponentSpec, Component]] = (),
+    connections: Mapping[str, Mapping[str, Sequence[str]]] | None = None,
+) -> bool:
+    """Return whether any attached Python or registered drag component reads or targets per-rotor signals."""
+    if not extra_components and not drag_items:
         return False
     rotor_prims = {r.body for r in declared}
     rotor_leaves = {r.body.rsplit("/", 1)[-1].lower() for r in declared}
-    for comp, _, _ in extra_components:
+    candidates = [*(comp for comp, _, _ in extra_components), *(comp for _, comp in drag_items)]
+    for comp in candidates:
         for sig in _ROTOR_SIGNALS:
             if assembly._reads(comp, sig):
                 return True
@@ -65,6 +72,14 @@ def _needs_modular_rotors(extra_components: Sequence[tuple[Component, str, str]]
                     return True
                 for tgt in targets:
                     target = str(tgt)
+                    if target in rotor_prims or target.rsplit("/", 1)[-1].lower() in rotor_leaves:
+                        return True
+    if connections:
+        for spec, _ in drag_items:
+            for sig, targets in connections.get(spec.prim, {}).items():
+                if sig in _ROTOR_SIGNALS:
+                    return True
+                for target in targets:
                     if target in rotor_prims or target.rsplit("/", 1)[-1].lower() in rotor_leaves:
                         return True
     return False
@@ -360,14 +375,36 @@ def _build_rollout_elements(
         if has_bus_override and role == "command" and assembly._output(comp, "bus_voltage") is not None
     }
     active_extra = [item for item in extra_components if id(item[0]) not in bypassed_extra_ids]
-    python_supplies_bus_voltage = not has_bus_override and any(
-        assembly._output(comp, "bus_voltage") is not None for comp, _, _ in active_extra
+    # Build NexusDragAPI components once up front so custom registry drag implementations that read per-rotor
+    # signals or supply bus_voltage select modular propulsion without double-constructing on either branch.
+    drag_specs = [s for s in specs if s.schema == "NexusDragAPI"]
+    built_drags = (
+        assembly.declared_elements(
+            physics,
+            stage_data,
+            None,
+            0,
+            specs=drag_specs,
+            build_ctx=rollout_ctx,
+            seedtree=seedtree,
+        )
+        if drag_specs
+        else []
     )
-    python_requests_rotor_signal = _needs_modular_rotors(active_extra, declared)
+    pre_built_comps = [*(comp for comp, _, _ in active_extra), *(comp for _, comp in built_drags)]
+    component_supplies_bus_voltage = not has_bus_override and any(
+        assembly._output(comp, "bus_voltage") is not None for comp in pre_built_comps
+    )
+    requests_rotor_signal = _needs_modular_rotors(
+        active_extra,
+        declared,
+        drag_items=built_drags,
+        connections=stage_data.connections,
+    )
     custom_rotor_class = any(
         s.schema in _DEFAULT_ROTOR_CLASSES and s.cls is not _DEFAULT_ROTOR_CLASSES[s.schema] for s in specs
     )
-    use_modular = use_battery or python_supplies_bus_voltage or python_requests_rotor_signal or custom_rotor_class
+    use_modular = use_battery or component_supplies_bus_voltage or requests_rotor_signal or custom_rotor_class
 
     for r in declared:
         v_targets = stage_data.connections.get(r.body, {}).get("voltage", ())
@@ -415,15 +452,23 @@ def _build_rollout_elements(
             for s in specs
             if not (has_bus_override and s.schema == "NexusBatteryAPI")
         ]
-        built = assembly.declared_elements(
-            physics,
-            stage_data,
-            None,
-            0,
-            specs=mod_specs,
-            build_ctx=rollout_ctx,
-            seedtree=seedtree,
+        non_drag_specs = [s for s in mod_specs if s.schema != "NexusDragAPI"]
+        built_non_drag = (
+            assembly.declared_elements(
+                physics,
+                stage_data,
+                None,
+                0,
+                specs=non_drag_specs,
+                build_ctx=rollout_ctx,
+                seedtree=seedtree,
+            )
+            if non_drag_specs
+            else []
         )
+        drag_iter = iter(built_drags)
+        non_drag_iter = iter(built_non_drag)
+        built = [next(drag_iter) if s.schema == "NexusDragAPI" else next(non_drag_iter) for s in mod_specs]
         for role in assembly.ELEMENT_ROLES:
             items = [(s, c) for s, c in built if s.role == role]
             counts: dict[str, int] = {}
@@ -477,20 +522,6 @@ def _build_rollout_elements(
         if not has_bus_override and (bv := stage_data.connections.get(r.body, {}).get("bus_voltage", ())):
             raise ValueError(f"{r.body}: nexus:inputs:bus_voltage targets {bv}, which declares no battery")
     prop = RotorPropulsion(physics.model, declared)
-    drag_specs = [s for s in specs if s.schema == "NexusDragAPI"]
-    built_drags = (
-        assembly.declared_elements(
-            physics,
-            stage_data,
-            None,
-            0,
-            specs=drag_specs,
-            build_ctx=rollout_ctx,
-            seedtree=seedtree,
-        )
-        if drag_specs
-        else []
-    )
     cmd_els = []
     act_els = []
     force_els = [prop, *(c for _, c in built_drags)]

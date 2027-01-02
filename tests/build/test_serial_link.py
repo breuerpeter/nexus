@@ -1,5 +1,5 @@
-"""The serial link the run owns between a declared peer and the PX4 Software In The Loop (SITL) peer: the
-vehicle wires it on the declared peer's prim, the run makes it before any peer starts, hands each peer a path, and
+"""The serial link the run owns between a configured peer and the PX4 Software In The Loop (SITL) peer: the
+peer requests the serial link, the run makes it before any peer starts, hands each peer a path, and
 closes it at the run's end. A vehicle that wires no such line flies PX4 on its User Datagram Protocol (UDP) links
 alone.
 

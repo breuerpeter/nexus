@@ -1,6 +1,6 @@
 """Contract tests for per-run peer arguments (``LaunchConfig.peers``, ``Sim(peers=...)``, ``--peer`` / ``--no-peer``).
 
-Run arguments select what stands behind a vehicle's declared peer (a pinned commit, a local checkout, or an
+Run arguments select what stands behind a run's configured peer (a pinned commit, a local checkout, or an
 external process via ``None``) without writing temporary Universal Scene Description (USD) layers or mutating
 global environment variables.
 """

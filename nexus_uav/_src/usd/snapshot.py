@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import os
 import posixpath
+import re
 import shutil
 import sys
 import tempfile
@@ -155,19 +156,27 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _snapshot_cache_root(cache_dir: str | Path | None = None) -> Path:
+    """Return the cache root holding content-addressed snapshot subdirectories."""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser().resolve()
+    if asset_cache := os.environ.get("NEXUS_ASSET_CACHE"):
+        return Path(asset_cache).expanduser().absolute()
+    if env_root := os.environ.get("NEXUS_CACHE_DIR"):
+        return Path(env_root).expanduser().absolute()
+    if xdg := os.environ.get("XDG_CACHE_HOME"):
+        return Path(xdg).expanduser().absolute() / "nexus"
+    return Path.home() / ".cache" / "nexus"
+
+
 def _usdz_snapshot_dir(cache_dir: str | Path | None = None) -> Path:
     """Return the content-addressed ``.usdz`` snapshot folder under *cache_dir* or the default cache root."""
-    if cache_dir is not None:
-        base = Path(cache_dir).expanduser().resolve()
-    elif asset_cache := os.environ.get("NEXUS_ASSET_CACHE"):
-        base = Path(asset_cache).expanduser().absolute()
-    elif env_root := os.environ.get("NEXUS_CACHE_DIR"):
-        base = Path(env_root).expanduser().absolute()
-    elif xdg := os.environ.get("XDG_CACHE_HOME"):
-        base = Path(xdg).expanduser().absolute() / "nexus"
-    else:
-        base = Path.home() / ".cache" / "nexus"
-    return base / "usdz_snapshots"
+    return _snapshot_cache_root(cache_dir) / "usdz_snapshots"
+
+
+def _clip_template_snapshot_dir(cache_dir: str | Path | None = None) -> Path:
+    """Return the content-addressed clip-template snapshot folder under *cache_dir* or the default cache root."""
+    return _snapshot_cache_root(cache_dir) / "clip_template_snapshots"
 
 
 def _unmap_usdz_snapshot(raw_path: str) -> str:
@@ -593,36 +602,329 @@ def _iter_clip_refs(
     return asset_refs, template_refs
 
 
-def _resolve_clip_template_dir(
+def resolve_clip_template_matches(
     template: str,
     anchor_path: Path,
     search_paths: Sequence[str] = (),
-) -> tuple[Path | None, str, bool]:
-    """Return ``(resolved_dir, basename, is_anchor_local)`` for a ``templateAssetPath`` containing ``#``."""
+) -> tuple[Path | None, str, list[Path], bool]:
+    """Resolve an OpenUSD ``templateAssetPath`` containing ``#`` placeholders to matching local files.
+
+    Returns ``(resolved_dir, base_name, matched_files, is_anchor_local)`` where each entry in
+    ``matched_files`` preserves the matched template filename (including symlinks) in sorted order.
+    """
     if not template or "://" in template or template.startswith("anon:"):
-        return None, "", True
+        return None, "", [], True
     norm = template.replace("\\", "/")
     dir_part, base_name = posixpath.split(norm)
-    if not base_name:
-        return None, "", True
+    if not base_name or "#" not in base_name:
+        return None, "", [], True
+    parts = re.split(r"(#+)", base_name)
+    pattern = re.compile("^" + "".join(r"-?[0-9]+" if p.startswith("#") else re.escape(p) for p in parts) + "$")
+
+    def _match_in_dir(cand_dir: Path) -> list[Path]:
+        if not cand_dir.is_dir():
+            return []
+        try:
+            entries = sorted(cand_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return []
+        return [entry for entry in entries if entry.is_file() and pattern.fullmatch(entry.name)]
+
     if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
-        return Path(dir_part).resolve(), base_name, True
+        abs_dir = Path(dir_part).resolve()
+        return abs_dir, base_name, _match_in_dir(abs_dir), True
     if dir_part and ":" in dir_part.split("/", 1)[0]:
-        return None, "", True
+        return None, "", [], True
+
     anchor_parent = anchor_path.resolve().parent
     local_dir = (anchor_parent / (dir_part or ".")).resolve()
-    if local_dir.is_dir():
-        return local_dir, base_name, True
-    is_explicit = dir_part.startswith(("./", "../")) or dir_part in (".", "..", "")
+    local_matches = _match_in_dir(local_dir)
+    is_explicit = norm.startswith(("./", "../")) or dir_part in (".", "..")
+    if local_matches:
+        return local_dir, base_name, local_matches, True
+
+    fallback_sp_dir: Path | None = None
     if not is_explicit:
+        with _SEARCH_PATH_LOCK:
+            recorded = _RECORDED_DEFAULT_SEARCH_PATHS or ()
+        all_search: list[str] = []
         for sp in (
             *search_paths,
+            *(str(p) for p in recorded),
             *(p for p in os.environ.get("PXR_AR_DEFAULT_SEARCH_PATH", "").split(os.pathsep) if p),
         ):
-            sp_dir = (Path(sp) / dir_part).resolve()
-            if sp_dir.is_dir():
-                return sp_dir, base_name, False
-    return local_dir, base_name, True
+            if sp and sp not in all_search:
+                all_search.append(sp)
+        for sp in all_search:
+            sp_dir = (Path(sp) / (dir_part or ".")).resolve()
+            sp_matches = _match_in_dir(sp_dir)
+            if sp_matches:
+                return sp_dir, base_name, sp_matches, False
+            if fallback_sp_dir is None and sp_dir.is_dir():
+                fallback_sp_dir = sp_dir
+
+    if local_dir.is_dir():
+        return local_dir, base_name, [], True
+    if fallback_sp_dir is not None:
+        return fallback_sp_dir, base_name, [], False
+    return local_dir, base_name, [], True
+
+
+def _prepare_clip_member_bytes(
+    clip_real: Path,
+    *,
+    cache_dir: str | Path | None = None,
+    active_stack: frozenset[Path] = frozenset(),
+) -> bytes:
+    """Read a template-matched clip file from disk, anchoring any internal local USD arcs."""
+    raw = clip_real.read_bytes()
+    suffix = clip_real.suffix.lower()
+    if suffix not in USD_LAYER_EXTENSIONS or clip_real in active_stack:
+        return raw
+    if suffix == ".usda" and b"@" not in raw and b"clips" not in raw:
+        return raw
+    anon = _open_layer_anonymous(clip_real)
+    if anon is None:
+        return raw
+
+    from pxr import Ar, Sdf
+
+    asset_types = (Sdf.ValueTypeNames.Asset, Sdf.ValueTypeNames.AssetArray)
+    has_arcs = bool(anon.subLayerPaths)
+
+    def _scan_has_arcs(prim_spec: Any) -> bool:
+        for list_op in (prim_spec.referenceList, prim_spec.payloadList):
+            for field in _LIST_OP_FIELDS:
+                if any(item.assetPath for item in getattr(list_op, field)):
+                    return True
+        clip_assets, clip_tpls = _iter_clip_refs(prim_spec, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock)
+        if clip_assets or clip_tpls:
+            return True
+        for attr_spec in prim_spec.attributes:
+            if attr_spec.typeName not in asset_types:
+                continue
+            if attr_spec.HasDefaultValue() and _iter_asset_strings(
+                attr_spec.default, Sdf.AssetPath, Sdf.AssetPathArray, Sdf.ValueBlock
+            ):
+                return True
+            for sample_time in anon.ListTimeSamplesForPath(attr_spec.path):
+                if _iter_asset_strings(
+                    anon.QueryTimeSample(attr_spec.path, sample_time),
+                    Sdf.AssetPath,
+                    Sdf.AssetPathArray,
+                    Sdf.ValueBlock,
+                ):
+                    return True
+        for child in prim_spec.nameChildren:
+            if _scan_has_arcs(child):
+                return True
+        for variant_set in prim_spec.variantSets.values():
+            for variant in variant_set.variants.values():
+                if _scan_has_arcs(variant.primSpec):
+                    return True
+        return False
+
+    if not has_arcs:
+        has_arcs = any(_scan_has_arcs(root_prim) for root_prim in anon.rootPrims)
+    if not has_arcs:
+        return raw
+
+    clip_ctx = resolver_context_for_asset(clip_real)
+    clip_search_paths = _context_search_paths(clip_ctx)
+    deps_dir = _clip_template_snapshot_dir(cache_dir) / "deps"
+    next_stack = active_stack | {clip_real}
+    anchored_unresolved: dict[str, str] = {}
+
+    def _resolve_clip_arc(raw_ref: str) -> str | None:
+        parts = resolve_local_usd_asset_parts(anon, raw_ref, anchor_path=clip_real)
+        if parts is None:
+            anchored = _anchor_unresolved_local_path(clip_real, raw_ref)
+            if anchored is not None:
+                anchored_unresolved[anchored] = _canonical_unresolved_relative(raw_ref)
+            return anchored
+        target_path, inner = parts
+        if target_path.suffix.lower() == ".usdz":
+            return _format_target(target_path, inner, cache_dir=cache_dir)
+        if not inner and target_path.suffix.lower() in USD_LAYER_EXTENSIONS and target_path not in next_stack:
+            mat = materialize_self_contained_source(target_path, out_dir=deps_dir, cache_dir=cache_dir)
+            return str(mat)
+        return f"{target_path}[{inner}]" if inner else str(target_path)
+
+    with Ar.ResolverContextBinder(clip_ctx):
+        for idx in range(len(anon.subLayerPaths)):
+            rep = _resolve_clip_arc(anon.subLayerPaths[idx])
+            if rep is not None and rep != anon.subLayerPaths[idx]:
+                anon.subLayerPaths[idx] = rep
+
+        def _rewrite_clip_prim(prim_spec: Any) -> None:
+            for field in _LIST_OP_FIELDS:
+                refs = list(getattr(prim_spec.referenceList, field))
+                if refs:
+                    new_refs = []
+                    changed = False
+                    for ref in refs:
+                        new_ref = ref
+                        if ref.assetPath:
+                            rep = _resolve_clip_arc(ref.assetPath)
+                            if rep is not None and rep != ref.assetPath:
+                                new_ref = Sdf.Reference(
+                                    assetPath=rep,
+                                    primPath=ref.primPath,
+                                    layerOffset=ref.layerOffset,
+                                    customData=ref.customData,
+                                )
+                                changed = True
+                        new_refs.append(new_ref)
+                    if changed:
+                        setattr(prim_spec.referenceList, field, new_refs)
+                payloads = list(getattr(prim_spec.payloadList, field))
+                if payloads:
+                    new_payloads = []
+                    changed = False
+                    for pl in payloads:
+                        new_pl = pl
+                        if pl.assetPath:
+                            rep = _resolve_clip_arc(pl.assetPath)
+                            if rep is not None and rep != pl.assetPath:
+                                new_pl = Sdf.Payload(
+                                    assetPath=rep,
+                                    primPath=pl.primPath,
+                                    layerOffset=pl.layerOffset,
+                                )
+                                changed = True
+                        new_payloads.append(new_pl)
+                    if changed:
+                        setattr(prim_spec.payloadList, field, new_payloads)
+
+            _rewrite_clips_info(
+                prim_spec,
+                anchor_path=clip_real,
+                resolve_target=_resolve_clip_arc,
+                asset_path_cls=Sdf.AssetPath,
+                asset_array_cls=Sdf.AssetPathArray,
+                value_block_cls=Sdf.ValueBlock,
+                search_paths=clip_search_paths,
+                cache_dir=cache_dir,
+                anchored_unresolved=anchored_unresolved,
+                active_stack=next_stack,
+            )
+
+            for attr_spec in prim_spec.attributes:
+                if attr_spec.typeName not in asset_types:
+                    continue
+                if attr_spec.HasDefaultValue():
+                    new_val, changed = _rewrite_asset_value(
+                        attr_spec.default,
+                        layer=anon,
+                        anchor_path=clip_real,
+                        asset_path_cls=Sdf.AssetPath,
+                        asset_array_cls=Sdf.AssetPathArray,
+                        value_block_cls=Sdf.ValueBlock,
+                        cache_dir=cache_dir,
+                        anchored_unresolved=anchored_unresolved,
+                    )
+                    if changed:
+                        attr_spec.default = new_val
+                for sample_time in anon.ListTimeSamplesForPath(attr_spec.path):
+                    sample_val = anon.QueryTimeSample(attr_spec.path, sample_time)
+                    new_val, changed = _rewrite_asset_value(
+                        sample_val,
+                        layer=anon,
+                        anchor_path=clip_real,
+                        asset_path_cls=Sdf.AssetPath,
+                        asset_array_cls=Sdf.AssetPathArray,
+                        value_block_cls=Sdf.ValueBlock,
+                        cache_dir=cache_dir,
+                        anchored_unresolved=anchored_unresolved,
+                    )
+                    if changed:
+                        anon.SetTimeSample(attr_spec.path, sample_time, new_val)
+
+            for child in prim_spec.nameChildren:
+                _rewrite_clip_prim(child)
+            for variant_set in prim_spec.variantSets.values():
+                for variant in variant_set.variants.values():
+                    _rewrite_clip_prim(variant.primSpec)
+
+        for root_prim in anon.rootPrims:
+            _rewrite_clip_prim(root_prim)
+
+    if anchored_unresolved:
+        custom = dict(anon.customLayerData) if anon.customLayerData else {}
+        existing_anchored = custom.get(ANCHORED_REFS_KEY)
+        merged_anchored = dict(existing_anchored) if isinstance(existing_anchored, dict) else {}
+        merged_anchored.update(anchored_unresolved)
+        custom[ANCHORED_REFS_KEY] = merged_anchored
+        anon.customLayerData = custom
+
+    if suffix == ".usdc":
+        with tempfile.TemporaryDirectory(prefix="nexus_clip_usdc_") as tmp_dir:
+            tmp_usdc = Path(tmp_dir) / clip_real.name
+            if anon.Export(str(tmp_usdc)):
+                return tmp_usdc.read_bytes()
+    return anon.ExportToString().encode("utf-8")
+
+
+def _snapshot_clip_template(
+    template: str,
+    *,
+    anchor_path: Path,
+    search_paths: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
+    active_stack: frozenset[Path] = frozenset(),
+) -> tuple[str | None, str | None]:
+    """Snapshot local files matching a ``#``-templated ``templateAssetPath`` into a content-addressed folder.
+
+    Returns ``(rewritten_template, canonical_unresolved)``, populating ``canonical_unresolved`` only when
+    no files match and the call anchors a relative template to ``anchor_path.parent``.
+    """
+    if not template or "://" in template or template.startswith("anon:"):
+        return None, None
+    parent_dir, base_name, matched_files, _is_local = resolve_clip_template_matches(template, anchor_path, search_paths)
+    if parent_dir is None or not base_name:
+        return None, None
+    if matched_files:
+        prepared: list[tuple[str, bytes, str]] = []
+        bundle_hasher = hashlib.sha256()
+        bundle_hasher.update(base_name.encode("utf-8") + b"\0")
+        for clip_entry in matched_files:
+            file_bytes = _prepare_clip_member_bytes(
+                clip_entry.resolve(),
+                cache_dir=cache_dir,
+                active_stack=active_stack,
+            )
+            file_sha = hashlib.sha256(file_bytes).hexdigest()
+            prepared.append((clip_entry.name, file_bytes, file_sha))
+            bundle_hasher.update(f"{clip_entry.name}\0{file_sha}\n".encode())
+        snap_dir = _clip_template_snapshot_dir(cache_dir) / bundle_hasher.hexdigest()[:32]
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        for clip_name, file_bytes, file_sha in prepared:
+            dst = snap_dir / clip_name
+            if dst.is_file() and dst.stat().st_size == len(file_bytes) and _sha256_file(dst) == file_sha:
+                continue
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=snap_dir,
+                    prefix=f".{file_sha[:12]}-",
+                    suffix=Path(clip_name).suffix,
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    tmp_file.write(file_bytes)
+                os.replace(tmp_path, dst)
+                tmp_path = None
+            finally:
+                if tmp_path is not None and tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+        return str(snap_dir / base_name), None
+
+    norm = template.replace("\\", "/")
+    dir_part, _ = posixpath.split(norm)
+    if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
+        return None, None
+    anchored = str(parent_dir / base_name)
+    return anchored, posixpath.normpath(norm)
 
 
 def _rewrite_clip_template(
@@ -631,20 +933,25 @@ def _rewrite_clip_template(
     anchor_path: Path,
     resolve_target: Callable[[str], str | None],
     search_paths: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
+    anchored_unresolved: dict[str, str] | None = None,
+    active_stack: frozenset[Path] = frozenset(),
 ) -> str | None:
-    """Anchor or resolve a relative ``templateAssetPath`` string in ``clips`` metadata."""
+    """Snapshot, resolve, or anchor a ``templateAssetPath`` string in ``clips`` metadata."""
     if not template or "://" in template or template.startswith("anon:"):
         return None
     if "#" not in template:
         return resolve_target(template)
-    norm = template.replace("\\", "/")
-    dir_part, _ = posixpath.split(norm)
-    if dir_part and (Path(dir_part).is_absolute() or dir_part.startswith("/")):
-        return None
-    parent_dir, base_name, _ = _resolve_clip_template_dir(template, anchor_path, search_paths)
-    if parent_dir is None or not base_name:
-        return None
-    return str(parent_dir / base_name)
+    rewritten, canonical_unresolved = _snapshot_clip_template(
+        template,
+        anchor_path=anchor_path,
+        search_paths=search_paths,
+        cache_dir=cache_dir,
+        active_stack=active_stack,
+    )
+    if rewritten is not None and canonical_unresolved is not None and anchored_unresolved is not None:
+        anchored_unresolved[rewritten] = canonical_unresolved
+    return rewritten
 
 
 def _rewrite_clips_info(
@@ -656,6 +963,9 @@ def _rewrite_clips_info(
     asset_array_cls: type,
     value_block_cls: type,
     search_paths: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
+    anchored_unresolved: dict[str, str] | None = None,
+    active_stack: frozenset[Path] = frozenset(),
 ) -> None:
     """Rewrite relative/search-path value-clip paths in ``prim_spec``'s ``clips`` metadata in place."""
     if not prim_spec.HasInfo("clips"):
@@ -704,6 +1014,9 @@ def _rewrite_clips_info(
                 anchor_path=anchor_path,
                 resolve_target=resolve_target,
                 search_paths=search_paths,
+                cache_dir=cache_dir,
+                anchored_unresolved=anchored_unresolved,
+                active_stack=active_stack,
             )
             if rep_tpl is not None and rep_tpl != template:
                 new_set["templateAssetPath"] = rep_tpl
@@ -848,8 +1161,12 @@ def materialize_self_contained_source(
                 elif not _is_anchor_local(layer_path, raw_ref, target_path):
                     needs_rewrite = True
             for tpl in clip_templates:
-                _, _, is_local = _resolve_clip_template_dir(tpl, layer_path, search_paths)
-                if not is_local:
+                parent_dir, base_name, matched_files, is_local = resolve_clip_template_matches(
+                    tpl, layer_path, search_paths
+                )
+                if matched_files or not is_local:
+                    needs_rewrite = True
+                elif parent_dir is not None and base_name and str(parent_dir / base_name) != tpl:
                     needs_rewrite = True
 
             if not needs_rewrite:
@@ -926,6 +1243,9 @@ def materialize_self_contained_source(
                     asset_array_cls=Sdf.AssetPathArray,
                     value_block_cls=Sdf.ValueBlock,
                     search_paths=search_paths,
+                    cache_dir=cache_dir,
+                    anchored_unresolved=anchored_unresolved,
+                    active_stack=frozenset(visiting),
                 )
 
                 for attr_spec in prim_spec.attributes:
@@ -1144,6 +1464,9 @@ def clone_anonymous_layer_stack(
                     asset_array_cls=Sdf.AssetPathArray,
                     value_block_cls=Sdf.ValueBlock,
                     search_paths=_context_search_paths(resolver_ctx),
+                    cache_dir=cache_dir,
+                    anchored_unresolved=anchored_unresolved,
+                    active_stack=next_stack,
                 )
 
                 for attr_spec in prim_spec.attributes:

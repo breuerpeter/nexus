@@ -269,7 +269,7 @@ def test_build_loop_closes_owned_rerun_sink_when_loop_construction_raises(tmp_pa
 
 @pytest.mark.xdist_group("px4_ports")
 def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cpu):
-    """Invalid vehicles, scope attributes, or authored target paths fail before declared peers start."""
+    """Invalid vehicles, scope attributes, or authored target paths fail before configured peers start."""
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
 
