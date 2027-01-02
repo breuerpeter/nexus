@@ -8,7 +8,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import warp as wp
 
 from nexus_uav import Catalog
 
@@ -36,17 +35,13 @@ def _assert_quad_stage(pxr, path: Path, mod=None) -> None:
 
     data = read_stage(path)
     by_schema = {schema: attrs for _, schema, attrs in data.declarations}
-    assert {
-        "NexusImuAPI",
-        "NexusMagAPI",
-        "NexusBaroAPI",
-        "NexusGpsAPI",
-        "NexusPx4API_1",
-        "NexusPx4SitlAPI",
-    } <= set(by_schema)
-    sitl = by_schema["NexusPx4SitlAPI"]
-    assert sitl["airframe"] == mod.PX4_AIRFRAME
-    assert list(sitl["params"]) == list(mod.PX4_PARAMS)
+    assert {"NexusImuAPI", "NexusMagAPI", "NexusBaroAPI", "NexusGpsAPI"} <= set(by_schema)
+    assert not ({"NexusPx4API_1", "NexusPx4SitlAPI"} & set(by_schema))
+    assert not stage.GetPrimAtPath("/quad/Controller").IsValid()
+    assert not stage.GetPrimAtPath("/quad/Px4Sitl").IsValid()
+    cat = Catalog.from_yaml()
+    assert cat.vehicle_px4_airframe("quad") == mod.PX4_AIRFRAME
+    assert list(cat.vehicle_metadata("quad").get("px4_params", ())) == list(mod.PX4_PARAMS)
 
     # Body and rotor mass, inertia, placement, and propulsion constants match author_quad_vehicle.py.
     cache = pxr.UsdGeom.XformCache()
@@ -127,14 +122,12 @@ def test_hosted_quad_vehicle_matches_spec_preserves_arm_colors_and_flies(tmp_pat
     from rerun.chunk import RrdReader
 
     import nexus_uav as nx
-    from nexus_uav._src.api.sim import Sim
-    from nexus_uav._src.build.assembly import build_loop
     from nexus_uav._src.logging import RerunRecordingSink
     from nexus_uav._src.physics.vehicle import VehicleUsd
     from tests.usd import sensor_vehicle as sv
     from tests.vehicle.quad import Commands
 
-    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    monkeypatch.delenv("NEXUS_ASSET_CACHE", raising=False)
     hosted = Catalog.from_yaml().fetch_vehicle("quad")
     assert hosted.is_file()
     _assert_quad_stage(pxr, hosted)
@@ -175,13 +168,14 @@ def test_hosted_quad_vehicle_matches_spec_preserves_arm_colors_and_flies(tmp_pat
         for pair in ((mesh_colors[base], mesh_colors[sub]) for base, sub in arm_pairs)
     ), [(base, mesh_colors[base], mesh_colors[sub]) for base, sub in arm_pairs]
 
-    # Single-env Sim climb on the fetched catalog asset.
-    cfg = sv.scenario()
-    cfg["physics"]["force_cpu"] = True
-    loop = build_loop(
-        "quad", cfg, VehicleUsd({"usd_path": str(hosted)}), controllers=[Commands((1.0, 1.0, 1.0, 1.0))], max_steps=150
-    )
-    with wp.ScopedDevice("cpu"), Sim._from_loop(loop) as sim:
+    # Single-env Sim climb on the fetched catalog asset via public Sim(components=[...]).
+    with nx.Sim(
+        str(hosted),
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Commands((1.0, 1.0, 1.0, 1.0))],
+        max_steps=150,
+    ) as sim:
         sim.run()
         pos = sim[f"vehicle/body/{sim.base_body}"].history_arrays()["position"]
     assert float(pos[-1, 2] - pos[0, 2]) > 1.0
@@ -220,7 +214,7 @@ def test_hosted_quad_flies_closed_loop_with_px4_sitl(tmp_path: Path, monkeypatch
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
 
-    with nx.Sim("quad", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+    with nx.Sim("quad", scene="empty", preset="sitl", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
         sim.start(timeout=180.0)
         with OffboardClient.connect(sim, 120.0) as op:
             op.takeoff(3.0)

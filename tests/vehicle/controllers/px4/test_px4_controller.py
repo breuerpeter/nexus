@@ -704,7 +704,6 @@ def test_sim_with_battery_and_px4_fake_emits_battery_status_over_udp(tmp_path, w
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
     import nexus_uav as nx
-    from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
     bat_scope = sv.prim(
@@ -716,18 +715,20 @@ def test_sim_with_battery_and_px4_fake_emits_battery_status_over_udp(tmp_path, w
         "float nexus:initialCharge = 0.5\n",
         kind="Scope",
     )
-    veh = sv.vehicle(tmp_path, root=bat_scope, px4=True)
+    veh = sv.vehicle(tmp_path, root=bat_scope)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
         rx.bind(("127.0.0.1", 0))
         rx_port = rx.getsockname()[1]
 
-        class _TestPx4Controller(ctrl.Px4MavlinkController):
-            def __init__(self, **kw):
-                super().__init__(battery_port=rx_port, **kw)
-
-        registry = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusPx4API_1": _TestPx4Controller})
-        with nx.Sim(veh, scene=sv.SCENE, device="cpu", max_steps=60, registry=registry) as sim:
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            max_steps=60,
+            components=[ctrl.Px4MavlinkController(battery_port=rx_port)],
+            peers=[Px4Fake()],
+        ) as sim:
             sim.run()
             v_last = float(sim["vehicle/commands/battery/bus_voltage"].history()["bus_voltage"][-1])
             s_last = float(sim["vehicle/commands/battery/state_of_charge"].history()["state_of_charge"][-1])
@@ -836,10 +837,10 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
     import threading
     import time
 
-    from nexus_uav._src.api.sim import Sim
     from nexus_uav._src.core.clock import Clock
     from nexus_uav._src.core.loop import Loop
     from nexus_uav._src.peers.containers import ContainerPeer
+    from tests.conftest import sim_from_loop
 
     pose0 = ((0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
 
@@ -888,12 +889,12 @@ def test_lockstep_exchange_timeout_none_pauses_once_and_wakes_on_stop_or_peer_de
                     return None
             return super().recv_match(**kw)
 
-    def _make_sim(pause_link: _PauseLink, *, peer=None, exchange_timeout: float | None = None) -> Sim:
+    def _make_sim(pause_link: _PauseLink, *, peer=None, exchange_timeout: float | None = None):
         monkeypatch.setattr(ctrl.mavutil, "mavlink_connection", lambda conn, **kw: pause_link)
-        return Sim._from_loop(Loop(clock=Clock(0.004), physics=_PausePlant(), sensors=[_FreshGps()], controllers=[ctrl.Px4MavlinkController()], peers=[peer] if peer else (), exchange_timeout=exchange_timeout))  # fmt: skip
+        return sim_from_loop(Loop(clock=Clock(0.004), physics=_PausePlant(), sensors=[_FreshGps()], controllers=[ctrl.Px4MavlinkController()], peers=[peer] if peer else (), exchange_timeout=exchange_timeout))  # fmt: skip
 
     def _paused_step(trigger, *, peer=None, exchange_timeout: float | None = None, on_reply=None, out=None):
-        holder: list[Sim] = []
+        holder: list = []
         link = _PauseLink(on_reply=(lambda: on_reply(holder[0])) if on_reply is not None else None)
         with _make_sim(link, peer=peer, exchange_timeout=exchange_timeout) as sim:
             holder.append(sim)

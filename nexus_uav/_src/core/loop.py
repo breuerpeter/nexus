@@ -212,7 +212,7 @@ class SessionRunner:
                 ``deferred_peers`` start here after components connect and fault proxies bind.
             deferred_peers: Pass-two peers exposing ``set_peer_ports`` that start after components
                 connect and fault proxies bind so they receive live post-proxy sibling ports.
-            peer_inputs: The loop end of each declared peer's wired inputs, a
+            peer_inputs: The loop end of each configured peer's wired inputs, a
                 :class:`~nexus_uav._src.core.peer_inputs.PeerInputs` per peer the vehicle plugs a writer into:
                 its one host stage runs after every writer of the tick, in the ``link`` role, and hands the peer
                 each value. The builder makes them from the vehicle's connections; empty for a run that wires
@@ -1250,7 +1250,7 @@ class SessionRunner:
 
     def components(self) -> list:
         """Every component of the run, in ring order: the sensors, the estimators, the guidances, the controllers,
-        the loop end of each declared peer's inputs, the command elements, the actuators and the force
+        the loop end of each configured peer's inputs, the command elements, the actuators and the force
         elements.
         """
         return self.engine.components()

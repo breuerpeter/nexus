@@ -22,6 +22,7 @@ from nexus_uav._src.core.schema import SimTime
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
+from tests.conftest import sim_from_loop
 
 pytestmark = [pytest.mark.usefixtures("warp_cpu", "no_docker"), pytest.mark.xdist_group("px4_ports")]
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,9 +55,17 @@ def test_custom_recording_sink_receives_lifecycle_blocks_frames_and_artifacts(tm
     """A custom sink receives run settings, sensor setup, camera frames, history blocks, and stop stats."""
     sink = _MemorySink()
     assert isinstance(sink, RecordingSink)
-    reg = Registry({"NexusPx4SitlAPI": Px4Fake, "ovrtx": RenderStageFake})
+    reg = Registry({"ovrtx": RenderStageFake})
     with Sim(
-        "astro_max_fpv", scene="empty", device="cpu", sink=sink, registry=reg, run_dir=tmp_path / "r", max_steps=15
+        "astro_max_fpv",
+        scene="empty",
+        preset="sitl",
+        device="cpu",
+        sink=sink,
+        registry=reg,
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "r",
+        max_steps=15,
     ) as sim:
         sim.run()
         arts = sim.artifacts()
@@ -106,8 +115,8 @@ class _Noop:
     def on_stop(self, *, stats=None, sim_time=None): pass
     def artifacts(self): return {}
 sink = _Noop() if mode == "custom" else None
-reg = Registry({"NexusPx4SitlAPI": Px4Fake, "ovrtx": RenderStageFake})
-with Sim("astro_max_fpv", scene="empty", device="cpu", log=False, sink=sink, registry=reg, run_dir=run_dir, max_steps=12) as sim:
+reg = Registry({"ovrtx": RenderStageFake})
+with Sim("astro_max_fpv", scene="empty", preset="sitl", device="cpu", log=False, sink=sink, registry=reg, peers=[Px4Fake()], run_dir=run_dir, max_steps=12) as sim:
     sim.run()
 mods = sorted(m for m in sys.modules if m == "rerun" or m.startswith("rerun."))
 print("RESULT:" + json.dumps({"mods": mods, "ok": (not sink) or (sink.started and sink.blocks > 0 and sink.frames > 0)}))
@@ -268,9 +277,14 @@ def test_frame_forwarding_error_does_not_mask_downstream_stage_exception():
 def test_exiting_sim_without_stepping_skips_custom_sink_lifecycle_and_closes_rerun(tmp_path):
     """Exiting Sim without stepping skips unstarted custom sink callbacks while closing Rerun."""
     sink = _MemorySink()
-    reg = Registry({"NexusPx4SitlAPI": Px4Fake})
     with Sim(
-        "astro_max_base", scene="empty", device="cpu", sink=sink, registry=reg, run_dir=tmp_path / "nostep_custom"
+        "astro_max_base",
+        scene="empty",
+        preset="sitl",
+        device="cpu",
+        sink=sink,
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "nostep_custom",
     ):
         pass
     assert (sink.started, sink.blocks, sink.frames, sink.stopped) == (False, [], [], False)
@@ -278,7 +292,13 @@ def test_exiting_sim_without_stepping_skips_custom_sink_lifecycle_and_closes_rer
     pytest.importorskip("rerun")
     closed, stopped = [], []
     with Sim(
-        "astro_max_base", scene="empty", device="cpu", log=True, registry=reg, run_dir=tmp_path / "nostep_rerun"
+        "astro_max_base",
+        scene="empty",
+        preset="sitl",
+        device="cpu",
+        log=True,
+        peers=[Px4Fake()],
+        run_dir=tmp_path / "nostep_rerun",
     ) as sim:
         rr_sink = sim._orch.sink
         orig_close, orig_stop = rr_sink.close, rr_sink.on_stop
@@ -589,7 +609,7 @@ def test_sim_exit_preserves_caller_exception_when_teardown_sink_fails():
         recorder=Recorder(staging=100),
         max_steps=5,
     )
-    with pytest.raises(TimeoutError, match="wait timed out"), nx.Sim._from_loop(loop) as sim:
+    with pytest.raises(TimeoutError, match="wait timed out"), sim_from_loop(loop) as sim:
         assert sim.step() is True
         raise TimeoutError("wait timed out")
     assert sink.blocks == [(0, None)] and sink.stopped

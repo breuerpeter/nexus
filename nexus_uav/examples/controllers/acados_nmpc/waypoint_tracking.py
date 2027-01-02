@@ -6,8 +6,8 @@ through the waypoints, flown nose-first. ``obstacle_slalom.py`` is its
 counterpart: a differentiable-simulation sampling MPC for the obstacle-avoidance regime an analytic NMPC
 can't easily handle.
 
-**The shape.** A zero-arg, self-contained script: it assembles its own loop, the example-owned
-:mod:`assembly`, and hosts it via ``Sim._from_loop``, holding its guidance. The min-snap +
+**The shape.** A zero-arg, self-contained script: it constructs :class:`AcadosNMPCController`
+and :class:`TrackingGuidance` and flies them directly through ``nx.Sim(..., components=[...])``. The min-snap +
 differential-flatness planner lives with the **guidance**: ``guidance.set_mission(WAYPOINTS)``
 plans the whole-path flat-state reference and writes it to the setpoint the NMPC reads, as a
 ``ReferenceTrajectory``; the controller just *tracks* it. The flat-state reference, position + attitude +
@@ -50,12 +50,11 @@ except RuntimeError as missing:
 import numpy as np
 
 import nexus_uav as nx
-from nexus_uav._src.build.launch import resolve_scenario
-from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.guidance import TrackingGuidance
+from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
 from nexus_uav.examples._lib import dump_run
 from nexus_uav.examples._lib.min_snap import MinSnapReference
-from nexus_uav.examples.controllers.acados_nmpc.assembly import build_acados_loop
+from nexus_uav.examples.controllers.acados_nmpc.controller import AcadosNMPCController
 
 # Everything this demo is, in one place: zero args by design, the configuration IS the example.
 VEHICLE = "astro_max_base"
@@ -80,22 +79,23 @@ WAYPOINTS = [
 
 
 def main() -> None:
-    launch = LaunchConfig().set_vehicle(VEHICLE).set_scene(SCENE)
-    launch.runtime.device = "cuda"  # prefer CUDA; resolve_device falls back to CPU when there is none
-    vehicle_usd, _resolved, cfg = resolve_scenario(launch)
-    orch = build_acados_loop(
-        cfg,
-        vehicle_usd=vehicle_usd,
-        max_steps=MAX_STEPS,
-        rerun=True,  # the .rrd is the demo's artifact
-    )
+    controller = AcadosNMPCController()
     # The guidance owns the planner. MinSnapReference, the polynomial planner, is a smooth min-snap path
     # plus a smooth yaw polynomial, so nose-first flight tracks cleanly; swap in the ruckig
     # FlatnessReference for the jerk-limited fallback.
-    mass = float(orch.physics.model.body_mass.numpy().sum())
-    controller = orch.controllers[0]  # the NMPC its assembly built, whose telemetry the flight reads after the run
-    guidance = TrackingGuidance(planner=lambda waypoints: MinSnapReference(waypoints, mass=mass), final_hold_s=3.0)
-    with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+    guidance = TrackingGuidance(
+        planner=lambda waypoints: MinSnapReference(waypoints, mass=controller.mass),
+        final_hold_s=3.0,
+    )
+    with nx.Sim(
+        VEHICLE,
+        scene=SCENE,
+        device="cuda",
+        spawn={"pos": (0.0, 0.0, 2.0), "attitude": "native"},
+        components=[GroundTruthEstimator(), guidance, controller],
+        max_steps=MAX_STEPS,
+        log=True,
+    ) as sim:
         guidance.set_mission(WAYPOINTS)  # the guidance plans the min-snap reference; the NMPC tracks it
         sim.run()
 

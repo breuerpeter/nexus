@@ -22,10 +22,12 @@ pytestmark = [pytest.mark.xdist_group("px4_ports"), pytest.mark.usefixtures("war
 
 @pytest.fixture
 def px4_store(daemon, tmp_path, monkeypatch):  # noqa: F811
-    """The fixture vehicle with PX4 declared on airframe `astro_max`, over a stand-in PX4 tree, and the store of
-    `astro_max` on instance 0 under the test's home, holding the `parameters.bson` and `dataman` an earlier run left.
-    Returns the vehicle's path and the store.
+    """The Pure Plant fixture vehicle registered in a project catalog with ``px4_airframe: astro_max``, over a
+    stand-in PX4 tree, and the store of ``astro_max`` on instance 0 under the test's home holding leftover files.
+    Returns the vehicle catalog name and the store.
     """
+    from pathlib import Path
+
     tree = tmp_path / "px4"
     tree.mkdir()
     (tree / "Makefile").write_text("px4_sitl:\n")
@@ -34,19 +36,26 @@ def px4_store(daemon, tmp_path, monkeypatch):  # noqa: F811
     store.mkdir(parents=True)
     (store / "parameters.bson").write_bytes(b"left by an earlier run")
     (store / "dataman").write_bytes(b"left by an earlier run")
-    return sv.vehicle(tmp_path, px4=True), store
+    vehicle_path = Path(sv.vehicle(tmp_path))
+    (tmp_path / "nexus.catalog.yaml").write_text(
+        f"vehicles:\n  test_astro:\n    usd: {{ path: {vehicle_path.name} }}\n    px4_airframe: astro_max\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    return "test_astro", store
 
 
 def test_a_run_from_the_command_line_can_be_asked_to_start_clean(px4_store, monkeypatch):
     """The command line can ask a run to start clean.
 
     Given a store on `astro_max`, instance 0, outside the test suite's own default, when the command line's
-    arguments with `--clean` build that vehicle, then the store holds only the empty `log` the run's folder mounts
-    over when PX4 boots.
+    arguments with `--preset sitl --clean` build that vehicle, then the store holds only the empty `log` the
+    run's folder mounts over when PX4 boots.
     """
     monkeypatch.delenv("NEXUS_CLEAN", raising=False)
     vehicle, store = px4_store
-    args = sim_argparser().parse_args(["--vehicle", vehicle, "--scene", sv.SCENE, "--device", "cpu", "--clean"])
+    args = sim_argparser().parse_args(
+        ["--vehicle", vehicle, "--scene", sv.SCENE, "--preset", "sitl", "--device", "cpu", "--clean"]
+    )
 
     with Sim.from_args(args):
         pass

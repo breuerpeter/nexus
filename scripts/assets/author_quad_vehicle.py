@@ -1,9 +1,9 @@
 """Author the openly licensed generic quadrotor ``quad`` Universal Scene Description (USD) asset.
 
-Generates ``quad.usdz`` purely from USD geometric primitives (body, landing skids, four diagonal arms,
-four motor housings, and four spinning rotors) with round-number inertia, propulsion, and sensor
-parameters of its own. Declares PX4 as controller (``NexusPx4API_1``) and PX4 Software In The Loop (SITL)
-with the stock ``iris`` airframe (``10016_none_iris``) and symmetric rotor positions.
+Generates a Pure Plant ``quad.usdz`` purely from USD geometric primitives (body, landing skids, four
+diagonal arms, four motor housings, and four spinning rotors) with round-number inertia, propulsion,
+and sensor parameters of its own. Flight controllers, PX4 Software In The Loop (SITL) airframes, and
+parameters live in ``catalog.yaml`` and run presets outside the ``.usdz``.
 
     uv run python scripts/assets/author_quad_vehicle.py assets/local/quad.usdz
     uv run python scripts/assets/prepare_asset_upload.py --vehicle assets/local/quad.usdz --rotate-x 180
@@ -157,7 +157,6 @@ def _add_sensor_site(stage, name: str, schema: str, attrs: dict) -> None:
     sphere.GetRadiusAttr().Set(0.01)
     prim = sphere.GetPrim()
     prim.AddAppliedSchema(schema)
-    prim.AddAppliedSchema("NexusSensorRoleAPI")
     prim.AddAppliedSchema("NewtonSiteAPI")
     for attr_name, (val_type, val) in attrs.items():
         prim.CreateAttribute(attr_name, val_type).Set(val)
@@ -284,15 +283,8 @@ def author(out_path: str | Path) -> str:
                 prop_col,
             )
 
-            # Propulsion schemas on rotor body
-            for schema in (
-                "NexusPropellerAPI",
-                "NexusForceRoleAPI",
-                "NexusEscAPI",
-                "NexusCommandRoleAPI",
-                "NexusMotorAPI",
-                "NexusActuatorRoleAPI",
-            ):
+            # Pure Plant propulsion schemas on rotor body
+            for schema in ("NexusPropellerAPI", "NexusEscAPI", "NexusMotorAPI"):
                 rotor_prim.AddAppliedSchema(schema)
             rotor_prim.CreateAttribute("nexus:channel", Sdf.ValueTypeNames.Int).Set(channel)
             for attr_name, val in (*ESC_ATTRS.items(), *MOTOR_ATTRS.items(), *PROPELLER_ATTRS.items()):
@@ -347,16 +339,6 @@ def author(out_path: str | Path) -> str:
                 "nexus:fixType": (Sdf.ValueTypeNames.Int, 3),
             },
         )
-
-        # PX4 controller and Software In The Loop (SITL) peer declarations
-        ctrl = UsdGeom.Scope.Define(stage, f"{ROOT}/Controller").GetPrim()
-        ctrl.AddAppliedSchema("NexusPx4API_1")
-        ctrl.AddAppliedSchema("NexusControllerRoleAPI")
-
-        sitl = UsdGeom.Scope.Define(stage, f"{ROOT}/Px4Sitl").GetPrim()
-        sitl.AddAppliedSchema("NexusPx4SitlAPI")
-        sitl.CreateAttribute("nexus:airframe", Sdf.ValueTypeNames.String).Set(PX4_AIRFRAME)
-        sitl.CreateAttribute("nexus:params", Sdf.ValueTypeNames.StringArray).Set(PX4_PARAMS)
 
         stage.GetRootLayer().Save()
         if out.suffix == ".usdz":

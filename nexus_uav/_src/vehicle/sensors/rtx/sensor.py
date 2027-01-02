@@ -22,6 +22,7 @@ from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.signals import Signal
 
 from .. import rate as due_rule
+from ..declared import relative_mount_transform, resolve_enclosing_body
 
 PEER = "ovrtx"  # the name an RTX sensor's class requires the render stage by
 
@@ -48,6 +49,7 @@ class RtxMountedSensor(Component):
     """
 
     KIND = "rtx"
+    role = "sensor"
     output = ""  # what the render stage hands it: "color", "radiance_depth" or "points"
     requires = (PEER,)  # what the build makes, once, for a vehicle that declares this sensor: the render stage
 
@@ -60,13 +62,15 @@ class RtxMountedSensor(Component):
         from pxr import Sdf
 
         bodies = [str(label) for label in model.body_label]
-        parent = str(Sdf.Path(path).GetParentPath())
-        if parent not in bodies:
+        body_path, matched = resolve_enclosing_body(str(path), bodies)
+        if body_path is None or not matched:
+            parent = str(Sdf.Path(path).GetParentPath())
             raise ValueError(
                 f"{path}: the prim's parent {parent} isn't a rigid body of the vehicle; put the sensor's prim "
                 "under the body it rides"
             )
-        self.body = bodies.index(parent)
+        self._body_path = body_path
+        self.body = matched[0]
         self.model = model  # the model the render stage binds through ovnewton
         # On the render stage, the vehicle sits at its own root prim, so prim paths match model labels.
         self.path = str(path)
@@ -91,13 +95,11 @@ class RtxMountedSensor(Component):
         Raises:
             ValueError: The vehicle's stage holds no prim at the sensor's path; the message names it.
         """
-        from pxr import UsdGeom
-
         self._link = links[PEER]
         prim = self._link.vehicle_stage.GetPrimAtPath(self.path)
         if not prim:
             raise ValueError(f"{self.path}: the vehicle's stage holds no prim at this path")
-        self._local = UsdGeom.Xformable(prim).GetLocalTransformation()
+        self._local = relative_mount_transform(self._link.vehicle_stage, self.path, self._body_path)
         self.mount = np.array(self._local, dtype=np.float64)
         self._read_prim(prim)
         self._link.add(self)

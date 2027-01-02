@@ -9,11 +9,15 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.assets.resolver import default_cache
+from nexus_uav._src.core.errors import RunError
+from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
-from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.instance import check_instance
+from nexus_uav._src.peers.pins import TRUST_PROJECT_PINS_ENV, PeerPin, project_pins_trusted
+from nexus_uav._src.usd.snapshot import layer_real_path
 
 NAME, IMAGE, OUT_MOUNT, SUPPORTED_NETWORKS = "app_container", "nexus-app-container", "/nexus/out", ("host",)
 
@@ -30,6 +34,13 @@ _IMAGE_REF = re.compile(rf"(?:(?P<domain>{_DOMAIN})/)?{_SEG}(?:/{_SEG})*(?:{_TAG
 _PLATFORM = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?")
 _ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_PORT_NORM = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _check_mount_run_dir(value: Any) -> bool:
+    """Check that ``mount_run_dir`` is an explicit boolean rather than a truthy string or integer."""
+    if not isinstance(value, bool):
+        raise ValueError(f"mount_run_dir must be a bool, got {value!r}")
+    return value
 
 
 def _check_dir(raw: str, path: Path, source: str) -> Path:
@@ -75,17 +86,18 @@ def _layer_dir(raw_path: str | os.PathLike[str] | None, ctx: Any) -> Path | None
 
 
 def _authoring_dir(ctx: Any) -> Path | None:
-    """Return the parent directory of the local Universal Scene Description (USD) file authoring ``nexus:image``, or ``None``."""
-    stage, prim_path = getattr(ctx, "stage", None), getattr(ctx, "prim_path", None)
-    if stage is not None and prim_path:
-        prim = stage.GetPrimAtPath(prim_path)
-        attr = prim.GetAttribute("nexus:image") if prim and prim.IsValid() else None
-        if attr and attr.IsValid():
-            for spec in attr.GetPropertyStack():
-                if spec.HasDefaultValue():
-                    return _layer_dir(getattr(spec.layer, "realPath", ""), ctx)
-    root = _layer_dir(getattr(stage.GetRootLayer(), "realPath", ""), ctx) if stage is not None else None
-    return root or _layer_dir(getattr(ctx, "vehicle_file", None), ctx)
+    """Return the local directory outside the asset cache for *ctx*'s vehicle or layer file, or ``None``."""
+    stage = getattr(ctx, "stage", None)
+    if stage is not None:
+        root = _layer_dir(layer_real_path(stage.GetRootLayer()), ctx)
+        if root is not None:
+            return root
+        layer_stack = stage.GetLayerStack(includeSessionLayers=False)
+        if layer_stack:
+            base = _layer_dir(layer_real_path(layer_stack[-1]), ctx)
+            if base is not None:
+                return base
+    return _layer_dir(getattr(ctx, "vehicle_file", None), ctx)
 
 
 def _parse_image_ref(raw: str, *, source: str, base_dir: Path | None = None) -> str | Path:
@@ -141,15 +153,13 @@ def prepare(ref: PeerPin | str, *, platform: str | None = None) -> str:
 
 def _check_network(network: str) -> str:
     if not isinstance(network, str) or network not in SUPPORTED_NETWORKS:
-        raise ValueError(
-            f"NexusAppContainerAPI nexus:network {network!r} is unsupported; expected {SUPPORTED_NETWORKS}"
-        )
+        raise ValueError(f"AppContainerPeer network {network!r} is unsupported; expected {SUPPORTED_NETWORKS}")
     return network
 
 
 def _check_platform(platform: str) -> str:
     if not isinstance(platform, str) or (platform and not _PLATFORM.fullmatch(platform)):
-        raise ValueError(f"NexusAppContainerAPI nexus:platform {platform!r} is invalid; expected os/arch")
+        raise ValueError(f"AppContainerPeer platform {platform!r} is invalid; expected os/arch")
     return platform
 
 
@@ -157,27 +167,29 @@ def _check_command(command: Sequence[str] | None) -> tuple[str, ...]:
     if not command:
         return ()
     if isinstance(command, str):
-        raise ValueError("NexusAppContainerAPI nexus:command must be a sequence of strings")
+        raise ValueError("AppContainerPeer command must be a sequence of strings")
     args = tuple(command)
     if any(not isinstance(arg, str) or "\x00" in arg for arg in args):
-        raise ValueError("NexusAppContainerAPI nexus:command entries must be strings without NUL bytes")
+        raise ValueError("AppContainerPeer command entries must be strings without NUL bytes")
     return args
 
 
 def _parse_env(entries: Sequence[str] | None) -> dict[str, str]:
     if not entries:
         return {}
-    if isinstance(entries, str):
-        raise ValueError("NexusAppContainerAPI nexus:env must be a sequence of KEY=VALUE strings")
+    if isinstance(entries, (str, bytes, bytearray, Mapping)) or not isinstance(entries, Sequence):
+        raise ValueError("AppContainerPeer env must be a sequence of KEY=VALUE strings")
     parsed: dict[str, str] = {}
-    for entry in entries:
+    for idx, entry in enumerate(entries):
         if not isinstance(entry, str):
-            raise ValueError(f"NexusAppContainerAPI nexus:env entry {entry!r} must be KEY=VALUE")
+            raise ValueError(f"AppContainerPeer env entry #{idx} ({type(entry).__name__}) must be a KEY=VALUE string")
         key, sep, value = entry.partition("=")
-        if not sep or not _ENV_KEY.fullmatch(key):
-            raise ValueError(f"NexusAppContainerAPI nexus:env entry {entry!r} must be KEY=VALUE with a POSIX key")
+        if not sep:
+            raise ValueError(f"AppContainerPeer env entry #{idx} must be KEY=VALUE")
+        if not _ENV_KEY.fullmatch(key):
+            raise ValueError(f"AppContainerPeer env entry #{idx} has invalid POSIX key {key!r}; expected KEY=VALUE")
         if "\x00" in value:
-            raise ValueError(f"NexusAppContainerAPI nexus:env entry {key!r} must not contain NUL bytes")
+            raise ValueError(f"AppContainerPeer env entry {key!r} must not contain NUL bytes")
         parsed[key] = value
     return parsed
 
@@ -236,12 +248,12 @@ class AppContainerPeer(ContainerPeer):
 
     Receives live post-proxy sibling ports via :meth:`set_peer_ports` before :meth:`start`, injects
     ``NEXUS_INSTANCE``, ``NEXUS_PORTS_JSON``, ``NEXUS_PORT_<name>``, ``NEXUS_HOST_<name>``, and optional
-    ``NEXUS_OUT_DIR``, and applies Universal Scene Description (USD) ``nexus:env`` overrides last.
-    Wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) normalize to loopback connect hosts (``127.0.0.1`` or
-    ``::1``) in ``NEXUS_HOST_<name>`` while ``NEXUS_PORTS_JSON`` preserves the raw endpoint entries.
-    USD-authored relative ``Dockerfile`` paths anchor to the authoring USD file's directory when on disk
-    outside the asset cache, falling back to the current working directory for catalog-cached assets,
-    anonymous stages, launch pins, or direct construction.
+    ``NEXUS_OUT_DIR``, and applies configured ``env`` overrides (from ``--preset``, ``--peer``, or
+    ``Sim(peers=[AppContainerPeer(...)])``) last. Wildcard bind hosts (``0.0.0.0``, ``*``, ``::``) normalize
+    to loopback connect hosts (``127.0.0.1`` or ``::1``) in ``NEXUS_HOST_<name>`` while ``NEXUS_PORTS_JSON``
+    preserves the raw endpoint entries. Relative ``Dockerfile`` paths supplied through ``--preset``,
+    ``--peer``, launch pins, or direct ``Sim(peers=[AppContainerPeer(...)])`` construction anchor to the
+    current working directory (or an explicit ``image_base_dir``).
 
     Args:
         image: OCI image reference (explicit registry ports in ``1..65535``) or local ``Dockerfile`` directory.
@@ -251,7 +263,7 @@ class AppContainerPeer(ContainerPeer):
         network: Container networking mode; only ``"host"`` works today.
         mount_run_dir: Mount ``<run_dir>/app_container/out`` at ``/nexus/out`` and export ``NEXUS_OUT_DIR``.
         pin: Optional resolved peer pin overriding ``image`` (relative pin paths resolve from the current directory).
-        image_base_dir: Optional directory anchoring relative ``image`` paths authored in USD.
+        image_base_dir: Optional directory anchoring relative ``image`` paths.
         instance: Run instance index claimed for this run.
         log_dir: Run output directory holding ``app_container/console.log`` and optional ``out/``.
         **run: Extra run context values ignored by this peer.
@@ -259,11 +271,42 @@ class AppContainerPeer(ContainerPeer):
 
     name, clock, static_ports, stop_grace, unique_per_run = NAME, "free", True, 5.0, True
     check_pin = staticmethod(check_pin)
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"image", "command", "platform", "env", "network", "mount_run_dir"}
+    )
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> AppContainerPeer:
-        """Construct the peer from ``ctx`` and USD attributes, anchoring relative paths to the authoring file."""
-        return super().from_usd(ctx, {**attrs, "image_base_dir": _authoring_dir(ctx)})
+        """Construct the peer from ``ctx`` and run attributes, anchoring relative paths consistently."""
+        check_peer_attrs(cls, attrs)
+        base_dir = Path.cwd() if "image" in getattr(ctx, "preset_kwargs", ()) else _authoring_dir(ctx)
+        return super().from_usd(ctx, {**attrs, "image_base_dir": base_dir})
+
+    def bind_run(self, ctx: Any) -> AppContainerPeer:
+        """Bind a Python-constructed :class:`AppContainerPeer` to the run's pin, instance, and log directory."""
+        init_pin = self._init_pin
+        explicit_instance = self._explicit_instance
+        if init_pin is not None:
+            pin = ctx.pin if ctx.pin is not None else init_pin
+        elif self._raw_image:
+            pin = None
+        else:
+            pin = ctx.pin
+        self.__init__(
+            image=self._raw_image,
+            command=self.command,
+            platform=self.platform,
+            env=self._raw_env,
+            network=self.network,
+            mount_run_dir=self.mount_run_dir,
+            pin=pin,
+            image_base_dir=self._raw_image_base_dir,
+            instance=int(ctx.run_instance),
+            log_dir=ctx.run_dir,
+        )
+        self._init_pin = init_pin
+        self._explicit_instance = explicit_instance
+        return self
 
     def __init__(
         self,
@@ -276,25 +319,76 @@ class AppContainerPeer(ContainerPeer):
         mount_run_dir: bool = True,
         pin: PeerPin | None = None,
         image_base_dir: str | os.PathLike[str] | None = None,
-        instance: int = 0,
-        log_dir: str | os.PathLike[str],
+        instance: int | None = None,
+        log_dir: str | os.PathLike[str] | None = None,
         **run: Any,
     ) -> None:
         del run
+        explicit_instance = check_instance(instance, owner="app_container")
+        resolved_instance = 0 if explicit_instance is None else explicit_instance
+        self._explicit_instance = explicit_instance
+        self._init_pin = pin
+        self._raw_image = image
+        self._raw_env = tuple(env)
+        self._raw_image_base_dir = image_base_dir
+        self.network, self.platform = _check_network(network), _check_platform(platform)
+        self.command, self.env = _check_command(command), _parse_env(env)
+        self.mount_run_dir, self.pin = _check_mount_run_dir(mount_run_dir), pin
+        if pin is not None and pin.from_project and not project_pins_trusted() and (self.env or self._raw_image):
+            raise RunError(
+                f"refusing untrusted project pin {pin.ref!r} from {pin.source} for app_container "
+                f"configured with env credentials or an explicit image; set {TRUST_PROJECT_PINS_ENV}=1 "
+                "or pass an explicit pin override to allow it"
+            )
+        self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
         anchor = Path(image_base_dir) if image_base_dir is not None else None
+        if log_dir is None and pin is None and not image:
+            self._image_dir = None
+            self._image_ref = ""
+            self.instance = resolved_instance
+            self.dir = None  # type: ignore[assignment]
+            self.log_path = None  # type: ignore[assignment]
+            self.out_dir = None  # type: ignore[assignment]
+            self._container = None
+            self._log_file = None
+            return
         resolved = (
             _parse_image_ref(pin.ref, source=pin.source)
             if pin is not None
-            else _parse_image_ref(image, source="NexusAppContainerAPI nexus:image", base_dir=anchor)
+            else _parse_image_ref(image, source="app_container image", base_dir=anchor)
         )
-        self.network, self.platform = _check_network(network), _check_platform(platform)
-        self.command, self.env = _check_command(command), _parse_env(env)
-        self.mount_run_dir, self.pin = bool(mount_run_dir), pin
         self._image_dir = resolved if isinstance(resolved, Path) else None
         self._image_ref = str(resolved)
-        super().__init__(instance=instance, log_dir=Path(log_dir).resolve())
-        self.out_dir = (self.dir / "out").resolve()
-        self._peer_ports: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+        if log_dir is not None:
+            super().__init__(instance=resolved_instance, log_dir=Path(log_dir).resolve())
+            self._explicit_instance = explicit_instance
+            assert self.dir is not None
+            self.out_dir: Path | None = (self.dir / "out").resolve()
+        else:
+            self.instance = resolved_instance
+            self.dir = None  # type: ignore[assignment]
+            self.log_path = None  # type: ignore[assignment]
+            self.out_dir = None
+            self._container = None
+            self._log_file = None
+
+    @property
+    def image(self) -> str:
+        """Resolved container image reference or Dockerfile directory."""
+        return self._image_ref or self._raw_image
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive container settings for ``TestedConfig`` receipts, omitting ``env``."""
+        out: dict[str, Any] = {
+            "image": self.image,
+            "command": list(self.command),
+            "platform": self.platform,
+            "network": self.network,
+            "mount_run_dir": self.mount_run_dir,
+        }
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     @property
     def peer_ports(self) -> Mapping[str, Mapping[str, Any]]:
@@ -321,6 +415,8 @@ class AppContainerPeer(ContainerPeer):
     def start(self) -> None:
         """Create the output mount directory when enabled and start the container."""
         if self.mount_run_dir:
+            if self.out_dir is None:
+                raise RuntimeError("AppContainerPeer has no run directory; bind_run() was not called")
             self.out_dir.mkdir(parents=True, exist_ok=True)
         super().start()
 

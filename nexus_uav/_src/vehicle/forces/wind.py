@@ -187,6 +187,7 @@ class WindField(Component):
     Raises ``ValueError`` on malformed, negative, or non-finite parameters.
     """
 
+    role = "force"
     name: str | None = "wind"
 
     def __init__(
@@ -248,6 +249,23 @@ class WindField(Component):
         p.linear_drag, p.drag_area = wp.vec3(*self.linear_drag), wp.vec3(*self.drag_area)
         p.air_density = float(self.air_density)
         self._params = p
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive wind field parameters for ``TestedConfig`` receipts."""
+        return {
+            "path": self.path,
+            "steady": list(self.steady),
+            "gust_velocity": list(self.gust_velocity),
+            "gust_start_s": self.gust_start_s,
+            "gust_duration_s": self.gust_duration_s,
+            "gust_ramp_s": self.gust_ramp_s,
+            "turbulence_sigma": list(self.turbulence_sigma),
+            "turbulence_tau": self.turbulence_tau,
+            "seed": self.seed,
+            "linear_drag": list(self.linear_drag),
+            "drag_area": list(self.drag_area),
+            "air_density": self.air_density,
+        }
 
     def add(self, state: Any, dt: float, *, t: float | None = None, period: float | None = None) -> None:
         """Advance wind state by ``dt``, update ``self.wind``, and add drag force into ``state.body_f``."""

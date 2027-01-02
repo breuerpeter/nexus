@@ -129,8 +129,8 @@ after the sensors' and before the guidance's. They write the estimate, a
 [signal](concepts.md#signal) of the type `PoseTwist`: the base body's position, its quaternion, and its
 linear and angular velocity, in world axes. The guidance and each controller that reads the vehicle's
 state read the estimate, never the physics state, so a controller written against it flies behind any
-estimator. The estimator belongs to the vehicle's flight stack, beside its controller, so the run
-doesn't name it: each example's assembly constructs it today. One estimator ships, `GroundTruthEstimator`,
+estimator. The estimator belongs to the flight stack beside its controller, so the vehicle USD doesn't name
+it: callers pass `GroundTruthEstimator()` or a custom estimator to `Sim(..., components=[...])`. One estimator ships, `GroundTruthEstimator`,
 a passthrough that hands on the base body's true pose and twist with no noise and no delay. Its stage
 also runs in the [start](concepts.md#start), so the guidance's first stage reads an estimate. A run whose guidance or controller reads the estimate, and that has no estimator, fails
 before any stage runs, with an error that names the readers and the estimator.
@@ -144,8 +144,8 @@ It writes the setpoint, a [signal](execution.md#signals) of one setpoint type, a
 stage runs that the controller reads the type the guidance writes. When the mission is over, the
 stage marks the tick done, and the loop ends the run. `MissionGuidance` sequences
 position goals and advances on arrival. `TrackingGuidance` plans one reference for a tracking
-controller, with a `ruckig` or min-snap planner. A flight constructs its guidance from the
-guidance's own parameters and hands it to `Sim._from_loop`.
+controller, with a `ruckig` or min-snap planner. A flight constructs its estimator, guidance, and
+controller in Python and passes them straight to `Sim(..., components=[...])`.
 
 PX4 takes no guidance, because its own navigator sequences its missions, and no setpoint from the
 loop. It takes no estimator either, because its own estimator runs in its peer and takes the
@@ -287,10 +287,11 @@ surfaced as run artifacts. At teardown the PX4 peer appends the flight log to th
 ## Configuration and vehicles
 
 A typed [`LaunchConfig`](../reference/api/configuration.md), resolved against the
-[catalog](concepts.md#catalog), describes a run. A launch names the vehicle variant it flies and
-its scene. Resolution maps the variant to its Universal Scene Description (USD), which
-declares its controller, PX4 through the `NexusPx4API_1` schema, and its peers, the PX4 SITL peer
-through `NexusPx4SitlAPI` and its airframe. It emits a fully specified, sha-pinned **tested-configuration receipt**, so a test records
+[catalog](concepts.md#catalog), describes a run. A launch names the Pure Plant vehicle variant it flies,
+its scene, and optionally a named `preset` such as `sitl` or explicit Python `components` and `peers`.
+Resolution maps the vehicle to its physical Universal Scene Description (USD) and optional catalog
+metadata such as `px4_airframe`, while presets and run arguments supply the flight stack and external
+peers. It emits a fully specified, sha-pinned **tested-configuration receipt**, so a test records
 exactly what it simulated. Vehicle assets are content-addressed. The
 [publish pipeline](conventions.md) converts a USD to a preview `.glb` and uploads both.
 

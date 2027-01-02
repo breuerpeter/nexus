@@ -65,8 +65,7 @@ def _first_sensor_stamp_of_a_late_dial_in(monkeypatch, vehicle: str) -> int:
 
     monkeypatch.setattr(mavutil.mavtcpin, "recv", recv_once_px4_dialed_in)
     monkeypatch.setattr(mavutil.mavtcpin, "write", write_and_read_stamps)
-    registry = nx.Registry({"NexusPx4SitlAPI": Px4Fake})
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry) as sim:
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", preset="sitl", peers=[Px4Fake()]) as sim:
         sim.start(timeout=60.0)
     return stamps[0]
 
@@ -83,6 +82,6 @@ def test_px4s_clock_starts_near_zero_even_when_px4_dials_in_late(monkeypatch, tm
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
     monkeypatch.setattr(containers, "client", _no_docker)
     cut_network()
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
 
     assert _first_sensor_stamp_of_a_late_dial_in(monkeypatch, vehicle) < 10_000

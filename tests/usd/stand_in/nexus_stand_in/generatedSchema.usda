@@ -5,7 +5,6 @@
 
 class "StandInAPI" (
     doc = "A stand-in controller: one two-word number and one asset path."
-    prepend apiSchemas = ["NexusControllerRoleAPI"]
 )
 {
     float nexus:standInGain = 1.5 (
@@ -21,7 +20,6 @@ class "StandInAPI" (
 
 class "StandInSensorAPI" (
     doc = "A stand-in sensor on its mount prim: one gain."
-    prepend apiSchemas = ["NexusSensorRoleAPI"]
 )
 {
     float nexus:gain = 1 (
@@ -34,7 +32,6 @@ class "StandInSensorAPI" (
 
 class "StandInEstimatorAPI" (
     doc = "A stand-in estimator: the fixed position it estimates, and the two inputs a vehicle can connect. It applies to any prim, so a build reaches the estimator's own check of where it sits."
-    prepend apiSchemas = ["NexusEstimatorRoleAPI"]
 )
 {
     float3 nexus:position = (0, 0, 0) (
@@ -67,8 +64,7 @@ class "StandInNoRoleAPI" (
 }
 
 class "StandInTwoRolesAPI" (
-    doc = "A stand-in component schema that states two roles, the sensor's and the estimator's: one gain."
-    prepend apiSchemas = ["NexusSensorRoleAPI", "NexusEstimatorRoleAPI"]
+    doc = "A stand-in component schema: one gain."
 )
 {
     float nexus:gain = 1 (
@@ -81,7 +77,6 @@ class "StandInTwoRolesAPI" (
 
 class "StandInGearAPI" (
     doc = "A stand-in family at two versions: this is the first."
-    prepend apiSchemas = ["NexusForceRoleAPI"]
 )
 {
     float nexus:ratio = 1 (
@@ -94,7 +89,6 @@ class "StandInGearAPI" (
 
 class "StandInGearAPI_1" (
     doc = "A stand-in family at two versions: this is the second."
-    prepend apiSchemas = ["NexusForceRoleAPI"]
 )
 {
     float nexus:gearRatio = 1 (
@@ -107,7 +101,6 @@ class "StandInGearAPI_1" (
 
 class "StandInControllerAPI" (
     doc = "A stand-in controller on the controller's scope: one gain."
-    prepend apiSchemas = ["NexusControllerRoleAPI"]
 )
 {
     float nexus:gain = 1 (
@@ -126,7 +119,6 @@ class "StandInControllerAPI" (
 
 class "StandInGuidanceAPI" (
     doc = "A stand-in guidance on a scope of its own: the fixed setpoint it writes."
-    prepend apiSchemas = ["NexusGuidanceRoleAPI"]
 )
 {
     float3 nexus:setpoint = (0, 0, 0) (
@@ -139,7 +131,6 @@ class "StandInGuidanceAPI" (
 
 class "StandInServoAPI" (
     doc = "A stand-in actuator on the joint it drives: the controls value it reads and the angle per unit, which it holds the joint at with a torque of its own."
-    prepend apiSchemas = ["NexusActuatorRoleAPI"]
 )
 {
     int nexus:channel = 0 (
@@ -161,7 +152,6 @@ class "StandInServoAPI" (
 
 class "StandInLiftAPI" (
     doc = "A stand-in force element on the body it lifts: an upward world force, in the vehicle's weights."
-    prepend apiSchemas = ["NexusForceRoleAPI"]
 )
 {
     float nexus:weights = 1 (
@@ -174,7 +164,6 @@ class "StandInLiftAPI" (
 
 class "StandInTapAPI" (
     doc = "A stand-in force element on a prim that also holds a writer of `voltage`: it reads that signal, from the writer on its own prim unless its connection names another prim's."
-    prepend apiSchemas = ["NexusForceRoleAPI"]
 )
 {
     float nexus:gain = 1 (

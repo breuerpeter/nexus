@@ -25,30 +25,35 @@ import nexus_uav as nx
 registry = nx.Registry({"NexusLidarAPI": nx.WarpLidarSensor})
 ```
 
-Author `NexusOusterUdpAPI` on a `Scope` prim in a vehicle's Universal Scene Description (USD) file:
-
-```usda
-def Scope "OusterUdp" (
-    prepend apiSchemas = ["NexusOusterUdpAPI"]
-)
-{
-    string nexus:udpDest = "127.0.0.1"
-    int nexus:lidarPort = 7502
-    int nexus:imuPort = 7503
-    int nexus:httpPort = 7580
-    int nexus:tcpPort = 7501
-    rel nexus:inputs:lidar = </vehicle/body/Lidar>
-    rel nexus:inputs:imu = </vehicle/body/Imu>
-}
-```
-
-Swap in `OusterUdpFake` through a registry in tests:
+Attach `OusterUdpPeer` explicitly through `Sim(..., peers=[...])` or a catalog preset, naming the
+physical `NexusLidarAPI` and optional `NexusImuAPI` prims on the vehicle. `OusterUdpPeer` reads physical
+lidar identity, `nexus:prodLine` and `nexus:prodSn`, from the bound `NexusLidarAPI` prim unless
+overridden on `OusterUdpPeer`:
 
 ```python
 import nexus_uav as nx
-from nexus_uav.ouster_udp import OusterUdpFake
+from nexus_uav.ouster_udp import OusterUdpFake, OusterUdpPeer
+from nexus_uav.px4 import Px4Fake
 
-registry = nx.Registry({"NexusLidarAPI": nx.WarpLidarSensor, "NexusOusterUdpAPI": OusterUdpFake})
+registry = nx.Registry({"NexusLidarAPI": nx.WarpLidarSensor})
+with nx.Sim(
+    "my_lidar_quad",
+    scene="empty",
+    preset="sitl",
+    registry=registry,
+    peers=[OusterUdpPeer(lidar="Lidar", imu="Imu", lidar_port=7502, imu_port=7503, http_port=7580)],
+) as sim:
+    sim.start()
+
+# In tests, pass OusterUdpFake directly:
+with nx.Sim(
+    "my_lidar_quad",
+    scene="empty",
+    preset="sitl",
+    registry=registry,
+    peers=[Px4Fake(), OusterUdpFake(lidar="Lidar", imu="Imu")],
+) as sim:
+    sim.start()
 ```
 
 ::: nexus_uav.ouster_udp.OusterUdpPeer

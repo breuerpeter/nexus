@@ -356,6 +356,8 @@ class Propeller(Component):
         num_envs: Expected number of environment copies, or ``None`` to infer from ``model``.
     """
 
+    role = "force"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the propeller force element from its :class:`~nexus_uav.BuildContext` and schema attributes."""

@@ -35,12 +35,11 @@ PX4 sends a heartbeat.
 **2. The nexus sim:**
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty
+uv run nexus run --vehicle astro_max_base --scene empty --preset sitl
 ```
 
 Builds PX4 SITL, starts PX4 in a container on Linux or natively on macOS, then starts the physics sim, and stops PX4 again
-on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observability in Rerun](#observability-in-rerun). The `astro_max_base` vehicle's
-Universal Scene Description (USD) file declares PX4 and its airframe. Every file a run writes lands in one folder for the run,
+on exit. Add `--view` to serve the Rerun recording on gRPC :9876, see [Observability in Rerun](#observability-in-rerun). The `sitl` preset attaches `Px4MavlinkController` and launches managed `px4_sitl` using the `px4_airframe` metadata on `astro_max_base` in the catalog, keeping the vehicle Universal Scene Description (USD) file Pure Plant. Every file a run writes lands in one folder for the run,
 `logs/<stamp>-<pid>/` in the [cache root](#the-cache-root), or the folder a script names with `Sim(run_dir=)`. It holds the recording, `nexus.rrd`, and each peer's files under a folder named for it. PX4's console is `px4_sitl/console.log`, and its `.ulg` flight log lands beside it, `px4_sitl/<date>/<time>.ulg`.
 
 A run that never starts, or that loses PX4 before it ends, stops with an error
@@ -84,7 +83,10 @@ frame, so a frame shows the tick that asked for it. A vehicle with no such prim 
 
 - `--vehicle` accepts a catalog vehicle name, such as `astro_max_fpv`, **or a local `.usd`/`.usdz`
   path**. `--scene` accepts a catalog scene name, such as `empty`, or a local scene USD path.
-  A run names both. Run `uv run nexus list` to print the vehicles and scenes in the merged catalog.
+  A run names both. Pass `--preset <name>` to apply a named run preset such as `px4_sitl` or
+  `px4_interactive`, and pass repeatable `--layer <name_or_path>` flags to compose overlays or mount
+  physical payloads over the vehicle. Run `uv run nexus list` to print the vehicles, layers, scenes, and
+  presets in the merged catalog.
   Every Astro Max vehicle carries the analytic PX4 suite, an Inertial Measurement Unit (IMU),
   mag, barometer, and Global Positioning System (GPS). Each is a prim under the body it rides that
   applies its sensor schema, such as `NexusImuAPI`. The vehicle USD is the single authority for all
@@ -139,7 +141,7 @@ A vehicle whose USD declares RTX sensors, such as the `astro_max_fpv` variant's 
 catalog scene or from a local `.usdz` path:
 
 ```bash
-uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --view
+uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --preset sitl --view
 ```
 
 Every scene states where it sits on Earth. Its `PhysicsScene` prim, `/World/PhysicsScene` in each
@@ -163,7 +165,7 @@ over "World"
 ```
 
 ```bash
-uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --layer origin.usda --view
+uv run --extra rtx nexus run --vehicle astro_max_fpv --scene powerline --preset sitl --layer origin.usda --view
 ```
 
 [Benchmarking](../reference/benchmarking.md) tracks the measured real-time factor of each vehicle
@@ -172,23 +174,28 @@ run.
 
 ## PX4 as a peer
 
-The PX4 autopilot is a **peer** of the run: a process the run starts, speaks to over MAVLink, and
-stops. The vehicle's USD declares it: `NexusPx4SitlAPI` on a scope of its own, `/astro_max/Px4Sitl`,
-with the airframe PX4 boots in `nexus:airframe`. PX4's controller, `NexusPx4API_1`, sits on the
-controller's scope, `/astro_max/Controller`. A run of a vehicle that declares the peer starts PX4
-SITL, in a container on Linux or natively on macOS, and stops it on exit.
-
-**An autopilot started elsewhere.** To fly a PX4 SITL of your own, or a real autopilot on a bench,
-skip launching the declared peer with `--no-peer`, or `Sim(peers={"px4_sitl": None})`, without writing
-a temporary USD layer:
+The PX4 autopilot is an explicit **peer** of the run: a process the run starts, speaks to over MAVLink,
+and stops. Vehicle USD files stay Pure Plant and never start PX4 implicitly. Select the bundled `sitl`
+preset via `--preset sitl` or `Sim(..., preset="sitl")` to attach `Px4MavlinkController` and launch
+managed PX4 Software In The Loop (SITL) for the vehicle's catalog `px4_airframe`. It runs in a container
+on Linux or natively on macOS and stops on exit:
 
 ```bash
-uv run nexus run --vehicle astro_max_base --scene empty --no-peer px4_sitl
+uv run nexus run --vehicle astro_max_base --scene empty --preset sitl
 ```
 
-The run starts nothing and waits on instance 0's HIL port, 4560, which a stock `px4 -i 0` dials. The
-run's receipt records `"px4_sitl"` under `disabled_peers`. Use `--layer` for USD value or variant overrides
-on the vehicle or scene.
+**An autopilot started elsewhere.** To fly a PX4 SITL of your own, or a real autopilot on a bench,
+turn off the managed `px4_sitl` peer with `--no-peer px4_sitl` or
+`Sim("astro_max_base", scene="empty", preset="sitl", peers={"px4_sitl": None})`. You can also attach
+`Px4MavlinkController()` with no `px4_sitl` peer:
+
+```bash
+uv run nexus run --vehicle astro_max_base --scene empty --preset sitl --no-peer px4_sitl
+```
+
+The run starts no PX4 process, logs an info hint pointing to `--preset sitl`, and waits on instance 0's
+HIL port, 4560, which a stock `px4 -i 0` dials. The run's receipt records `"px4_sitl"` under
+`disabled_peers`. Use `--layer` for physical USD overrides on the vehicle or scene.
 
 **Parameters and missions across runs.** PX4 keeps what it stores, the parameters set from a ground
 station and the last mission it accepted, across runs, as a real vehicle keeps them across a reboot.
@@ -203,8 +210,9 @@ under `fs/` logs a warning and leaves them untouched.
 
 To start from the values of the airframe alone, ask the run to start clean: `--clean`, or
 `Sim(clean=True)`. Every peer that keeps a store empties it first. `NEXUS_CLEAN=1` makes clean the
-default for every run in the shell. The test suite sets it, and the examples start clean, so no test
-or example flies on what an earlier run stored.
+default for every run in the shell, and project presets setting `runtime.clean: true` also require
+`--clean`, `NEXUS_CLEAN=1`, or `NEXUS_TRUST_PROJECT_PINS=1`. The test suite sets `NEXUS_CLEAN=1`,
+and the examples start clean, so no test or example flies on what an earlier run stored.
 
 **The PX4 tree.** The PX4 SITL peer pins the PX4-Autopilot commit it flies, in
 `nexus_uav/_src/peers/px4_sitl/pin.ref`, which ships in the package. The first managed run on
@@ -212,20 +220,21 @@ a machine fetches that commit into `px4_sitl/<commit>/` in the [cache root](#the
 once. Later runs rebuild only what changed. Every peer resolves its pin the same way, so PX4 has
 the three overrides every peer has:
 
-- A project that keeps its own catalog, `nexus.catalog.yaml`, keeps its own pin beside it in
-  `nexus.px4_sitl.ref`, of the same form, `owner/repo@<commit>`. Every vehicle of the project then
-  flies that tree, and a bump is one edit. An installed package that
-  [adds a catalog](your-own-assets.md#a-package-that-adds-a-catalog) ships its pin the same way, and
-  a project's file overrides a package's.
-- `NEXUS_PX4_SITL_REF` overrides every pin file and touches no tracked file. It takes a pin of the same form,
+- An installed plugin sets its pin in `NexusPlugin.pins` or its catalog's `pins:` map, and a project
+  overrides both in `nexus.catalog.yaml` under `pins:` with `px4_sitl: owner/repo@<commit>`, see
+  [A plugin that adds a catalog](your-own-assets.md#a-plugin-that-adds-a-catalog). Project catalog and
+  project preset pins that run code on the host stay blocked until you opt in with
+  `NEXUS_TRUST_PROJECT_PINS=1`, select `NEXUS_PX4_BACKEND=docker` or `NEXUS_PX4_BACKEND=native`, or
+  override the pin with `NEXUS_<PEER>_REF` or `--peer`.
+- `NEXUS_PX4_SITL_REF` overrides every catalog pin and touches no tracked file. It takes a pin of the same form,
   or the absolute path of a checkout of your own, for work on PX4 itself. The run builds and flies
   that checkout and fetches nothing.
 - `--peer px4_sitl=<ref>`, or `Sim(peers={"px4_sitl": "<ref>"})`, overrides the pin for one run and wins
-  over environment variables and pin files alike.
+  over environment variables and catalog pins alike.
 
-The file, the variable, and the flag take the peer's folder name. A pin file beside a catalog
-that names no peer fails the run, and so does a pin not in its peer's form. The run's receipt records
-each peer's pin under `peers`, with the file, the variable, or `"launch"` it came from, and for a
+The key, the variable, and the flag take the peer's folder name. A catalog pin entry that names no
+known peer fails the run, and so does a pin not in its peer's form. The run receipt records each peer
+pin under `peers`, with its catalog path, plugin name, variable, or `"launch"` source, and for a
 checkout its checked-out commit.
 
 **The image and native host backend.** `NEXUS_PX4_BACKEND` selects how the peer runs PX4: `auto`,
@@ -235,8 +244,8 @@ the default, `docker`, or `native`. Under `auto`, macOS runs natively on the hos
 - On the `docker` backend, the first run builds the `px4-sitl` toolchain image from the Dockerfile the
   package ships, tagged with a hash of that folder, and rebuilds it only when the Dockerfile changes.
   Container builds mount `px4_sitl/ccache/` from the [cache root](#the-cache-root) at `/ccache` to
-  reuse compiled objects across builds unless `NEXUS_PX4_CCACHE=0` turns it off or the commit comes
-  from a flight log. Set `NEXUS_PX4_PTRACE=1` to add `SYS_PTRACE` and `seccomp=unconfined` to the
+  reuse compiled objects across builds unless `NEXUS_PX4_CCACHE=0` turns it off, the commit comes
+  from a flight log, or an untrusted project catalog or preset pins it. Set `NEXUS_PX4_PTRACE=1` to add `SYS_PTRACE` and `seccomp=unconfined` to the
   runtime container when attaching a debugger such as `gdb` or `lldb`. Leave it unset for
   least-privilege defaults.
 - On the `native` backend, the peer configures and builds an out-of-tree `cmake` build under
@@ -272,7 +281,7 @@ services:
 ```
 
 ```python
-with Sim("astro_max_base", scene="empty", log=True, run_dir=f"{os.environ['RESULTS_DIR']}/run") as sim:
+with Sim("astro_max_base", scene="empty", preset="sitl", log=True, run_dir=f"{os.environ['RESULTS_DIR']}/run") as sim:
     ...
 ```
 
@@ -311,19 +320,19 @@ tests that expect no ground-station heartbeat must not hold an `OffboardClient` 
 PX4 starts up to three serial lines at 3000000 baud. Each line takes its mode and data rate from
 its parameter slot: `MAV_0_MODE` and `MAV_0_RATE` for slot 0, `MAV_1_MODE` and `MAV_1_RATE` for
 slot 1, and `MAV_2_MODE` and `MAV_2_RATE` for slot 2. Because the filtered `px4-rc.mavlink` omits
-PX4's stock UDP ground-station link whenever a vehicle wires serial peers, slot 0 is free
+PX4's stock UDP ground-station link whenever a run wires serial peers, slot 0 is free
 alongside slots 1 and 2. A single wired peer binds to slot 1 by default. Two or three wired peers
-require explicit `nexus:serialSlots` on `NexusPx4SitlAPI`, such as
-`["Radio=0:noforward", "Companion=1"]`, so stacking or deactivating layers keeps each peer's slot.
+require explicit `serial_slots` on `Px4Sitl` or in `peers.px4_sitl.kwargs`, such as
+`("Radio=0:noforward", "Companion=1")`, so enabling or skipping peers keeps each peer's slot.
 Each slot turns on MAVLink forwarding with `-f` by default. Append `:noforward` to omit `-f` on
-that slot so its traffic stays isolated from other links. The peer skips any `nexus:serialSlots`
+that slot so its traffic stays isolated from other links. The peer skips any `serial_slots`
 entry whose peer is inactive or not wired. On a clean store, stock PX4 defaults give slot 0 normal
 mode at a low telemetry-radio rate, 2000 bytes per second on the pinned PX4 commit unless the
 airframe overrides it. Slot 1 defaults to onboard mode and slot 2 to normal mode, both at 150000
 bytes per second. A persisted store keeps earlier writes unless you pass `--clean` or
 `clean=True`. Set `MAV_0_MODE`, `MAV_0_RATE`, `MAV_1_MODE`, `MAV_1_RATE`, `MAV_2_MODE`, or
-`MAV_2_RATE` in `nexus:params` to match the flight controller, such as `MAV_0_MODE=0` for a normal
-radio link or `MAV_1_MODE=11` for low-bandwidth onboard mode.
+`MAV_2_RATE` in `Px4Sitl(params=...)` or preset keyword arguments to match the flight controller, such as
+`MAV_0_MODE=0` for a normal radio link or `MAV_1_MODE=11` for low-bandwidth onboard mode.
 
 ## Observability in Rerun
 

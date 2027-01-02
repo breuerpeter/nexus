@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from nexus_uav._src.api.sim import Sim
+from tests.conftest import sim_from_loop
 
 
 class _SteppingLoop:
@@ -52,7 +53,7 @@ def _hover_settled() -> bool:
 
 def _run_wait(predicate, *, sim_timeout: float = 0.5, max_steps: int | None = None, args=(), kwargs=None) -> str:
     loop = _SteppingLoop(dt=0.1, max_steps=max_steps)
-    with Sim._from_loop(loop) as sim, pytest.raises(TimeoutError) as exc_info:
+    with sim_from_loop(loop) as sim, pytest.raises(TimeoutError) as exc_info:
         sim.wait_until(predicate, sim_timeout, *args, **(kwargs or {}))
     return str(exc_info.value)
 
@@ -112,7 +113,7 @@ def test_empty_or_whitespace_what_falls_back_cleanly(blank: str) -> None:
 def test_wait_until_returns_when_predicate_becomes_true_with_what() -> None:
     """Passing ``what`` doesn't change the success path when the predicate becomes true."""
     loop = _SteppingLoop(dt=0.1)
-    with Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.wait_until(lambda: loop.steps >= 2, sim_timeout=0.5, what="two ticks elapsed")
     assert loop.steps == 2
 
@@ -121,7 +122,7 @@ def test_sim_wait_timeout_default_custom_and_validation() -> None:
     """``Sim.wait_timeout`` defaults to 30 s, honors explicit values, and rejects invalid budgets."""
     default_sim = Sim("astro_max_base", scene="empty")
     assert default_sim.wait_timeout == 30.0
-    assert Sim._from_loop(_SteppingLoop()).wait_timeout == 30.0
+    assert sim_from_loop(_SteppingLoop()).wait_timeout == 30.0
 
     custom_sim = Sim("astro_max_base", scene="empty", wait_timeout=12)
     assert (type(custom_sim.wait_timeout), custom_sim.wait_timeout) == (float, 12.0)
@@ -133,13 +134,13 @@ def test_sim_wait_timeout_default_custom_and_validation() -> None:
         with pytest.raises(ValueError, match="wait_timeout"):
             Sim("astro_max_base", scene="empty", wait_timeout=bad)
         with pytest.raises(ValueError, match="wait_timeout"):
-            Sim._from_loop(_SteppingLoop(), wait_timeout=bad)
+            sim_from_loop(_SteppingLoop(), wait_timeout=bad)
 
 
 def test_wait_until_uses_run_wait_timeout_when_omitted_and_allows_override() -> None:
     """Omitting ``sim_timeout`` uses ``sim.wait_timeout``; an explicit ``sim_timeout`` overrides it."""
     loop = _SteppingLoop(dt=0.25)
-    with Sim._from_loop(loop, wait_timeout=1.0) as sim:
+    with sim_from_loop(loop, wait_timeout=1.0) as sim:
         with pytest.raises(TimeoutError) as default_err:
             sim.wait_until(lambda: False)
         assert str(default_err.value) == "condition not met within 1.0s sim-time"
@@ -162,7 +163,7 @@ def test_wait_until_uses_run_wait_timeout_when_omitted_and_allows_override() -> 
 def test_wait_until_rejects_invalid_explicit_sim_timeout_before_stepping() -> None:
     """Invalid explicit ``sim_timeout`` values fail fast with ``ValueError`` before stepping the run."""
     loop = _SteppingLoop(dt=0.1)
-    with Sim._from_loop(loop, wait_timeout=0.5) as sim:
+    with sim_from_loop(loop, wait_timeout=0.5) as sim:
         for bad in (0, 0.0, -0.5, math.nan, math.inf, -math.inf, True, False, np.bool_(True), "0.5", 10**400):
             with pytest.raises(ValueError, match="sim_timeout"):
                 sim.wait_until(lambda: True, sim_timeout=bad)

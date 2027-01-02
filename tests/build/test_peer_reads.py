@@ -1,8 +1,7 @@
-"""A declared peer takes a component's output over a link the vehicle wires: the peer's schema declares each
-input as a relationship ``nexus:inputs:<signal>``, the vehicle targets the prims whose sensors write it, and the
-loop hands the peer's end each writer's value, each tick, after the writers. No writer changes. A project's
-companion peer takes a camera's frames this way, as the companion computer on the drone takes them over a USB
-cable.
+"""A configured peer reads a component's output over a wired link: the peer requests each
+input by signal name and physical sensor target, and the loop hands the peer's end each writer's value each tick
+after the writers. No writer changes. A project's companion peer takes a camera's frames this way, as the companion
+computer on the drone takes them over a Universal Serial Bus (USB) cable.
 
 The docker daemon and the network are the system boundaries: the stand-in daemon of the pin tests records any
 container a run starts, and every fetch fails at once on a cut network. Real builds on the Warp CPU backend of
@@ -23,7 +22,7 @@ from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
 
-# A declared peer claims a PX4 instance, whose locks and ports are the machine's, so these runs share the one worker.
+# A configured peer claims a PX4 instance, whose locks and ports are the machine's, so these runs share the one worker.
 pytestmark = [pytest.mark.xdist_group("px4_ports"), pytest.mark.usefixtures("warp_cpu")]
 
 # The stand-in docker daemon of the pin tests, with a home folder in the test's folder and the network cut.
@@ -41,15 +40,20 @@ CAMERA_2 = sv.prim(
 IMU = sv.prim("Imu0", "NexusImuAPI", "float nexus:accNoise = 0\nfloat nexus:gyroNoise = 0")
 
 
-def _companion(refuse: Exception | None = None) -> type:
-    """A stand-in class of a project's companion peer, `companion`, on the stand-in peer of the fixture: each value
-    its end takes lands in the class's `took` as `(signal, writer, value)`, in the order taken. With `refuse`, the
-    first take raises it, as a link whose wire closed. Each call makes a class of its own, for one run.
+def _companion(refuse: Exception | None = None, inputs: dict[str, str | list[str]] | None = None) -> type:
+    """A stand-in class of a project's companion peer, ``companion``, wiring named physical sensors via
+    ``peer_sensor_inputs()``: each value its end takes lands in ``took`` as ``(signal, writer, value)``.
     """
+    normalized = {
+        sig: (targets,) if isinstance(targets, str) else tuple(targets) for sig, targets in (inputs or {}).items()
+    }
 
     class Companion(sv.radio()):
         name = "companion"
         took: ClassVar[list] = []
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return dict(normalized)
 
         def take(self, signal: str, writer: str, value) -> None:
             if refuse is not None:
@@ -62,12 +66,21 @@ def _companion(refuse: Exception | None = None) -> type:
     return Companion
 
 
-def _fly(path: str, registry: nx.Registry, run_dir, ticks: int = TICKS) -> int:
-    """Fly the vehicle at `path` in the fixture scene with `registry` for `ticks` ticks through ``Sim``, on the CPU
-    device, and return how many it ran.
-    """
+def _fly(
+    path: str,
+    registry: nx.Registry,
+    run_dir,
+    *,
+    peers=(),
+    components=None,
+    ticks: int = TICKS,
+) -> int:
+    """Fly the Pure Plant vehicle at `path` in the fixture scene with explicit ``peers`` and ``components``."""
     n = 0
-    with nx.Sim(path, scene=sv.SCENE, device="cpu", registry=registry, run_dir=run_dir) as sim:
+    comps = [sv.Controller()] if components is None else list(components)
+    with nx.Sim(
+        path, scene=sv.SCENE, device="cpu", registry=registry, components=comps, peers=peers, run_dir=run_dir
+    ) as sim:
         while n < ticks and sim.step():
             n += 1
     return n
@@ -89,46 +102,34 @@ def _written(kept: list, column: int) -> list[float]:
 
 
 def test_every_frame_the_camera_writes_reaches_the_peers_link_in_order_with_the_sim_time_it_shows(daemon, tmp_path):
-    """Every frame the camera writes reaches the peer's link, in order, with the sim time it shows.
-
-    Given the fixture vehicle with a camera on the render stage's fake and a stand-in peer on its `Companion` scope
-    whose `nexus:inputs:camera` targets the camera's prim, when the run steps 1 s of sim time at 25 Hz, then the
-    stand-in took the 25 frames the camera wrote, each once, each at the camera's width and height with the sim
-    time it shows, in the order written. A stand-in estimator reading `camera` says what the camera wrote.
-    """
-    peer = _companion()
+    """Every frame the camera writes reaches the peer's link, in order, with the sim time it shows."""
+    peer_cls = _companion(inputs={"camera": CAM})
     reader = sv.estimator(nx.Signal("camera", nx.Image))
-    path = sv.vehicle(tmp_path, pins.CAMERA, root=sv.companion(inputs={"camera": CAM}), estimator="")
-    registry = sv.components(StandInPeerAPI=peer, StandInEstimatorAPI=reader, ovrtx=RenderStageFake)
+    path = sv.vehicle(tmp_path, pins.CAMERA, estimator="")
+    registry = sv.components(StandInEstimatorAPI=reader, ovrtx=RenderStageFake)
 
-    _fly(path, registry, tmp_path / "run")
+    _fly(path, registry, tmp_path / "run", peers=[peer_cls()])
 
-    frames = _took(peer.took, "cam")
+    frames = _took(peer_cls.took, "cam")
     seen = (
         len(frames) == 25,
         all(frame.pixels.shape[:2] == (6, 8) for frame in frames),
         [frame.time for frame in frames] == _written(reader.kept, 1),
     )
-    assert seen == (True, True, True), (len(frames), peer.took[:3], _written(reader.kept, 1)[:3])
+    assert seen == (True, True, True), (len(frames), peer_cls.took[:3], _written(reader.kept, 1)[:3])
 
 
 def test_each_of_two_cameras_feeds_the_peer_told_apart_by_its_sensors_name(daemon, tmp_path):
-    """Each of two cameras feeds the peer, told apart by its sensor's name.
+    """Each of two cameras feeds the peer, told apart by its sensor's name."""
+    peer_cls = _companion(inputs={"camera": [CAM, CAM_2]})
+    path = sv.vehicle(tmp_path, pins.CAMERA + CAMERA_2)
+    registry = sv.components(ovrtx=RenderStageFake)
 
-    Given the fixture vehicle with two cameras, `Cam` at 8 by 6 pixels and `Cam2` at 16 by 12, on the render stage's
-    fake and a stand-in peer whose `nexus:inputs:camera` targets both, when the run steps 1 s, then the stand-in took
-    each camera's frames under that camera's name, `cam` and `cam2`, 25 each, each once, and neither
-    camera's frames under the other's: every frame under `cam` is 8 by 6 and every frame under `cam2` 16 by 12.
-    """
-    peer = _companion()
-    path = sv.vehicle(tmp_path, pins.CAMERA + CAMERA_2, root=sv.companion(inputs={"camera": [CAM, CAM_2]}))
-    registry = sv.components(StandInPeerAPI=peer, ovrtx=RenderStageFake)
+    _fly(path, registry, tmp_path / "run", peers=[peer_cls()])
 
-    _fly(path, registry, tmp_path / "run")
-
-    cam, cam2 = _took(peer.took, "cam"), _took(peer.took, "cam2")
+    cam, cam2 = _took(peer_cls.took, "cam"), _took(peer_cls.took, "cam2")
     seen = (
-        {writer for _, writer, _ in peer.took},
+        {writer for _, writer, _ in peer_cls.took},
         len(cam) == 25,
         len(cam2) == 25,
         all(frame.pixels.shape[:2] == (6, 8) for frame in cam),
@@ -138,36 +139,26 @@ def test_each_of_two_cameras_feeds_the_peer_told_apart_by_its_sensors_name(daemo
 
 
 def test_a_peer_wired_to_a_signal_a_device_stage_writes_reads_it_each_tick(daemon, tmp_path):
-    """A peer wired to a signal a device stage writes reads it each tick.
-
-    Given the fixture vehicle with a quiet IMU and a stand-in peer whose `nexus:inputs:imu` targets the IMU's prim,
-    when the run steps 1 s, then the stand-in took one sample per tick the IMU wrote, 250 give or take the start's,
-    each with the sim time of its tick. A stand-in estimator reading `imu` says which ticks the IMU wrote.
-    """
-    peer = _companion()
+    """A peer wired to a signal a device stage writes reads it each tick."""
+    peer_cls = _companion(inputs={"imu": IMU_0})
     reader = sv.estimator(nx.Signal("imu", nx.ImuSample, shape=(1,)))
-    path = sv.vehicle(tmp_path, IMU, root=sv.companion(inputs={"imu": IMU_0}), estimator="")
-    registry = sv.components(StandInPeerAPI=peer, StandInEstimatorAPI=reader)
+    path = sv.vehicle(tmp_path, IMU, estimator="")
+    registry = sv.components(StandInEstimatorAPI=reader)
 
-    _fly(path, registry, tmp_path / "run")
+    _fly(path, registry, tmp_path / "run", peers=[peer_cls()])
 
-    times = [float(value.time) for signal, writer, value in peer.took if (signal, writer) == ("imu", "imu0")]
+    times = [float(value.time) for signal, writer, value in peer_cls.took if (signal, writer) == ("imu", "imu0")]
     seen = (250 <= len(times) <= 251, times == [float(sample.time) for _, sample in reader.kept])
-    assert seen == (True, True), (len(times), peer.took[:3], reader.kept[:3])
+    assert seen == (True, True), (len(times), peer_cls.took[:3], reader.kept[:3])
 
 
 def test_a_vehicle_whose_declared_peers_wire_no_input_flies_as_today(daemon, tmp_path):
-    """A vehicle whose declared peers wire no input flies as today.
-
-    Given the fixture vehicle with a camera on the render stage's fake and the PX4 Software In The Loop (SITL) peer
-    on its fake, which wires no input, and a stand-in estimator reading `camera`, when the run steps 1 s, then the
-    camera's 25 frames reach their reader, each at the camera's width and height.
-    """
+    """A vehicle whose explicit peers wire no input flies cleanly."""
     reader = sv.estimator(nx.Signal("camera", nx.Image))
-    path = sv.vehicle(tmp_path, pins.CAMERA, px4=True, estimator="")
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInEstimatorAPI=reader, ovrtx=RenderStageFake)
+    path = sv.vehicle(tmp_path, pins.CAMERA, estimator="")
+    registry = sv.components(StandInEstimatorAPI=reader, ovrtx=RenderStageFake)
 
-    ran = _fly(path, registry, tmp_path / "run")
+    ran = _fly(path, registry, tmp_path / "run", peers=[Px4Fake()])
 
     frames = _written(reader.kept, 1)
     seen = (ran, len(frames) == 25, all(f.pixels.shape[:2] == (6, 8) for _, f in reader.kept if f is not None))
@@ -175,69 +166,48 @@ def test_a_vehicle_whose_declared_peers_wire_no_input_flies_as_today(daemon, tmp
 
 
 def test_a_frame_the_link_cant_take_fails_the_run_and_the_error_names_the_peer(daemon, tmp_path):
-    """A frame the link can't take fails the run, and the error names the peer.
-
-    Given the fixture vehicle with a camera on the render stage's fake and a stand-in peer wired to it whose end raises
-    `wire closed` on its first frame, when the run steps, then `Sim` raises a `RunError` whose message names the
-    stand-in, `companion`, and the run's peers stopped.
-    """
-    peer = _companion(refuse=OSError("wire closed"))
-    path = sv.vehicle(tmp_path, pins.CAMERA, root=sv.companion(inputs={"camera": CAM}))
-    registry = sv.components(StandInPeerAPI=peer, ovrtx=RenderStageFake)
+    """A frame the link can't take fails the run, and the error names the peer."""
+    peer_cls = _companion(refuse=OSError("wire closed"), inputs={"camera": CAM})
+    path = sv.vehicle(tmp_path, pins.CAMERA)
+    registry = sv.components(ovrtx=RenderStageFake)
 
     with pytest.raises(nx.RunError) as raised:
-        _fly(path, registry, tmp_path / "run")
+        _fly(path, registry, tmp_path / "run", peers=[peer_cls()])
 
-    assert ("companion" in str(raised.value), peer.events) == (True, ["start", "stop"]), str(raised.value)
+    assert ("companion" in str(raised.value), peer_cls.events) == (True, ["start", "stop"]), str(raised.value)
 
 
 def test_the_build_makes_a_peer_with_each_inputs_writer_names_in_the_order_the_vehicle_lists_them(daemon, tmp_path):
-    """The build makes a peer whose prim wires inputs with each input's writer names, in the order the vehicle's
-    relationship lists its targets, one entry per input.
+    """The build binds a peer requesting sensor inputs with each input's writer names in order."""
+    peer_cls = _companion(inputs={"camera": [CAM_2, CAM], "imu": IMU_0})
+    path = sv.vehicle(tmp_path, pins.CAMERA + CAMERA_2 + IMU)
+    registry = sv.components(ovrtx=RenderStageFake)
 
-    Given the fixture vehicle with cameras `Cam` and `Cam2` and an IMU `Imu0`, and a stand-in peer whose
-    `nexus:inputs:camera` targets `[Cam2, Cam]` and whose `nexus:inputs:imu` targets `Imu0`, when the run builds,
-    then the build made the peer with `camera` → `("cam2", "cam")` and `imu` → `("imu0",)`.
-    """
-    peer = _companion()
-    inputs = {"camera": [CAM_2, CAM], "imu": IMU_0}
-    path = sv.vehicle(tmp_path, pins.CAMERA + CAMERA_2 + IMU, root=sv.companion(inputs=inputs))
-    registry = sv.components(StandInPeerAPI=peer, ovrtx=RenderStageFake)
+    _fly(path, registry, tmp_path / "run", peers=[peer_cls()], ticks=0)
 
-    _fly(path, registry, tmp_path / "run", ticks=0)
-
-    made = [run.get("inputs") for run in peer.built]
+    made = [run.get("inputs") for run in peer_cls.built]
     assert made == [{"camera": ("cam2", "cam"), "imu": ("imu0",)}], made
 
 
 def test_the_writer_names_a_peer_is_made_with_are_the_names_take_hands_it(daemon, tmp_path):
-    """The build makes the peer with the names `take` later hands it.
+    """The build binds the peer with the exact writer names `take` later receives."""
+    peer_cls = _companion(inputs={"camera": [CAM_2, CAM]})
+    path = sv.vehicle(tmp_path, pins.CAMERA + CAMERA_2)
+    registry = sv.components(ovrtx=RenderStageFake)
 
-    Given the fixture vehicle with cameras `Cam` and `Cam2` and a stand-in peer whose `nexus:inputs:camera` targets
-    `[Cam2, Cam]`, when the run steps 1 s, then the set of writers `take` got for `camera` equals the names the build
-    made the peer with.
-    """
-    peer = _companion()
-    path = sv.vehicle(tmp_path, pins.CAMERA + CAMERA_2, root=sv.companion(inputs={"camera": [CAM_2, CAM]}))
-    registry = sv.components(StandInPeerAPI=peer, ovrtx=RenderStageFake)
+    _fly(path, registry, tmp_path / "run", peers=[peer_cls()])
 
-    _fly(path, registry, tmp_path / "run")
-
-    made = set(peer.built[0].get("inputs", {}).get("camera", ())) if peer.built else set()
-    took = {writer for signal, writer, _ in peer.took if signal == "camera"}
+    made = set(peer_cls.built[0].get("inputs", {}).get("camera", ())) if peer_cls.built else set()
+    took = {writer for signal, writer, _ in peer_cls.took if signal == "camera"}
     assert took == made, (took, made)
 
 
 def test_a_peer_whose_prim_wires_no_input_is_made_without_its_inputs_writer_names(daemon, tmp_path):
-    """The build makes a peer whose prim wires no input without that keyword, as today, so a peer class that takes
-    none, such as PX4's, still builds.
+    """A peer requesting no sensor inputs receives no `inputs` entry when bound."""
+    peer_cls = sv.radio()
+    path = sv.vehicle(tmp_path)
+    registry = sv.components()
 
-    Given a stand-in peer with no `nexus:inputs:*`, when the run builds, then its keywords hold no inputs entry.
-    """
-    peer = sv.radio()
-    path = sv.vehicle(tmp_path, root=sv.companion())
-    registry = sv.components(StandInPeerAPI=peer)
+    _fly(path, registry, tmp_path / "run", peers=[peer_cls()], ticks=0)
 
-    _fly(path, registry, tmp_path / "run", ticks=0)
-
-    assert ["inputs" in run for run in peer.built] == [False], peer.built
+    assert ["inputs" in run for run in peer_cls.built] == [False], peer_cls.built

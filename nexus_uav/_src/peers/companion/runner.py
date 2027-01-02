@@ -37,9 +37,9 @@ import tarfile
 import time
 import urllib.request
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 import numpy as np
@@ -47,8 +47,8 @@ import numpy as np
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
-from nexus_uav._src.peers import pins
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers import check_peer_attrs, pins
+from nexus_uav._src.peers.instance import check_instance, port_free
 from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
 
 from . import GCS_PORT, HTTP_PORT, RTSP_PORT
@@ -73,13 +73,13 @@ from .http_server import CameraHttpServer
 from .media import burn_clock
 
 NAME = "companion"
-"""Peer folder name, pin filename stem, and environment variable token."""
+"""Peer folder name, pin key under ``pins:``, and environment variable token."""
 LINE = "autopilot"
-"""Serial line name declared by ``nexus:serial:autopilot`` toward the flight controller."""
+"""Serial line name requested toward the flight controller via ``default_serial_links`` / ``peer_serial_links``."""
 BAUD = 921600
 """Baud rate passed to ``mavp2p`` for the serial endpoint (ignored by pseudo-terminals)."""
 SIGNAL = "camera"
-"""Input signal name declared by ``nexus:inputs:camera`` for streamed cameras."""
+"""Input signal name requested for streamed cameras via ``default_sensor_inputs`` / ``peer_sensor_inputs``."""
 HOST = "0.0.0.0"
 """Bind address for the Ground Control Station (GCS), RTSP, and HTTP servers on all interfaces."""
 PUSH_HOST = "127.0.0.1"
@@ -175,7 +175,8 @@ def _check_platform_mediamtx(ref: str, source: str) -> None:
     if "_linux_" in urlparse(url).path or (shipped_linux_sha is not None and sha == shipped_linux_sha):
         raise ValueError(
             f"{source}: mediamtx archive {ref!r} targets Linux and cannot run on macOS; set "
-            f"{MEDIAMTX_DARWIN_ARM64_ARTIFACT} or a local macOS mediamtx binary in the pin file"
+            f"{MEDIAMTX_DARWIN_ARM64_ARTIFACT} or a local macOS mediamtx binary under `pins:` in "
+            "`nexus.catalog.yaml` or `NexusPlugin.pins`"
         )
 
 
@@ -305,6 +306,25 @@ def _camera_info_entry(advertiser: Advertiser, camera: Camera, *, local_host: st
     }
 
 
+def _parse_cameras(raw: Any) -> tuple[str, ...]:
+    """Check a companion ``cameras`` selector (``None``, non-empty ``str``, or sequence of non-empty ``str``)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        value = raw.strip()
+        if not value:
+            raise ValueError("cameras must be a non-empty string or sequence of non-empty strings, got ''")
+        return (value,)
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        out: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"cameras entries must be non-empty strings, got {item!r} in {raw!r}")
+            out.append(item.strip())
+        return tuple(out)
+    raise ValueError(f"cameras must be a non-empty string, sequence of non-empty strings, or None; got {raw!r}")
+
+
 class Companion:
     """Host MAVLink router, RTSP camera service, and HTTP server on the :class:`~nexus_uav._src.peers.Peer` contract.
 
@@ -329,36 +349,102 @@ class Companion:
         ValueError: No pin exists, ``serial`` lacks an ``autopilot`` line, or ``max_captures`` is negative.
         RunError: ``advertise_host`` (or ``NEXUS_COMPANION_HOST``) leaves no room in the MAVLink URI field, the
             selected ``codec`` (or ``NEXUS_COMPANION_ENCODER``) isn't supported, ``NEXUS_COMPANION_CLOCK`` is
-            invalid, or the vehicle wires cameras through ``nexus:inputs:camera`` and ``ffmpeg`` is missing from
-            ``PATH`` or can't encode with the selected codec.
+            invalid, or cameras wired via ``cameras=`` (presets, ``--peer``, or ``Sim(peers=[...])``) need
+            ``ffmpeg``, which is missing from ``PATH`` or can't encode with the selected codec.
     """
 
     name = NAME
     check_pin = staticmethod(check_pin)
     clock = "free"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {"codec", "advertise_host", "overlay_clock", "max_captures", "cameras", "autopilot", "label"}
+    )
+
+    @classmethod
+    def default_serial_links(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, str]:
+        """Return requested serial links for a preset or command-line companion peer."""
+        target = dict(attrs or {}).get("autopilot", "px4_sitl")
+        if target is not None and not isinstance(target, str):
+            raise ValueError(f"autopilot must be a string or None, got {target!r}")
+        target_name = target.strip() if isinstance(target, str) else ""
+        return {LINE: target_name} if target_name else {}
+
+    @classmethod
+    def default_sensor_inputs(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, tuple[str, ...]]:
+        """Return requested sensor inputs (camera prim names/paths) for a preset or command-line companion peer."""
+        cams = _parse_cameras(dict(attrs or {}).get("cameras"))
+        return {SIGNAL: cams} if cams else {}
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> Companion:
-        """Construct the companion peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(
+        """Construct the companion peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
+        merged: dict[str, Any] = {
             **attrs,
-            pin=ctx.pin,
-            instance=ctx.run_instance,
+            "pin": ctx.pin,
+            "instance": ctx.run_instance,
+            "log_dir": ctx.run_dir,
+            "serial": dict(ctx.serial),
+            "inputs": ctx.input_names,
+            "device": getattr(ctx, "device", None),
+        }
+        return cls(**merged)
+
+    def peer_serial_links(self) -> dict[str, str]:
+        """Return the autopilot serial link requested by this companion peer."""
+        return {LINE: self.autopilot} if self.autopilot else {}
+
+    def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+        """Return requested camera sensor targets for this companion peer."""
+        return {SIGNAL: self.cameras} if self.cameras else {}
+
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def bind_run(self, ctx: Any) -> Companion:
+        """Bind a Python-constructed :class:`Companion` to the run's pin, instance, log dir, serial link, and inputs."""
+        init_state = (self._init_pin, self._init_device, self._init_serial, self._init_inputs, self._explicit_instance)
+        pin = ctx.pin if ctx.pin is not None else self._init_pin
+        serial = dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial else None)
+        inputs = ctx.input_names or self._init_inputs
+        device = self._init_device if self._init_device is not None else getattr(ctx, "device", None)
+        self.__init__(
+            pin=pin,
+            instance=int(ctx.run_instance),
             log_dir=ctx.run_dir,
-            serial=dict(ctx.serial),
-            inputs=ctx.input_names,
-            device=getattr(ctx, "device", None),
+            serial=serial,
+            inputs=inputs,
+            cameras=self.cameras,
+            autopilot=self.autopilot,
+            label=self.label,
+            device=device,
+            codec=self._preferred_codec,
+            advertise_host=self._raw_advertise_host,
+            overlay_clock=self._raw_overlay_clock,
+            max_captures=self._max_captures,
         )
+        (
+            self._init_pin,
+            self._init_device,
+            self._init_serial,
+            self._init_inputs,
+            self._explicit_instance,
+        ) = init_state
+        return self
 
     def __init__(
         self,
         *,
-        pin: PeerPin | None,
-        instance: int,
-        log_dir: str | os.PathLike[str],
+        pin: PeerPin | None = None,
+        instance: int | None = None,
+        log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
+        cameras: Sequence[str] | str | None = (),
+        autopilot: str | None = "px4_sitl",
+        label: str | None = None,
         device: str | None = None,
         codec: str | None = None,
         advertise_host: str | None = None,
@@ -366,20 +452,67 @@ class Companion:
         max_captures: int = MAX_CAPTURES,
         **run: Any,
     ) -> None:
+        self._explicit_instance = check_instance(instance, owner="companion")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
+        if not isinstance(overlay_clock, bool):
+            raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
+        if isinstance(max_captures, bool) or not isinstance(max_captures, int) or max_captures < 0:
+            raise ValueError(f"max_captures must be a non-negative integer, got {max_captures!r}")
+        if codec is not None and not isinstance(codec, str):
+            raise ValueError(f"codec must be a string or None, got {codec!r}")
+        if advertise_host is not None and not isinstance(advertise_host, str):
+            raise ValueError(f"advertise_host must be a string or None, got {advertise_host!r}")
+        if autopilot is not None and not isinstance(autopilot, str):
+            raise ValueError(f"autopilot must be a string or None, got {autopilot!r}")
+        if label is not None and not isinstance(label, str):
+            raise ValueError(f"label must be a string or None, got {label!r}")
+        self.cameras: tuple[str, ...] = _parse_cameras(cameras)
+        self.autopilot: str | None = None if autopilot is None else autopilot.strip() or None
+        self.label: str | None = None if label is None else (label.strip() or None)
+        self._init_pin = pin
+        self._init_device = device
+        self._init_serial = dict(serial) if serial is not None else None
+        self._init_inputs = dict(inputs) if inputs is not None else None
+        self._raw_serial = dict(serial) if serial is not None else None
+        self._raw_inputs = dict(inputs) if inputs is not None else None
+        self._raw_advertise_host = advertise_host
+        self._raw_overlay_clock = overlay_clock
+        self._preferred_codec = codec
+        self._max_captures = max_captures
+        self.device = device
+        self.pin = pin
+        self.instance = resolved_instance
+        self._router: subprocess.Popen[Any] | None = None
+        self._console: Any = None
+        self._mediamtx: subprocess.Popen[Any] | None = None
+        self._mediamtx_log: Any = None
+        self._advertiser: Advertiser | None = None
+        self._http: CameraHttpServer | None = None
+        self._cameras: dict[str, tuple[Camera, Encoder, deque[float]]] = {}
+        self._encoder_logs: dict[str, Path] = {}
+        self._proxied_gcs_ports: list[int] = []
+        if log_dir is None:
+            self._overlay_clock = bool(overlay_clock)
+            self._components = {name: COMPONENT + i for i, name in enumerate(dict(inputs or ()).get(SIGNAL, ()))}
+            self._resolved_codec = None
+            self._advertise_host = advertise_host or ""
+            self.serial_end = dict(serial or ()).get(LINE, "")
+            self.dir = None  # type: ignore[assignment]
+            self.log_path = None  # type: ignore[assignment]
+            return
         if pin is None:
             raise ValueError(
-                f"no source pins the companion peer: nexus.{NAME}.ref beside a catalog, or {pins.variable(NAME)}, "
+                f"no source pins the companion peer: `pins.{NAME}` in nexus.catalog.yaml, NexusPlugin.pins, "
+                f"or {pins.variable(NAME)}, "
                 "names the mavp2p it runs"
             )
         ends = dict(serial or ())
         if LINE not in ends:
             raise ValueError(
-                f"NexusCompanionAPI wires no nexus:serial:{LINE}; target the autopilot peer prim at the line's other end"
+                f"companion peer has no wired serial line {LINE!r}; attach a target autopilot peer such as 'px4_sitl'"
             )
-        if max_captures < 0:
-            raise ValueError(f"max_captures must be non-negative, got {max_captures}")
         try:
-            resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + instance)
+            resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + resolved_instance)
             self._overlay_clock = resolve_overlay_clock(overlay_clock)
         except ValueError as exc:
             raise RunError(str(exc)) from exc
@@ -402,25 +535,49 @@ class Companion:
                 select_codec(device, preferred=codec)
             except ValueError as exc:
                 raise RunError(str(exc)) from exc
-        self.pin = pin
-        self.instance = instance
-        self.device = device
-        self._preferred_codec = codec
         # Keep empty string when resolved to None so Advertiser never re-reads NEXUS_COMPANION_HOST at start().
         self._advertise_host = resolved_host or ""
-        self._max_captures = int(max_captures)
         self.serial_end = ends[LINE]
         self.dir = Path(log_dir) / NAME
         self.log_path = self.dir / "console.log"
-        self._router: subprocess.Popen[Any] | None = None
-        self._console: Any = None
-        self._mediamtx: subprocess.Popen[Any] | None = None
-        self._mediamtx_log: Any = None
-        self._advertiser: Advertiser | None = None
-        self._http: CameraHttpServer | None = None
-        self._cameras: dict[str, tuple[Camera, Encoder, deque[float]]] = {}
-        self._encoder_logs: dict[str, Path] = {}
-        self._proxied_gcs_ports: list[int] = []
+
+    @property
+    def codec(self) -> str | None:
+        """Preferred or resolved H.264 encoder codec."""
+        return self._resolved_codec or self._preferred_codec
+
+    @property
+    def advertise_host(self) -> str:
+        """Resolved host address advertised in camera stream URIs."""
+        return self._advertise_host
+
+    @property
+    def overlay_clock(self) -> bool:
+        """Whether the sim-time clock overlay runs on encoded video frames."""
+        return self._overlay_clock
+
+    @property
+    def max_captures(self) -> int:
+        """Limit on still captures kept in the companion run directory."""
+        return self._max_captures
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive companion settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "cameras": list(self.cameras),
+            "advertise_host": self.advertise_host,
+            "overlay_clock": self.overlay_clock,
+            "max_captures": self.max_captures,
+        }
+        if self.autopilot is not None:
+            out["autopilot"] = self.autopilot
+        if self.label is not None:
+            out["label"] = self.label
+        if self.codec is not None:
+            out["codec"] = self.codec
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     @staticmethod
     def instance_free(instance: int) -> bool:
@@ -471,50 +628,73 @@ class Companion:
         if self._advertiser is not None:
             self._advertiser.add_gcs_port(port)
 
+    def _require_dir(self) -> Path:
+        if self.dir is None:
+            raise RuntimeError("companion peer has no run directory; bind_run() was not called")
+        return self.dir
+
     def artifacts(self) -> dict[str, str]:
         """Return artifact paths for ``mavp2p``, ``mediamtx``, telemetry, started camera encoders, and captures."""
+        peer_dir = self._require_dir()
         out = {
             "companion_console": str(self.log_path),
-            "companion_mediamtx": str(self.dir / "mediamtx.log"),
-            "companion_tlog": str(self.dir / "telemetry.tlog"),
+            "companion_mediamtx": str(peer_dir / "mediamtx.log"),
+            "companion_tlog": str(peer_dir / "telemetry.tlog"),
         }
         for writer, log_path in self._encoder_logs.items():
             out[f"companion_ffmpeg_{writer}"] = str(log_path)
-        captures_dir = self.dir / "captures"
+        captures_dir = peer_dir / "captures"
         if captures_dir.is_dir() and any(captures_dir.iterdir()):
             out["companion_captures"] = str(captures_dir)
         return out
+
+    @classmethod
+    def check_launch_trust(cls, pin: PeerPin | None, attrs: Mapping[str, Any] | None = None) -> None:
+        """Refuse untrusted project-selected companion binaries before any peer starts."""
+        del attrs
+        if pin is not None and pin.from_project and not pins.project_pins_trusted():
+            raise RunError(
+                f"refusing to run project-selected companion binaries from {pin.source}: "
+                f"set {pins.TRUST_PROJECT_PINS_ENV}=1 explicitly for trusted projects, or override via "
+                f"{pins.variable(NAME)} or --peer {NAME}=..."
+            )
 
     def start(self) -> None:
         """Fetch pinned binaries if needed, start ``mediamtx``, the advertiser, the HTTP server on
         ``HTTP_PORT + instance``, and ``mavp2p``, and wait until ready.
 
         Raises:
-            RuntimeError: Fetching or verifying a binary failed, a process exited early, or a server timed out.
+            RunError: Project-selected host binaries aren't explicitly trusted, fetching or verifying a binary failed,
+                a process exited early, or a server timed out.
         """
+        peer_dir = self._require_dir()
+        if self.pin is None:
+            raise RuntimeError("companion peer has no resolved pin; bind_run() was not called")
+        self.check_launch_trust(self.pin)
+        log_path = self.log_path if self.log_path is not None else peer_dir / "console.log"
         router, rtsp = binary(self.pin), mediamtx_binary(self.pin)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        peer_dir.mkdir(parents=True, exist_ok=True)
         self._encoder_logs = {}
         if not self._components:
             self._resolved_codec = None
         try:
-            config = self.dir / "mediamtx.yml"
+            config = peer_dir / "mediamtx.yml"
             config.write_text(mediamtx_config(RTSP_PORT + self.instance))
-            logger.info(f"starting mediamtx on {HOST}:{RTSP_PORT + self.instance} -> {self.dir / 'mediamtx.log'}")
-            self._mediamtx_log = open(self.dir / "mediamtx.log", "wb")
+            logger.info(f"starting mediamtx on {HOST}:{RTSP_PORT + self.instance} -> {peer_dir / 'mediamtx.log'}")
+            self._mediamtx_log = open(peer_dir / "mediamtx.log", "wb")
             self._mediamtx = subprocess.Popen(
                 [str(rtsp), str(config)],
                 stdout=self._mediamtx_log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
             )
-            _await_server(self._mediamtx, "mediamtx", RTSP_PORT + self.instance, self.dir / "mediamtx.log")
+            _await_server(self._mediamtx, "mediamtx", RTSP_PORT + self.instance, peer_dir / "mediamtx.log")
             self._advertiser = Advertiser(
                 [GCS_PORT + self.instance, *self._proxied_gcs_ports],
                 RTSP_PORT + self.instance,
                 advertise_host=self._advertise_host,
-                tlog_path=self.dir / "telemetry.tlog",
-                captures_dir=self.dir / "captures",
+                tlog_path=peer_dir / "telemetry.tlog",
+                captures_dir=peer_dir / "captures",
                 max_captures=self._max_captures,
                 http_port=HTTP_PORT + self.instance,
             )
@@ -524,22 +704,22 @@ class Companion:
                 self._http_bind_host(),
                 HTTP_PORT + self.instance,
                 cameras=lambda: list(advertiser.cameras),
-                captures_dir=self.dir / "captures",
+                captures_dir=peer_dir / "captures",
                 camera_info=lambda c, local_host=None: _camera_info_entry(advertiser, c, local_host=local_host),
                 dual_stack=True,
             )
             self._http.start()
             logger.info(
-                f"starting mavp2p on {HOST}:{GCS_PORT + self.instance} (instance {self.instance}) -> {self.log_path}"
+                f"starting mavp2p on {HOST}:{GCS_PORT + self.instance} (instance {self.instance}) -> {log_path}"
             )
-            self._console = open(self.log_path, "wb")
+            self._console = open(log_path, "wb")
             self._router = subprocess.Popen(
                 command(router, self.serial_end, self.instance, self._advertiser.port),
                 stdout=self._console,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
             )
-            _await_server(self._router, "mavp2p", GCS_PORT + self.instance, self.log_path)
+            _await_server(self._router, "mavp2p", GCS_PORT + self.instance, log_path)
         except BaseException:
             self.stop()
             raise
@@ -570,7 +750,7 @@ class Companion:
             camera = self._advertiser.add(writer, enc_w, enc_h, self._components.get(writer))
             slug = rtsp_path(writer)
             url = f"rtsp://127.0.0.1:{RTSP_PORT + self.instance}/{slug}"
-            log_path = self.dir / f"ffmpeg-{slug}.log"
+            log_path = self._require_dir() / f"ffmpeg-{slug}.log"
             codec = self._resolve_codec()
             encoder = Encoder(encoder_command(width, height, url, codec=codec), log_path)
             self._encoder_logs[writer] = log_path
@@ -677,7 +857,8 @@ def prepare(pin: PeerPin | None = None, *, cache: Path | None = None) -> tuple[P
     candidate = pin if pin is not None else pins.resolve(NAME)
     if candidate is None:
         raise ValueError(
-            f"no source pins the companion peer: nexus.{NAME}.ref beside a catalog, or {pins.variable(NAME)}, "
+            f"no source pins the companion peer: `pins.{NAME}` in nexus.catalog.yaml, NexusPlugin.pins, "
+            f"or {pins.variable(NAME)}, "
             "names the mavp2p it runs"
         )
     resolved = check_pin(candidate)

@@ -4,7 +4,7 @@ r"""One benchmark-matrix cell: a whole PX4 flight in one process, parameterized 
 flags. Every cell runs the same way; a vehicle with a camera renders it in the loop's process through
 the render stage:
 
-    uv run --extra rtx python scripts/ci/benchmark_cell.py --vehicle astro_max_fpv --scene powerline --device cuda \
+    uv run --extra rtx python scripts/ci/benchmark_cell.py --vehicle astro_max_fpv --scene powerline --preset sitl --device cuda \
         --mission inspection --log --stats-json .eval-artifacts/matrix/cell.json
 
 The sim owns PX4: it builds it, serves HIL on :4560, starts the container, and kills it on the way
@@ -164,7 +164,7 @@ def main() -> int:
     parser.add_argument("--mission", choices=("square", "inspection"), default="square", help="the flight to fly")
     args = parser.parse_args()
     if args.mission == "inspection":
-        if args.layer is not None:
+        if args.layer:
             parser.error("the inspection pins the scene's origin with a layer of its own; pass no --layer")
         args.layer = origin_layer(*INSPECTION_GEO)
     with nx.Sim.from_args(args) as sim:

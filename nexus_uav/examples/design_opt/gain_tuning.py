@@ -321,26 +321,22 @@ def main():
         # this example fell into. The tuned controller must reach the far goal and hold it, with no flying through;
         # the mistuned baseline must not. --log/--view records each flight; the deploy IS the standard Loop run.
         def fly(gains, name: str):
-            # The deploy flight IS the standard loop run, on the articulated plant the tuning ran on: the
-            # example-owned PID assembly.
-            from nexus_uav._src.build.launch import resolve_scenario
-            from nexus_uav._src.config import LaunchConfig
+            # The deploy flight IS the standard Sim run, on the articulated plant the tuning ran on.
             from nexus_uav._src.guidance import MissionGuidance
-            from nexus_uav.examples.controllers.pid.assembly import build_pid_loop
+            from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
 
-            launch = LaunchConfig().set_vehicle("astro_max_base").set_scene("empty")
-            launch.runtime.device = "cuda"  # prefer CUDA; falls back to CPU without one
-            vehicle_usd_2, _resolved, cfg = resolve_scenario(launch)
-            orch = build_pid_loop(
-                cfg,
-                vehicle_usd=vehicle_usd_2,
-                gains=list(gains),
-                moment_scale=MS,
-                max_steps=2750,
-                rerun=True,
-            )
+            controller = PidController(gains=list(gains), moment_scale=MS)
+            obs = WarpObservationSensor(setpoint=controller.setpoint)
             guidance = MissionGuidance(reached_m=0.15, final_hold_s=3.0)
-            with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+            with nx.Sim(
+                "astro_max_base",
+                scene="empty",
+                device="cuda",
+                spawn={"pos": (0.0, 0.0, 2.0), "attitude": "native"},
+                components=[GroundTruthEstimator(), guidance, obs, controller],
+                max_steps=2750,
+                log=True,
+            ) as sim:
                 guidance.set_mission([GOAL])
                 sim.run()
                 q = np.asarray(sim[f"vehicle/body/{sim.base_body}"].history()["position"], dtype=float)

@@ -144,6 +144,8 @@ class TorqueMotor(Component):
             one angular degree of freedom; the message names the prim, and the attribute for a value.
     """
 
+    role = "actuator"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the torque motor from its :class:`~nexus_uav.BuildContext` and schema attributes."""

@@ -84,9 +84,16 @@ class _Lost(_Console):
 
 
 def _sim(tmp_path, peer: type, **kw) -> nx.Sim:
-    """A run of the fixture vehicle on the PX4 controller, with the PX4 SITL peer sent to `peer`."""
-    vehicle = sv.vehicle(tmp_path, px4=True)
-    return nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=nx.Registry({"NexusPx4SitlAPI": peer}), **kw)
+    """A run of the Pure Plant fixture vehicle with the PX4 controller and explicit peer ``peer``."""
+    vehicle = sv.vehicle(tmp_path)
+    return nx.Sim(
+        vehicle,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        peers=[peer(airframe="astro_max")],
+        **kw,
+    )
 
 
 def _lost_mid_run(sim: nx.Sim) -> None:
@@ -182,7 +189,7 @@ def test_a_run_whose_render_stage_fails_to_start_raises_the_public_run_error(tmp
     registry = sv.components(ovrtx=_RenderStageFailsToStart)
 
     def start():
-        with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry) as sim:
+        with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", components=[sv.Controller()], registry=registry) as sim:
             sim.start(timeout=5.0)
 
     error = _raised(start)
@@ -286,7 +293,7 @@ def test_a_condition_not_met_in_time_on_a_live_run_raises_a_timeout(tmp_path):
 
 def _ended(tmp_path) -> nx.Sim:
     """A run of the fixture vehicle on the stand-in controller that ends after 10 ticks, by `max_steps`."""
-    return nx.Sim(sv.vehicle(tmp_path), scene=sv.SCENE, device="cpu", registry=sv.components(), max_steps=10)
+    return nx.Sim(sv.vehicle(tmp_path), scene=sv.SCENE, device="cpu", components=[sv.Controller()], max_steps=10)
 
 
 def test_a_sleep_past_the_end_of_a_run_by_max_steps_returns(tmp_path):
@@ -352,13 +359,12 @@ def test_a_companion_peer_that_exits_mid_flight_fails_sim_step_immediately_with_
             return ["ERROR radio link lost"]
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    vehicle = sv.vehicle(tmp_path, root=sv.companion())
-    registry = sv.components(StandInPeerAPI=_Companion)
+    vehicle = sv.vehicle(tmp_path)
+    peer = _Companion()
 
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry, log=True) as sim:
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", components=[sv.Controller()], peers=[peer], log=True) as sim:
         sim.start(timeout=5.0)
         assert sim.step() is True
-        peer = _Companion.made[0]
         peer.up = False
         t0 = time.monotonic()
         error = _raised(sim.step)

@@ -61,7 +61,7 @@ repackage `"$NEXUS_DATA/scans/my_site.usdz"`.
 ```bash
 NEXUS_DATA="${NEXUS_DATA:-$HOME/data}"
 uv run --extra rtx nexus run --vehicle astro_max_fpv \
-    --scene "$NEXUS_DATA/scans/my_site.usdz" --log
+    --scene "$NEXUS_DATA/scans/my_site.usdz" --preset sitl --log
 ```
 
 A local `--scene` path flies the file in place, from the scene's own origin: the render stage reads

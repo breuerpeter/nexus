@@ -460,9 +460,11 @@ def resolve_advertise_host(advertise_host: str | None, rtsp_port: int) -> str | 
 
 def resolve_overlay_clock(overlay_clock: bool) -> bool:
     """Resolve whether to draw the Coordinated Universal Time (UTC) overlay from :data:`CLOCK_ENV` or ``overlay_clock``."""
+    if not isinstance(overlay_clock, bool):
+        raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
     raw = os.environ.get(CLOCK_ENV)
     if raw is None or not raw.strip():
-        return bool(overlay_clock)
+        return overlay_clock
     normalized = raw.strip().lower()
     if normalized in ("1", "true", "yes", "on"):
         return True

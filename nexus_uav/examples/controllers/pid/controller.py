@@ -28,10 +28,12 @@ kernels on its own tape, so the gains stay the differentiable leaf.
 
 from __future__ import annotations
 
+from typing import Any, ClassVar
+
 import numpy as np
 import warp as wp
 
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.signals import Signal
 from nexus_uav.examples._lib.mixer import Controls
 from nexus_uav.examples._lib.observation import OBS_DIM
@@ -57,33 +59,58 @@ class PidController(Component):
         body_index: articulation body whose state drives the observation; 0 = base.
     """
 
+    role: ClassVar[Role] = "controller"
+
     def __init__(
         self,
         *,
         gains=DEFAULT_GAINS,
         goal_w=(0.0, 0.0, 1.0),
-        thrust_to_weight: float,  # required: the action scale; pass the plant's USD-derived T/W, mixer.thrust_to_weight
+        thrust_to_weight: float | None = None,
         mixer=None,
         weight: float = 0.0,
         moment_scale: float = 0.01,
-        body_index: int = 0,
+        body_index: int | None = None,
+        pre_spin_hover: bool = True,
     ):
         self.gains = np.asarray(gains, dtype=np.float32)
+        self._init_goal_w = np.array(goal_w, dtype=np.float64)
+        self._init_mixer = mixer
+        self._init_weight = float(weight)
+        if self._init_weight < 0.0:
+            raise ValueError(f"PidController weight must be non-negative, got {self._init_weight!r}")
+        if mixer is not None:
+            if self._init_weight <= 0.0:
+                raise ValueError(
+                    "PidController requires a positive weight when an explicit mixer is supplied; "
+                    "pass weight=mass * 9.81 or omit mixer to bind both from USD"
+                )
+            resolved_t2w = (
+                float(thrust_to_weight)
+                if thrust_to_weight is not None
+                else float(mixer.thrust_to_weight(self._init_weight / 9.81))
+            )
+            self._init_thrust_to_weight: float | None = resolved_t2w
+        else:
+            self._init_thrust_to_weight = None if thrust_to_weight is None else float(thrust_to_weight)
         # Owned goal on the host: obs_from_state and the exchange fallback read it.
-        self.goal_w = np.array(goal_w, dtype=np.float64)
+        self.goal_w = self._init_goal_w.copy()
         # The goal the loop flies to: the setpoint a guidance writes, `goal_w` until one does. The
         # observation sensor's kernel reads it, since the observation is still a sensor of its own.
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[goal_w])
+        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[tuple(self._init_goal_w)])
         # The 12-D observation the law reads, which the observation sensor writes, until #40 folds the sensor
         # into PID's stage.
         self.observation = Signal("observation", wp.float32, shape=(1, OBS_DIM))
-        self.thrust_to_weight = float(thrust_to_weight)
-        self.hover = hover_action(thrust_to_weight)
-        self.body_index = int(body_index)
+        self.thrust_to_weight = self._init_thrust_to_weight
+        self.hover = hover_action(self.thrust_to_weight) if self.thrust_to_weight is not None else 0.0
+        self._explicit_body_index = body_index
+        self.body_index = 0 if body_index is None else int(body_index)
+        self._pre_spin_hover = bool(pre_spin_hover)
         # The airframe moment mixer, B⁻¹ → per-rotor command, built lazily on first device use from the
-        # supplied RotorMixer. None ⇒ law-only; design-opt composes the mixer itself.
+        # supplied RotorMixer (or bound from the vehicle plant in bind()). None ⇒ law-only; design-opt
+        # composes the mixer itself.
         self._rotor_mixer = mixer
-        self.weight = float(weight)
+        self.weight = self._init_weight
         self.moment_scale = float(moment_scale)
         self._moment_mixer = None
         # The per-rotor commands the loop flies, which the moment mixer writes: one per rotor of the airframe.
@@ -93,6 +120,86 @@ class PidController(Component):
         # and can replace; ``_action_wp`` is a persistent moment buffer, static address -> graph-safe.
         self.gains_wp = None
         self._action_wp = None
+
+    def _reset_controls(self, nr: int | None) -> None:
+        if nr is None:
+            self.controls = None
+        elif self.controls is not None and self.controls.shape == (1, nr):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, nr))
+
+    def bind(self, ctx) -> None:
+        """Bind airframe mixer, weight, thrust-to-weight, and optional hover pre-spin from the build context."""
+        from nexus_uav._src.core import logger
+        from nexus_uav._src.vehicle.rotors import hover_joint_velocities, single_controller_rotors
+        from nexus_uav.examples._lib import build_rotor_mixer_from_model
+
+        self.goal_w[:] = self._init_goal_w
+        # Preserve Signal object identities: callers such as WarpObservationSensor hold ctrl.setpoint before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.observation.buffer = None
+        self.observation.writers = ()
+        self._moment_mixer = None
+        self._action_wp = None
+        self.gains_wp = None
+        if self._explicit_body_index is None:
+            self.body_index = int(ctx.physics.base_index) if ctx.physics is not None else 0
+        else:
+            self.body_index = int(self._explicit_body_index)
+
+        if ctx.model is None or ctx.stage is None:
+            self._rotor_mixer = self._init_mixer
+            self.weight = self._init_weight
+            self.thrust_to_weight = self._init_thrust_to_weight
+            self.hover = hover_action(self.thrust_to_weight) if self.thrust_to_weight is not None else 0.0
+            self._reset_controls(self._init_mixer.nr if self._init_mixer is not None else None)
+            return
+
+        declared_rotors = single_controller_rotors(ctx.stage, consumer="PidController")
+        if self._pre_spin_hover and ctx.physics is not None:
+            ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
+
+        if self._init_mixer is not None:
+            self._rotor_mixer = self._init_mixer
+            self.weight = self._init_weight
+            self.thrust_to_weight = self._init_thrust_to_weight
+            self.hover = hover_action(self.thrust_to_weight) if self.thrust_to_weight is not None else 0.0
+            self._reset_controls(self._init_mixer.nr)
+            return
+
+        robot_mass = float(np.sum(ctx.model.body_mass.numpy()))
+        body_q = ctx.physics.state0.body_q.numpy() if ctx.physics is not None else ctx.model.state().body_q.numpy()
+        self._rotor_mixer = build_rotor_mixer_from_model(ctx.model, declared_rotors, body_q)
+        self.weight = robot_mass * 9.81
+        self.thrust_to_weight = (
+            self._init_thrust_to_weight
+            if self._init_thrust_to_weight is not None
+            else self._rotor_mixer.thrust_to_weight(robot_mass)
+        )
+        self.hover = hover_action(self.thrust_to_weight)
+        self._reset_controls(self._rotor_mixer.nr)
+        logger.info(
+            f"pid-loop: robot_mass={robot_mass:.4f} kg, goal={tuple(self.goal_w)}, t2w={self.thrust_to_weight:.3f}"
+        )
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive PID tunables for ``TestedConfig`` receipts."""
+        cfg: dict[str, Any] = {
+            "gains": [float(g) for g in np.asarray(self.gains, dtype=np.float64).reshape(-1)],
+            "goal_w": [float(x) for x in self._init_goal_w.reshape(-1)],
+            "moment_scale": float(self.moment_scale),
+            "pre_spin_hover": bool(self._pre_spin_hover),
+        }
+        if self.thrust_to_weight is not None:
+            cfg["thrust_to_weight"] = float(self.thrust_to_weight)
+        if self.weight:
+            cfg["weight"] = float(self.weight)
+        if self._explicit_body_index is not None:
+            cfg["body_index"] = int(self._explicit_body_index)
+        return cfg
 
     # -- lifecycle; no I/O: a controller with no peer has nothing to connect to --
     def connect(self, links) -> None:

@@ -35,7 +35,7 @@ from nexus_uav.examples._lib import dump_run
 from nexus_uav.examples.controllers.px4.log_warnings import px4_warnings
 from nexus_uav.px4 import OffboardClient
 
-VEHICLE = "astro_max_base"  # the catalog vehicle flown, which declares PX4
+VEHICLE = "astro_max_base"  # Pure Plant catalog vehicle flown under the sitl preset
 SCENE = "empty"  # flat ground
 DEFAULT_TIMEOUT_S = 200.0  # --timeout default: wall-clock budget for arm + climb
 
@@ -58,7 +58,7 @@ def main() -> int:
 
     try:
         nx.logger.info("[manual] Newton starting in-process (actuator from USD); serving :4560 …")
-        with nx.Sim(VEHICLE, scene=SCENE, device="cuda", log=True, clean=True) as sim:
+        with nx.Sim(VEHICLE, scene=SCENE, preset="sitl", device="cuda", log=True, clean=True) as sim:
             sim.start(timeout=args.timeout)  # drive setup as far as PX4 lockstep
             link = sim.ports["offboard"]  # the run owns the address of the link this script opens
             nx.logger.info(f"[manual] PX4 lockstep established: flying via MANUAL_CONTROL (:{link['port']})")

@@ -504,13 +504,11 @@ def test_usd_quad_battery_after_rotors_substep0_voltage_and_flight(tmp_path) -> 
     pytest.importorskip("newton")
     pxr = pytest.importorskip("pxr")
     from nexus_uav._src.api.sim import Sim
-    from nexus_uav._src.core.registry import Registry
     from tests.usd import sensor_vehicle as sv
     from tests.vehicle import quad
 
     path = quad.author(tmp_path / "quad_battery.usda")
     stage = pxr.Usd.Stage.Open(str(path))
-    pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
     # Declare Battery after all four rotors so ESC stages precede Battery in command order.
     bat_prim = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Battery").GetPrim()
     bat_prim.ApplyAPI("NexusBatteryAPI")
@@ -536,12 +534,8 @@ def test_usd_quad_battery_after_rotors_substep0_voltage_and_flight(tmp_path) -> 
     with pytest.raises(ValueError, match="NexusBatteryAPI"):
         RotorPropulsion(phys.model, vusd)
 
-    class _FullThrottle(quad.Commands):
-        def __init__(self, **kwargs):
-            super().__init__((1.0, 1.0, 1.0, 1.0))
-
     with Sim(
-        str(path), scene=sv.SCENE, device="cpu", max_steps=20, registry=Registry({"NexusPx4API_1": _FullThrottle})
+        str(path), scene=sv.SCENE, device="cpu", max_steps=20, components=[quad.Commands((1.0, 1.0, 1.0, 1.0))]
     ) as sim:
         assert [c.name for c in sim._loop().commands][-1] == "battery"
         sim.run()
@@ -571,7 +565,6 @@ def test_hover_drifts_down_as_pack_empties_and_altitude_controller_raises_comman
     pytest.importorskip("newton")
     pxr = pytest.importorskip("pxr")
     from nexus_uav._src.api.sim import Sim
-    from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.vehicle.rotors import command_lines
     from nexus_uav._src.vehicle.rotors import rotors as read_rotors
     from tests.usd import sensor_vehicle as sv
@@ -580,7 +573,6 @@ def test_hover_drifts_down_as_pack_empties_and_altitude_controller_raises_comman
     def _author_hover_quad(name: str, capacity_ah: float) -> str:
         p = quad.author(tmp_path / name)
         st = pxr.Usd.Stage.Open(str(p))
-        pxr.UsdGeom.Scope.Define(st, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
         bp = pxr.UsdGeom.Scope.Define(st, f"{quad.ROOT}/Battery").GetPrim()
         bp.ApplyAPI("NexusBatteryAPI")
         bp.GetAttribute("nexus:capacity").Set(float(capacity_ah))
@@ -601,6 +593,9 @@ def test_hover_drifts_down_as_pack_empties_and_altitude_controller_raises_comman
 
     # Climb smoothly to z = 1.5 m under altitude hold, settle, then compare fixed hover throttle against active hold.
     class _ClimbThenHover(Component):
+        role = "controller"
+        name = "controller"
+
         def __init__(self, *, hold_after: bool, fixed_u: float | None = None) -> None:
             self.hold_after = hold_after
             self.fixed_u = fixed_u
@@ -631,16 +626,12 @@ def test_hover_drifts_down_as_pack_empties_and_altitude_controller_raises_comman
     def _fly(
         vehicle_path: str, *, hold_after: bool, fixed_u: float | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        class _Ctrl(_ClimbThenHover):
-            def __init__(self, **kwargs):
-                super().__init__(hold_after=hold_after, fixed_u=fixed_u)
-
         with Sim(
             vehicle_path,
             scene=sv.SCENE,
             device="cpu",
             max_steps=950,
-            registry=Registry({"NexusPx4API_1": _Ctrl}),
+            components=[_ClimbThenHover(hold_after=hold_after, fixed_u=fixed_u)],
         ) as sim:
             sim.run()
             z = sim[f"vehicle/body/{sim.base_body}"].history()["position"][:, 2].copy()
@@ -670,13 +661,11 @@ def test_usd_two_batteries_explicit_bus_current_and_bus_voltage_subset_wiring(tm
     pytest.importorskip("newton")
     pxr = pytest.importorskip("pxr")
     from nexus_uav._src.api.sim import Sim
-    from nexus_uav._src.core.registry import Registry
     from tests.usd import sensor_vehicle as sv
     from tests.vehicle import quad
 
     path = quad.author(tmp_path / "quad_two_batteries.usda")
     stage = pxr.Usd.Stage.Open(str(path))
-    pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
 
     for bat_name, init_soc, rotors in (
         ("BatteryA", 1.0, (0, 1)),
@@ -725,12 +714,8 @@ def test_usd_two_batteries_explicit_bus_current_and_bus_voltage_subset_wiring(tm
     finally:
         el_loop.close()
 
-    class _FullThrottle(quad.Commands):
-        def __init__(self, **kwargs):
-            super().__init__((1.0, 1.0, 1.0, 1.0))
-
     with Sim(
-        str(path), scene=sv.SCENE, device="cpu", max_steps=15, registry=Registry({"NexusPx4API_1": _FullThrottle})
+        str(path), scene=sv.SCENE, device="cpu", max_steps=15, components=[quad.Commands((1.0, 1.0, 1.0, 1.0))]
     ) as sim:
         bats = [c for c in sim._loop().commands if isinstance(c, Battery)]
         assert [b.stages()[0].name for b in bats] == ["battery", "battery"]
@@ -975,12 +960,11 @@ def test_substep_role_ordering_preserves_multistage_component_order() -> None:
 
 @pytest.mark.xdist_group("px4_ports")
 @pytest.mark.usefixtures("warp_cpu")
-def test_px4_schema_accepts_explicit_battery_input_relationships_in_usd(tmp_path) -> None:
-    """``NexusPx4API_1`` authors ``nexus:inputs:bus_voltage`` (and companion signals) to select one pack in a two-pack vehicle."""
+def test_px4_controller_selects_one_pack_via_explicit_inputs_on_two_pack_vehicle(tmp_path) -> None:
+    """``Px4MavlinkController(inputs=...)`` selects one battery pack in a Pure Plant two-pack vehicle."""
     pytest.importorskip("newton")
     pxr = pytest.importorskip("pxr")
     from nexus_uav._src.api.sim import Sim
-    from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
     from nexus_uav._src.vehicle.controllers.px4.controller import Px4MavlinkController
     from tests.usd import sensor_vehicle as sv
@@ -988,11 +972,6 @@ def test_px4_schema_accepts_explicit_battery_input_relationships_in_usd(tmp_path
 
     path = quad.author(tmp_path / "px4_select_pack.usda")
     stage = pxr.Usd.Stage.Open(str(path))
-    ctrl_prim = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim()
-    ctrl_prim.AddAppliedSchema("NexusPx4API_1")
-    sitl_prim = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Px4Sitl").GetPrim()
-    sitl_prim.ApplyAPI("NexusPx4SitlAPI")
-    sitl_prim.GetAttribute("nexus:airframe").Set("astro_max")
     for bat_name, init_soc, rotors in (("BatteryA", 0.9, (0, 1)), ("BatteryB", 0.3, (2, 3))):
         bp = pxr.UsdGeom.Scope.Define(stage, f"{quad.ROOT}/{bat_name}").GetPrim()
         bp.ApplyAPI("NexusBatteryAPI")
@@ -1006,17 +985,18 @@ def test_px4_schema_accepts_explicit_battery_input_relationships_in_usd(tmp_path
             stage.GetPrimAtPath(rp).GetRelationship("nexus:inputs:bus_voltage").SetTargets(
                 [pxr.Sdf.Path(f"{quad.ROOT}/{bat_name}")]
             )
-    bat_a = [pxr.Sdf.Path(f"{quad.ROOT}/BatteryA")]
-    for sig in ("bus_voltage", "pack_current", "state_of_charge", "discharged_mah"):
-        ctrl_prim.GetRelationship(f"nexus:inputs:{sig}").SetTargets(bat_a)
     stage.GetRootLayer().Save()
 
+    bat_inputs = dict.fromkeys(
+        ("bus_voltage", "pack_current", "state_of_charge", "discharged_mah"), f"{quad.ROOT}/BatteryA"
+    )
     with Sim(
         str(path),
         scene=sv.SCENE,
         device="cpu",
         max_steps=1,
-        registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+        components=[Px4MavlinkController(inputs=bat_inputs)],
+        peers=[Px4Fake()],
     ) as sim:
         sim.run()
         px4_ctrl = next(c for c in sim._orch.controllers if isinstance(c, Px4MavlinkController))

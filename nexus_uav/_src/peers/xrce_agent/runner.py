@@ -10,11 +10,11 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from nexus_uav._src.peers import pins
+from nexus_uav._src.peers import check_peer_attrs, pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.instance import check_instance, port_free
 from nexus_uav._src.peers.pins import PeerPin
 
 from . import AGENT_PORT
@@ -22,7 +22,7 @@ from . import AGENT_PORT
 if TYPE_CHECKING:
     from nexus_uav._src.config.catalog import CatalogSource
 
-NAME = "xrce_agent"  # the peer's folder name, which names its pin file, its variable and its container
+NAME = "xrce_agent"  # the peer's folder name, which names its bundled pin folder, its variable, and its container
 IMAGE = "nexus-xrce-agent"
 IMAGE_DIR = Path(__file__).with_name("image")
 TRANSPORTS = ("udp4", "udp6")
@@ -49,7 +49,7 @@ def resolve(sources: Sequence[CatalogSource] = ()) -> PeerPin:
         sources: The catalog sources the run loaded, in load order; none for a run handed its catalog.
 
     Raises:
-        ValueError: The pin isn't in the form :func:`check` takes, or two installed packages pin it.
+        ValueError: The pin isn't in the form :func:`check` takes, or two installed plugins pin it.
     """
     return check(pins.resolve(NAME, sources))
 
@@ -73,8 +73,7 @@ class XrceAgent(ContainerPeer):
     """One Micro XRCE-DDS agent container for one run, a :class:`ContainerPeer`.
 
     Args:
-        transport: The transport the agent listens on, ``udp4`` or ``udp6``: the ``nexus:transport`` of the
-            vehicle's ``NexusXrceAgentAPI``.
+        transport: The transport the agent listens on, ``udp4`` or ``udp6`` (defaults to ``"udp4"``).
         pin: The peer's pin, checked by :meth:`check_pin`.
         instance: The run's instance: the agent listens on ``AGENT_PORT + instance``.
         log_dir: The run's folder: the agent's console is ``xrce_agent/console.log`` there.
@@ -88,18 +87,61 @@ class XrceAgent(ContainerPeer):
     check_pin = staticmethod(check)
     clock = "on_request"  # the agent keeps no time of its own: it forwards a message when one end sends it
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"transport"})
 
-    def __init__(self, *, transport: str = "udp4", pin: PeerPin, instance: int, log_dir: Path, **run) -> None:
-        if transport not in TRANSPORTS:
-            raise ValueError(f"NexusXrceAgentAPI authors nexus:transport {transport!r}; it is one of {TRANSPORTS}")
-        super().__init__(instance=instance, log_dir=log_dir)
+    @classmethod
+    def from_usd(cls, ctx, attrs):
+        """Construct the Micro XRCE-DDS agent peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        check_peer_attrs(cls, attrs)
+        return super().from_usd(ctx, attrs)
+
+    def __init__(
+        self,
+        *,
+        transport: str = "udp4",
+        pin: PeerPin | None = None,
+        instance: int | None = None,
+        log_dir: Path | None = None,
+        **run: Any,
+    ) -> None:
+        if not isinstance(transport, str) or transport not in TRANSPORTS:
+            raise ValueError(f"xrce_agent transport {transport!r} is invalid; expected one of {TRANSPORTS}")
+        explicit_instance = check_instance(instance, owner="xrce_agent")
+        resolved_instance = 0 if explicit_instance is None else explicit_instance
+        if log_dir is not None:
+            super().__init__(instance=resolved_instance, log_dir=log_dir)
+        else:
+            self.instance = resolved_instance
+            self.dir = None
+            self.log_path = None
+            self._container = None
+            self._log_file = None
+        self._explicit_instance = explicit_instance
+        self._init_pin = pin
         self.pin = pin
         self.transport = transport
+
+    def bind_run(self, ctx) -> XrceAgent:
+        """Bind a Python-constructed :class:`XrceAgent` to the run's pin, instance, and log directory."""
+        init_pin = self._init_pin
+        explicit_instance = self._explicit_instance
+        pin = ctx.pin if ctx.pin is not None else init_pin
+        self.__init__(transport=self.transport, pin=pin, instance=int(ctx.run_instance), log_dir=ctx.run_dir)
+        self._init_pin = init_pin
+        self._explicit_instance = explicit_instance
+        return self
 
     def reserved_ports(self) -> dict[str, dict[str, object]]:
         """Return the internal User Datagram Protocol (UDP) port reserved for the agent before startup."""
         host = "::" if self.transport == "udp6" else "0.0.0.0"
         return {"xrce": {"protocol": "udp", "host": host, "port": AGENT_PORT + self.instance}}
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive Micro XRCE-DDS agent settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {"transport": self.transport}
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     def run_options(self) -> dict:
         """The agent on its instance's port, on host networking."""

@@ -13,22 +13,12 @@ import nexus_uav  # noqa: F401  # registers the nexus schema plugin
 
 
 def author(out: Path) -> None:
-    """Write the fixture to `out`: PX4, its Software In The Loop (SITL) peer, the Micro XRCE-DDS agent peer, the companion peer, the serial bridge peer, the app container peer, and the Ouster User Datagram Protocol (UDP) peer each on a scope of its own under the default prim, one body under it with an Inertial Measurement Unit (IMU) on a lever arm and one prim for each other sensor schema, each analytic sensor a sphere of 1 cm, one rotor body with a propeller, an ESC and a motor, one revolute joint with a torque motor, and a gimbal's controller on a scope of its own."""
+    """Write the Pure Plant conformance fixture to ``out``: one body with drag and one prim for each physical sensor schema (each analytic sensor a 1 cm sphere, lidar with hardware identity), one rotor body with a propeller, an ESC, and a motor, one revolute joint with a torque motor, a gimbal controller scope, and a battery scope."""
     stage = Usd.Stage.CreateNew(str(out))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     vehicle = UsdGeom.Xform.Define(stage, "/Vehicle")
     stage.SetDefaultPrim(vehicle.GetPrim())
-    controller = UsdGeom.Scope.Define(stage, "/Vehicle/Controller").GetPrim()
-    controller.ApplyAPI("NexusPx4API_1")
-    peer = UsdGeom.Scope.Define(stage, "/Vehicle/Px4Sitl").GetPrim()
-    peer.ApplyAPI("NexusPx4SitlAPI")
-    peer.GetAttribute("nexus:airframe").Set("astro_max")
-    UsdGeom.Scope.Define(stage, "/Vehicle/XrceAgent").GetPrim().ApplyAPI("NexusXrceAgentAPI")
-    UsdGeom.Scope.Define(stage, "/Vehicle/Companion").GetPrim().ApplyAPI("NexusCompanionAPI")
-    UsdGeom.Scope.Define(stage, "/Vehicle/Radio").GetPrim().ApplyAPI("NexusSerialBridgeAPI")
-    UsdGeom.Scope.Define(stage, "/Vehicle/AppContainer").GetPrim().ApplyAPI("NexusAppContainerAPI")
-    UsdGeom.Scope.Define(stage, "/Vehicle/OusterUdp").GetPrim().ApplyAPI("NexusOusterUdpAPI")
     body = UsdGeom.Xform.Define(stage, "/Vehicle/body").GetPrim()
     body.ApplyAPI("NexusDragAPI")
     body.GetAttribute("nexus:linearDrag").Set(Gf.Vec3f(0.1, 0.1, 0.2))

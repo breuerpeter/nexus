@@ -9,13 +9,13 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("newton")
 
-from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.build.launch import resolve_scenario, resolve_vehicle_usd
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.guidance import MissionGuidance
 from nexus_uav.examples.controllers.pid.assembly import build_pid_loop
 from nexus_uav.examples.controllers.policy.assembly import build_policy_loop
 from nexus_uav.examples.controllers.sampling_mpc.assembly import build_sampling_mpc_loop
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 
 
@@ -72,7 +72,7 @@ def test_a_reader_of_the_estimate_on_a_run_with_no_estimator_fails_before_any_st
     """
     orch, guidance = build(torchscript_policy)
     orch.estimators.clear()
-    with Sim._from_loop(orch, guidance=guidance) as sim:
+    with sim_from_loop(orch, guidance=guidance) as sim:
         with pytest.raises(ValueError) as e:
             sim.run()
         histories = len(sim)

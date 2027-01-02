@@ -72,7 +72,7 @@ $$
      + \begin{pmatrix} 0 \\ 0 \\ k_r\, T_i\, d_i \end{pmatrix}
 $$
 
-The numbers are deliberately *not* textbook constants. `assembly.py` reads the mass $m$, full
+The numbers are deliberately *not* textbook constants. `AcadosNmpcController.bind` reads the mass $m$, full
 inertia matrix $J$, rotor moment arms $r_i$, spin directions $d_i \in \{\pm 1\}$, and airframe
 `NexusDragAPI` linear drag $c_l$ and effective drag area $C_d A$ off the real articulated Newton
 model and declared force elements at assembly time. Those are the same constants the actuator and

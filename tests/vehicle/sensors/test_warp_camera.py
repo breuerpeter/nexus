@@ -427,8 +427,8 @@ class _Sink:
     def on_stop(self, *, stats=None, sim_time=None): pass
     def artifacts(self): return {}
 sink = _Sink()
-reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})
-with Sim("astro_max_fpv", scene="empty", device="cpu", log=False, sink=sink, registry=reg, run_dir=sys.argv[1], max_steps=15) as sim:
+reg = Registry({"NexusCameraAPI": WarpCameraSensor})
+with Sim("astro_max_fpv", scene="empty", device="cpu", log=False, sink=sink, preset="sitl", peers=[Px4Fake()], registry=reg, run_dir=sys.argv[1], max_steps=15) as sim:
     sim.run()
     latest = sim.read("vehicle/sensors/fpvcam/camera")
 forbidden = ("ovnewton", "ovrtx", "ovstage", "rerun", "nexus_uav._src.vehicle.sensors.rtx")
@@ -513,12 +513,14 @@ def test_warp_camera_renders_matching_scene_and_refits_bvh_on_cuda(tmp_path):
         assert cam._taken == 0 and cam._start is None
 
     # End-to-end CUDA Sim with WarpCameraSensor renders frames without CUDA-graph capture conflicts.
-    reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusCameraAPI": WarpCameraSensor})
+    reg = Registry({"NexusCameraAPI": WarpCameraSensor})
     with Sim(
         "astro_max_fpv",
         scene="empty",
         device="cuda",
         log=False,
+        preset="sitl",
+        peers=[Px4Fake()],
         registry=reg,
         run_dir=tmp_path / "cuda_run",
         max_steps=15,

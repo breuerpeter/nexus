@@ -246,6 +246,16 @@
     }
   },
   "NexusLidarAPI": {
+    "nexus:prodLine": {
+      "fallback": "",
+      "type": "string",
+      "units": "none"
+    },
+    "nexus:prodSn": {
+      "fallback": "",
+      "type": "string",
+      "units": "none"
+    },
     "nexus:rate": {
       "fallback": "10",
       "type": "float",

@@ -1336,13 +1336,14 @@ def test_fly_policy_offboard_integration_with_real_sim_biased_estimator_and_offb
     # First confirm a real Sim with no estimator fails fast instead of reading ground truth.
     bare_dir = tmp_path / "bare"
     bare_dir.mkdir()
-    bare_vehicle = sv.vehicle(bare_dir, px4=True)
+    bare_vehicle = sv.vehicle(bare_dir)
     with nx.Sim(
         bare_vehicle,
         scene=sv.SCENE,
         device="cpu",
         max_steps=10,
-        registry=nx.Registry({"NexusPx4SitlAPI": Px4Fake}),
+        preset="sitl",
+        peers=[Px4Fake()],
     ) as bare_sim:
         bare_sim.start(timeout=30.0)
         with pytest.raises(KeyError, match="estimator"):
@@ -1423,12 +1424,14 @@ def test_fly_policy_offboard_integration_with_real_sim_biased_estimator_and_offb
 
     est_dir = tmp_path / "est"
     est_dir.mkdir()
-    vehicle = sv.vehicle(est_dir, px4=True, estimator="")
-    registry = nx.Registry({"NexusPx4SitlAPI": Px4Fake, "StandInEstimatorAPI": _BiasedEstimator})
+    vehicle = sv.vehicle(est_dir, estimator="")
+    registry = nx.Registry({"StandInEstimatorAPI": _BiasedEstimator})
     driver = CtbrPolicyOffboard(_hover_policy, omega_max=4.0, thrust_to_weight=2.0, hover_thrust=0.5)
     goal_w = (0.0, 0.0, 2.0)
 
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, registry=registry) as sim:
+    with nx.Sim(
+        vehicle, scene=sv.SCENE, device="cpu", max_steps=400, preset="sitl", peers=[Px4Fake()], registry=registry
+    ) as sim:
         sim.start(timeout=30.0)
         truth0 = sim.read(f"vehicle/body/{sim.base_body}")
         est0 = sim.read("vehicle/estimators/estimator/estimate")

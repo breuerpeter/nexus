@@ -560,7 +560,7 @@ def test_timed_estimator_fault_off_trips_stale_estimate_in_real_sim(tmp_path: Pa
     veh_dir = tmp_path / "veh"
     veh_dir.mkdir()
     vehicle = sv.vehicle(veh_dir)
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, registry=sv.components()) as sim:
+    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", max_steps=400, components=[sv.Controller()]) as sim:
         pf.attach_default_estimator(sim)
         sim.start(timeout=30.0)
         est_path = pf._find_estimate_path(sim, None)
@@ -650,7 +650,7 @@ def test_torchscript_ctbr_policy_flies_quad_through_real_px4_sitl(
     driver = pf.load_policy_driver(pt, device="cpu", hover_thrust=pf.default_hover_thrust("quad"))
     assert driver.include_prev_action is True
 
-    with nx.Sim("quad", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+    with nx.Sim("quad", scene="empty", preset="sitl", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
         pf.attach_default_estimator(sim)
         sim.start(timeout=180.0)
         est_path = pf._find_estimate_path(sim, None)

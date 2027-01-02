@@ -12,9 +12,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from .schema import SimTime
+
+Role = Literal["sensor", "estimator", "guidance", "controller", "command", "actuator", "force", "link"]
+COMPONENT_ROLES: frozenset[str] = frozenset(
+    ("sensor", "estimator", "guidance", "controller", "command", "actuator", "force", "link")
+)
+TICK_ROLES: frozenset[str] = COMPONENT_ROLES - {"link"}
+
+
+def component_role(obj: type | Any) -> Role:
+    """Return and check the ``role`` declared on a :class:`Component` class or instance."""
+    cls = obj if isinstance(obj, type) else type(obj)
+    role = getattr(obj, "role", None)
+    if not isinstance(role, str) or role not in COMPONENT_ROLES:
+        valid = ", ".join(sorted(TICK_ROLES))
+        raise ValueError(f"{cls.__name__} must declare `role: ClassVar[Role]` as one of {valid} (got {role!r})")
+    return role  # type: ignore[return-value]
+
 
 if TYPE_CHECKING:
     from typing import Self
@@ -76,10 +93,12 @@ class Component:
     A component states its per-tick work in :meth:`stages`, each stage declaring the signals it reads and
     writes, which the loop wires before any stage runs. The members below are the whole of what the loop,
     the builder and ``Sim`` read from a component, so they find none by name: a class overrides the ones it
-    has and inherits the rest. The role a component fills, which the schema that declares it states, fixes
-    where its stages run in the tick and who declares it; the contract is the same for every role.
+    has and inherits the rest. The class declares its role via :attr:`role`, which
+    fixes where its stages run in the tick; the contract is the same for every role.
 
     Attributes:
+        role: Tick-ring role of the component (``"sensor"``, ``"estimator"``, ``"guidance"``,
+            ``"controller"``, ``"command"``, ``"actuator"``, ``"force"``, or ``"link"``).
         name: The instance name, which ends the component's path, ``vehicle/sensors/<name>``, and keys its
             recorded histories. The builder sets it for a declared component from its prim; ``None`` reads
             as the class's name.
@@ -92,6 +111,8 @@ class Component:
             clock until it reads ``True``, then ticks until the peer first answers.
     """
 
+    role: ClassVar[Role | None] = None
+    auto_wire_controls: ClassVar[bool] = True
     name: str | None = None
     requires: tuple[str, ...] = ()
     attached: bool = True
@@ -102,8 +123,9 @@ class Component:
 
         The builder constructs every declared component through this single classmethod instead of
         branching on role-specific signatures or class flags. The default implementation forwards
-        ``attrs`` as keyword arguments to ``cls(**attrs)``. Subclasses needing ``ctx.model``,
-        ``ctx.prim_path``, ``ctx.seed``, ``ctx.run_instance``, or ``ctx.inputs`` override it.
+        ``attrs`` as keyword arguments to ``cls(**attrs)`` and calls ``inst.bind(ctx)``. Subclasses
+        needing custom construction from ``ctx.model``, ``ctx.prim_path``, ``ctx.seed``,
+        ``ctx.run_instance``, or ``ctx.inputs`` override it.
 
         Args:
             ctx: Immutable build context for the declaring prim.
@@ -112,7 +134,31 @@ class Component:
         Returns:
             The constructed component instance.
         """
-        return cls(**attrs)
+        inst = cls(**attrs)
+        inst.bind(ctx)
+        return inst
+
+    def bind(self, ctx: BuildContext) -> None:
+        """Bind a Python-constructed component to the finalized model, stage, and run context.
+
+        Called once during assembly for components passed directly to ``Sim(..., components=[...])`` or
+        ``rollout_open_loop(..., components=[...])``, before signal wiring and physics reset. No-op by
+        default.
+        """
+
+    def receipt_config(self) -> Mapping[str, Any]:
+        """Return explicit non-sensitive configuration fields for ``TestedConfig`` receipts."""
+        return {}
+
+    def peer_instance_requirement(self) -> tuple[str, int] | None:
+        """Return ``(peer_name, instance)`` when this component requires a managed peer on a specific instance."""
+        return None
+
+    @classmethod
+    def preset_peer_instance_requirement(cls, attrs: Mapping[str, Any]) -> tuple[str, int] | None:
+        """Return ``(peer_name, instance)`` requested by preset ``attrs`` before instance claiming."""
+        del attrs
+        return None
 
     def stages(self) -> list[Stage]:
         """The component's per-tick work, in ring order: one or more stages, each declaring what it reads and

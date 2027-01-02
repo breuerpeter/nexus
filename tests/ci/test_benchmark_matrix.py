@@ -7,6 +7,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -201,3 +202,107 @@ def test_device_fallback_is_rejected_in_cell_and_merge(monkeypatch, tmp_path):
     assert proc.returncode == 1
     assert "FAILED cells" in proc.stdout
     assert not out.exists()
+
+
+def test_benchmark_cell_inspection_mission_accepts_omitted_layer_and_rejects_explicit_layer(monkeypatch, tmp_path):
+    """``benchmark_cell.py --mission inspection`` succeeds with no ``--layer`` and rejects an explicit ``--layer``."""
+    import pytest
+
+    cell_spec = importlib.util.spec_from_file_location("benchmark_cell", ROOT / "scripts" / "ci" / "benchmark_cell.py")
+    benchmark_cell = importlib.util.module_from_spec(cell_spec)
+    cell_spec.loader.exec_module(benchmark_cell)
+
+    seen: dict = {}
+
+    class _FakeSim:
+        def __init__(self, args):
+            seen["layer"] = args.layer
+            self._orch = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self, timeout=None):
+            pass
+
+        def artifacts(self):
+            return {}
+
+        def results(self):
+            return {"rtf": 1.0, "full_rtf": 1.0, "control_steps": 10}
+
+    from nexus_uav._src.config import resolve
+
+    real_from_args = benchmark_cell.nx.Sim.from_args
+
+    def _capture_from_args(cls, args, **kw):
+        real_sim = real_from_args(args, **kw)
+        seen["resolved"] = resolve(real_sim._launch, fetch=False)
+        return _FakeSim(args)
+
+    monkeypatch.setattr(benchmark_cell.nx.Sim, "from_args", classmethod(_capture_from_args))
+    monkeypatch.setattr(benchmark_cell, "_fly_inspection", lambda sim: True)
+    monkeypatch.setattr(benchmark_cell.nx, "save_run_artifacts", lambda sim, args, stats: seen.update(stats=stats))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_cell.py",
+            "--vehicle",
+            "astro_max_base",
+            "--scene",
+            "empty",
+            "--preset",
+            "sitl",
+            "--mission",
+            "inspection",
+        ],
+    )
+
+    assert benchmark_cell.main() == 0
+    assert isinstance(seen["layer"], str) and seen["layer"].endswith(".usda")
+    assert seen["stats"]["mission_ok"] is True
+    assert seen["resolved"].tested_config.preset == "sitl"
+    assert seen["resolved"].preset_spec is not None
+    assert [c.name for c in seen["resolved"].preset_spec.controllers] == ["px4"]
+    assert "px4_sitl" in seen["resolved"].preset_spec.peers
+
+    # Verify benchmark_matrix._run_cell passes --preset sitl to benchmark_cell.py.
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        captured_cmds.append(list(cmd))
+        return types.SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(benchmark_matrix.subprocess, "run", _fake_run)
+    benchmark_matrix._run_cell(
+        {"renders": False, "device": "cpu", "vehicle": "astro_max_base", "scene": "empty"},
+        tmp_path,
+        10.0,
+        30.0,
+    )
+    assert captured_cmds and "--preset" in captured_cmds[0]
+    preset_idx = captured_cmds[0].index("--preset")
+    assert captured_cmds[0][preset_idx + 1] == "sitl"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_cell.py",
+            "--vehicle",
+            "astro_max_base",
+            "--scene",
+            "empty",
+            "--mission",
+            "inspection",
+            "--layer",
+            str(tmp_path / "extra.usda"),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        benchmark_cell.main()
+    assert exc.value.code == 2

@@ -13,11 +13,11 @@ fields updated in ``fields_updated`` only on a tick that brings a new sample of 
 the last one sent, as PX4's Gazebo Classic bridge does. HIL_GPS, and HIL_STATE_QUATERNION with it, goes out with
 each new GPS sample.
 
-The autopilot itself is a peer of the run, not of this controller: the build starts the PX4
-Software In The Loop (SITL) container, :class:`~nexus_uav._src.peers.px4_sitl.runner.Px4Sitl`,
-when the vehicle declares that peer, and starts nothing when a layer drops the declaration, for an
-autopilot started elsewhere that dials in. The build makes this controller the same way for both: it takes the run's
-Hardware In The Loop (HIL) port and PX4's system id, listens, and speaks to whatever dials in.
+The autopilot itself is an explicit peer of the run, not of this controller: the build starts
+:class:`~nexus_uav._src.peers.px4_sitl.runner.Px4Sitl` when the launch selects that peer (through a
+run preset, ``--peer``, or ``Sim(peers=[...])``), and starts no autopilot peer otherwise so an
+external autopilot can dial in. The build wires this controller the same way for both: it takes the
+run's Hardware In The Loop (HIL) port and PX4's system id, listens, and speaks to whatever dials in.
 """
 
 from __future__ import annotations
@@ -31,13 +31,13 @@ import socket
 import struct
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import warp as wp
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
 
 # Set the MAVLink 2 common dialect before importing mavutil, which reads it at import.
 os.environ["MAVLINK20"] = "1"
@@ -88,6 +88,7 @@ _PX4_ACCEL_MAX = 16 * 9.80665 * 32767 / 32768
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
 _FLOAT32_MIN = -_FLOAT32_MAX
 _UINT8_MAX = 255
+_MAX_INSTANCE = 254  # instance + 1 is PX4's 1-byte MAVLink system identifier (1..255)
 _INT16_MIN = -32768
 _INT16_MAX = 32767
 _UINT16_MAX = 65535
@@ -283,27 +284,104 @@ def _listener(port: int) -> int | None:
 
 
 class Px4MavlinkController(Component):
+    role = "controller"
+    name = "controller"
+
     @classmethod
     def from_usd(cls, ctx, attrs):
-        """Construct the PX4 controller from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        origin_arr = getattr(getattr(ctx.model, "nexus", None), "geodetic_origin", None)
-        gravity_arr = getattr(ctx.model, "gravity", None)
-        geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0]) if origin_arr is not None else None
-        gravity = tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81)
-        return cls(instance=ctx.run_instance, geodetic_origin=geodetic_origin, gravity=gravity, **attrs)
+        """Construct the PX4 controller from its :class:`~nexus_uav.BuildContext` and attributes."""
+        ctrl = cls(**dict(attrs))
+        ctrl.bind(ctx)
+        return ctrl
+
+    def peer_instance_requirement(self) -> tuple[str, int] | None:
+        """Require a managed ``px4_sitl`` peer to share an explicitly configured instance."""
+        return ("px4_sitl", self.instance) if self._explicit_instance else None
+
+    @classmethod
+    def preset_peer_instance_requirement(cls, attrs: Mapping[str, Any]) -> tuple[str, int] | None:
+        """Return an explicit ``px4_sitl`` instance match from preset controller kwargs."""
+        inst_val = attrs.get("instance")
+        if inst_val is None:
+            return None
+        if isinstance(inst_val, bool) or not isinstance(inst_val, int) or not 0 <= inst_val <= _MAX_INSTANCE:
+            raise ValueError(
+                f"Px4MavlinkController: instance must be an integer in 0..{_MAX_INSTANCE}, got {inst_val!r}"
+            )
+        return ("px4_sitl", inst_val)
+
+    def bind(self, ctx) -> None:
+        """Bind a Python-constructed PX4 controller to the run's instance, model origin/gravity, and active peers."""
+        self.mav = None
+        self.proto = None
+        self._reset_run_state()
+        self._has_px4_peer = "px4_sitl" in getattr(ctx, "peers", ())
+        if not self._explicit_instance:
+            bound_instance = int(ctx.run_instance) if self._has_px4_peer else 0
+            if not 0 <= bound_instance <= _MAX_INSTANCE:
+                raise ValueError(
+                    f"Px4MavlinkController: instance must be an integer in 0..{_MAX_INSTANCE}, got {bound_instance!r}"
+                )
+            self.instance = bound_instance
+            self.port = HIL_PORT + self.instance
+            self.target_system = self.instance + 1
+            if not self._explicit_battery_port:
+                self.battery_port = PAYLOAD_PORT + self.instance
+            if not self._explicit_obstacle_port:
+                self.obstacle_port = PAYLOAD_PORT + self.instance
+        if not self._explicit_geodetic_origin:
+            origin_arr = (
+                getattr(getattr(ctx.model, "nexus", None), "geodetic_origin", None) if ctx.model is not None else None
+            )
+            self._geodetic_origin = tuple(float(x) for x in origin_arr.numpy()[0]) if origin_arr is not None else None
+        if not self._explicit_gravity:
+            gravity_arr = getattr(ctx.model, "gravity", None) if ctx.model is not None else None
+            self._gravity = np.asarray(
+                tuple(float(x) for x in gravity_arr.numpy()[0]) if gravity_arr is not None else (0.0, 0.0, -9.81),
+                dtype=np.float64,
+            )
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive controller configuration for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "ip": self.ip,
+            "sysid": self.sysid,
+            "compid": self.compid,
+            "battery_rate": self.battery_rate,
+            "obstacle_distance": self.lidar_obstacle_distance,
+            "esc_connection_type": self.esc_connection_type,
+        }
+        if self._explicit_instance:
+            out["instance"] = self.instance
+        if self._inputs:
+            out["inputs"] = {sig: list(targets) for sig, targets in sorted(self._inputs.items())}
+        if self._explicit_geodetic_origin and self._geodetic_origin is not None:
+            out["geodetic_origin"] = list(self._geodetic_origin)
+        if self._explicit_gravity:
+            out["gravity"] = [float(x) for x in self._gravity]
+        if self.battery_host is not None:
+            out["battery_host"] = self.battery_host
+        if self._explicit_battery_port:
+            out["battery_port"] = self.battery_port
+        if self.obstacle_host is not None:
+            out["obstacle_host"] = self.obstacle_host
+        if self._explicit_obstacle_port:
+            out["obstacle_port"] = self.obstacle_port
+        return out
 
     def __init__(
         self,
         *,
-        instance: int = 0,
+        instance: int | None = None,
         ip: str = "0.0.0.0",
         sysid: int = 1,
         compid: int = 200,
         geodetic_origin: tuple[float, float, float] | None = None,
-        gravity: tuple[float, float, float] = (0.0, 0.0, -9.81),
+        gravity: tuple[float, float, float] | None = None,
         battery_rate: float = _BATTERY_RATE_HZ,
         battery_host: str | None = None,
         battery_port: int | None = None,
+        inputs: Mapping[str, str | Sequence[str]] | None = None,
         obstacle_distance: bool = False,
         obstacle_host: str | None = None,
         obstacle_port: int | None = None,
@@ -327,6 +405,7 @@ class Px4MavlinkController(Component):
                 address (falling back to ``127.0.0.1`` when the link exposes no peer socket address).
             battery_port: Destination UDP port for ``BATTERY_STATUS`` datagrams; defaults to
                 ``PAYLOAD_PORT + instance``.
+            inputs: Optional mapping from input signal name to target sensor prim names or paths.
             obstacle_distance: When ``True``, also read wired ``lidar`` :class:`PointCloud` signals and project
                 their structured scans to ``OBSTACLE_DISTANCE`` datagrams.
             obstacle_host: Destination IPv4 address for ``OBSTACLE_DISTANCE`` UDP datagrams, or ``None`` to
@@ -336,12 +415,25 @@ class Px4MavlinkController(Component):
             esc_connection_type: MAVLink ``ESC_CONNECTION_TYPE`` byte sent in ``ESC_INFO`` when
                 a vehicle wires ESC telemetry signals (default ``4``, Controller Area Network (CAN)).
         """
-        self.instance = instance
+        if instance is not None and (
+            isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance <= _MAX_INSTANCE
+        ):
+            raise ValueError(
+                f"Px4MavlinkController: instance must be an integer in 0..{_MAX_INSTANCE}, got {instance!r}"
+            )
+        self._explicit_instance = instance is not None
+        resolved_instance = 0 if instance is None else int(instance)
+        self._explicit_battery_port = battery_port is not None
+        self._explicit_obstacle_port = obstacle_port is not None
+        self._explicit_geodetic_origin = geodetic_origin is not None
+        self._explicit_gravity = gravity is not None
+        self._has_px4_peer = False
+        self.instance = resolved_instance
         self.ip = ip
-        self.port = HIL_PORT + instance
+        self.port = HIL_PORT + resolved_instance
         self.sysid = sysid
         self.compid = compid
-        self.target_system = instance + 1
+        self.target_system = resolved_instance + 1
         if isinstance(battery_rate, bool) or not math.isfinite(float(battery_rate)):
             raise ValueError(
                 f"Px4MavlinkController: battery_rate must be finite and non-negative, got {battery_rate!r}"
@@ -351,12 +443,33 @@ class Px4MavlinkController(Component):
             raise ValueError(f"Px4MavlinkController: battery_host must be a non-empty string, got {battery_host!r}")
         self.battery_host = None if battery_host is None else battery_host.strip()
         if battery_port is None:
-            resolved_bat_port = PAYLOAD_PORT + instance
+            resolved_bat_port = PAYLOAD_PORT + resolved_instance
         elif isinstance(battery_port, bool) or not isinstance(battery_port, int) or not (1 <= battery_port <= 65535):
             raise ValueError(f"Px4MavlinkController: battery_port must be an integer in 1..65535, got {battery_port!r}")
         else:
             resolved_bat_port = battery_port
         self.battery_port = resolved_bat_port
+        self._inputs: dict[str, tuple[str, ...]] = {}
+        if inputs is not None:
+            from collections.abc import Mapping as _Mapping
+            from collections.abc import Sequence as _Sequence
+
+            if not isinstance(inputs, _Mapping):
+                raise ValueError(f"Px4MavlinkController: inputs must be a mapping, got {type(inputs).__name__}")
+            for sig_name, target in inputs.items():
+                if not isinstance(sig_name, str) or not sig_name.strip():
+                    raise ValueError(f"Px4MavlinkController: invalid input signal name {sig_name!r}")
+                if isinstance(target, str):
+                    targets = (target.strip(),)
+                elif isinstance(target, _Sequence) and not isinstance(target, bytes):
+                    targets = tuple(str(t).strip() for t in target)
+                else:
+                    raise ValueError(
+                        f"Px4MavlinkController: input target for {sig_name!r} must be a string or sequence of strings"
+                    )
+                if not targets or any(not t for t in targets):
+                    raise ValueError(f"Px4MavlinkController: empty input target for {sig_name!r}")
+                self._inputs[sig_name.strip()] = targets
         if not isinstance(obstacle_distance, bool):
             raise ValueError(f"Px4MavlinkController: obstacle_distance must be a bool, got {obstacle_distance!r}")
         self.lidar_obstacle_distance = obstacle_distance
@@ -367,7 +480,7 @@ class Px4MavlinkController(Component):
             isinstance(obstacle_port, bool) or not isinstance(obstacle_port, int) or not (1 <= obstacle_port <= 65535)
         ):
             raise ValueError(f"Px4MavlinkController: obstacle_port must be an int in 1..65535, got {obstacle_port!r}")
-        self.obstacle_port = PAYLOAD_PORT + instance if obstacle_port is None else obstacle_port
+        self.obstacle_port = PAYLOAD_PORT + resolved_instance if obstacle_port is None else obstacle_port
         conn_bad = isinstance(esc_connection_type, (bool, np.bool_)) or not isinstance(
             esc_connection_type, numbers.Integral
         )
@@ -377,22 +490,46 @@ class Px4MavlinkController(Component):
             )
         self.esc_connection_type = int(esc_connection_type)
         self.gps_fix_type = 3
-        self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
-        self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
-        self._geodetic_origin = geodetic_origin
-        self._gravity = np.asarray(gravity, dtype=np.float64)
-        self._true_lla: tuple[float, float, float] | None = None
-        self._true_vel_ned: tuple[float, float, float] | None = None
-        self._true_accel_body: tuple[float, float, float] | None = None
-        self._prev_vel: np.ndarray | None = None
-        self._prev_t: float | None = None
+        if geodetic_origin is not None:
+            if (
+                isinstance(geodetic_origin, (str, bytes))
+                or not hasattr(geodetic_origin, "__len__")
+                or len(geodetic_origin) != 3
+                or any(
+                    isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not math.isfinite(float(x))
+                    for x in geodetic_origin
+                )
+            ):
+                raise ValueError(
+                    f"Px4MavlinkController: geodetic_origin must be a 3-number (lat, lon, alt) sequence, got {geodetic_origin!r}"
+                )
+            self._geodetic_origin: tuple[float, float, float] | None = (
+                float(geodetic_origin[0]),
+                float(geodetic_origin[1]),
+                float(geodetic_origin[2]),
+            )
+        else:
+            self._geodetic_origin = None
+        if gravity is not None:
+            if (
+                isinstance(gravity, (str, bytes))
+                or not hasattr(gravity, "__len__")
+                or len(gravity) != 3
+                or any(
+                    isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not math.isfinite(float(x))
+                    for x in gravity
+                )
+            ):
+                raise ValueError(
+                    f"Px4MavlinkController: gravity must be a 3-number (gx, gy, gz) vector, got {gravity!r}"
+                )
+            self._gravity = np.asarray([float(x) for x in gravity], dtype=np.float64)
+        else:
+            self._gravity = np.asarray((0.0, 0.0, -9.81), dtype=np.float64)
         self.mav = None
         self.proto = None
         self._bat_sock: socket.socket | None = None
         self._bat_mav = None
-        self._bat_start: int | None = None
-        self._bat_sent: int = 0
-        self._bat_cells: dict[int, int] = {}
         self._obs_sock: socket.socket | None = None
         self._obs_mav = None
         # The sensors' samples the exchange serializes, each a signal that holds its default when the vehicle
@@ -423,6 +560,21 @@ class Px4MavlinkController(Component):
         # 16 wide, and the command elements read the leading channels their rotors take.
         self.controls = Signal("controls", wp.float32, shape=(1, 16))
         self._cmd = np.zeros((1, 16), dtype=np.float32)
+        self._reset_run_state()
+
+    def _reset_run_state(self) -> None:
+        """Reset all per-run truth, timing, freshness, and pending telemetry state for clean reuse across runs."""
+        self._attitude = (1.0, 0.0, 0.0, 0.0)  # the base body's true attitude on North East Down (NED), [w, x, y, z]
+        self._rates = (0.0, 0.0, 0.0)  # its true body rates, Forward Right Down (FRD), rad/s
+        self._true_lla: tuple[float, float, float] | None = None
+        self._true_vel_ned: tuple[float, float, float] | None = None
+        self._true_accel_body: tuple[float, float, float] | None = None
+        self._prev_vel: np.ndarray | None = None
+        self._prev_t: float | None = None
+        self._bat_start: int | None = None
+        self._bat_sent: int = 0
+        self._bat_cells: dict[int, int] = {}
+        self._cmd.fill(0.0)
         # The time of the last sample of each sensor the exchange sent; a sample with another time is new.
         self._sent = dict.fromkeys(("imu", "mag", "baro", "gps"), math.nan)
         self._range_sent: dict[int, float] = {}
@@ -431,6 +583,10 @@ class Px4MavlinkController(Component):
         self._esc_pending: list[tuple[dict[int, float], tuple[_RawMavMessage, _RawMavMessage], int]] = []
         self._esc_counter: int = 0
         self._obs_sent: dict[tuple[str, int], float] = {}
+
+    def component_inputs(self) -> dict[str, tuple[str, ...]]:
+        """Explicit input signal target overrides passed via ``Px4MavlinkController(inputs=...)``."""
+        return dict(self._inputs)
 
     @property
     def attached(self) -> bool:
@@ -468,7 +624,13 @@ class Px4MavlinkController(Component):
 
     def connect(self, links) -> None:
         conn_string = f"tcpin:{self.ip}:{self.port}"
-        logger.info(f"Waiting for PX4 connection on {conn_string}...")
+        if not self._has_px4_peer:
+            logger.info(
+                f"No managed px4_sitl peer started; waiting for an external autopilot on HIL TCP {self.ip}:{self.port} "
+                "(pass --preset sitl or Sim(..., preset='sitl') to launch managed PX4 SITL)"
+            )
+        else:
+            logger.info(f"Waiting for PX4 connection on {conn_string}...")
         try:
             self.mav = mavutil.mavlink_connection(conn_string, source_system=self.sysid, source_component=self.compid)
         except OSError as exc:
@@ -1079,3 +1241,4 @@ class Px4MavlinkController(Component):
             with suppress(Exception):
                 self._obs_sock.close()
         self._obs_sock = self._obs_mav = None
+        self._reset_run_state()

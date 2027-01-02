@@ -1,9 +1,9 @@
 """A serial link between two peers: two pseudo-terminals wired by a byte relay.
 
-A vehicle's Universal Scene Description (USD) file wires a serial line between two peers with a relationship,
-``nexus:serial:<name>``, on one peer's prim targeting the other's. The run opens a :class:`SerialLink` for each
-such line, hands one end's path to each peer, and stops the link when it stops the peers. The link speaks the
-peer contract for that alone: ``start``, ``stop``, ``alive``, ``artifacts``, and ``name``.
+Explicit peer wiring (presets, ``--peer``, or ``Sim(peers=[...])`` via ``default_serial_links`` /
+``peer_serial_links``) declares serial lines between peers. The run opens a :class:`SerialLink` for each
+such line, hands one end's path to each peer, and stops the link when it stops the peers. The link speaks
+the peer contract for that alone: ``start``, ``stop``, ``alive``, ``artifacts``, and ``name``.
 """
 
 from __future__ import annotations
@@ -16,28 +16,26 @@ from nexus_uav._src.peers.relay import LinkFaultRelay
 
 
 def _extract_link_name(line: str) -> str:
-    """Extract the short link name from a USD serial relationship path, preserving multi-segment suffixes."""
-    _, sep, suffix = line.partition(".nexus:serial:")
+    """Extract the short link name from a qualified serial link identifier, preserving multi-segment suffixes."""
+    _, sep, suffix = line.partition(".serial.")
     if sep:
         return suffix
-    if line.startswith("nexus:serial:"):
-        return line.removeprefix("nexus:serial:")
     return line.rsplit(":", 1)[-1]
 
 
 class SerialLink(_SerialLinkBase):
     """Two pseudo-terminals whose bytes cross over a live relay, standing for one serial line the run owns.
 
-    The link's ``name`` is ``serial link <line>``, where ``line`` is the USD property path of the
-    relationship that wires it, such as ``/vehicle/Companion.nexus:serial:autopilot``.
+    The link's ``name`` is ``serial link <line>``, where ``line`` identifies the peer and line name that
+    wired it, such as ``/Peers/companion:autopilot``.
 
     ``ends`` holds the two paths, each a ``/dev/pts/N`` a peer opens as a serial device: the first for the peer
-    whose prim wires the line, the second for the peer at its other end. A :class:`LinkFaultRelay` copies bytes
+    declaring the line, the second for the peer at its other end. A :class:`LinkFaultRelay` copies bytes
     between the two ends from the moment the run makes the link, so link cuts, latency, and drops inject directly
     with no duplicate pseudo-terminal code.
 
     Args:
-        line: The USD name of the line the link stands for, which names the relay's thread.
+        line: Identifier of the serial link the relay stands for, which names the relay's thread.
         relay: Optional :class:`LinkFaultRelay` to attach; creates a fresh one when omitted.
         link_name: Optional short link name overriding the suffix parsed from ``line``.
     """
@@ -108,7 +106,7 @@ class SerialLink(_SerialLinkBase):
         return self.relay.is_stream
 
     def fault_links(self) -> dict[str, LinkFaultRelay]:
-        """Expose this serial link's relay under its short USD name and full relationship path."""
+        """Expose this serial link's relay under its short name and full link identifier."""
         return {self.link_name: self.relay, self.line: self.relay}
 
     def artifacts(self) -> dict:

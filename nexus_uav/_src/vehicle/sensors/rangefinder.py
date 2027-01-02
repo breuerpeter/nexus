@@ -22,7 +22,8 @@ from nexus_uav._src.core.schema import RangeSample
 from nexus_uav._src.core.signals import Signal, as_env_ids
 
 from . import rate as due_rule
-from ._warp_bvh import invalidate_model_bvh, match_parent_bodies, sync_model_bvh
+from ._warp_bvh import invalidate_model_bvh, match_enclosing_bodies_with_path, sync_model_bvh
+from .declared import relative_mount_transform
 from .sensors import site_index
 
 _SELF_STEP_EPS, _PLANE_TOL = 1.0e-5, 1.0e-6
@@ -53,6 +54,7 @@ def _rangefinder_world_xform(
 class RangefinderSensor(Component):
     """Single-beam raycast rangefinder emitting :class:`~nexus_uav._src.core.schema.RangeSample`."""
 
+    role = "sensor"
     KIND = "rangefinder"
 
     @classmethod
@@ -126,13 +128,23 @@ class RangefinderSensor(Component):
         par = (self.path.rsplit("/", 1)[0] if "/" in self.path else "") or ("/" if self.path.startswith("/") else "")
         exact = [i for i, b in enumerate(model.body_label) if str(b) == par]
         if stage is not None:
-            if not (prim := stage.GetPrimAtPath(self.path)):
+            if not stage.GetPrimAtPath(self.path):
                 raise ValueError(f"{self.path}: prim not found on stage")
-            from pxr import UsdGeom
-
-            loc = UsdGeom.Xformable(prim).GetLocalTransformation()
+            body_path = par
+            if len(exact) != 1:
+                body_path, bodies, worlds = match_enclosing_bodies_with_path(model, self.path)
+                body_idx = int(bodies[0])
+                world_idx = int(worlds[0])
+            else:
+                body_idx = exact[0]
+                bw = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
+                world_idx = 0 if bw is None else max(int(bw[body_idx]), 0)
+            loc = relative_mount_transform(stage, self.path, body_path=body_path)
             tr, rq = loc.ExtractTranslation(), loc.ExtractRotationQuat()
             mt, mq = (float(tr[0]), float(tr[1]), float(tr[2])), _check_vec((*rq.GetImaginary(), rq.GetReal()), 4, "quat", self.path, norm=True)  # fmt: skip
+            mt = _check_vec(offset, 3, "offset", self.path) if offset is not None else mt
+            mq = _check_vec(quat, 4, "quat", self.path, norm=True) if quat is not None else mq
+            return mt, mq, body_idx, world_idx
         elif getattr(model, "shape_label", None) is not None:
             with contextlib.suppress(ValueError):
                 idx = site_index(model, self.path)
@@ -144,7 +156,7 @@ class RangefinderSensor(Component):
         mq = _check_vec(quat, 4, "quat", self.path, norm=True) if quat is not None else mq
         if body_idx is None:
             if len(exact) != 1:
-                bodies, worlds = match_parent_bodies(model, self.path)
+                _, bodies, worlds = match_enclosing_bodies_with_path(model, self.path)
                 return mt, mq, int(bodies[0]), int(worlds[0])
             body_idx = exact[0]
         bw = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None

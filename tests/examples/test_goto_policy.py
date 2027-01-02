@@ -13,12 +13,12 @@ import pytest
 pytest.importorskip("torch")
 pytest.importorskip("newton")
 
-import nexus_uav as nx
 from nexus_uav._src.build.launch import resolve_vehicle_usd
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav.examples.controllers.policy.assembly import build_policy_loop
 from nexus_uav.examples.controllers.policy.goto import flight
 from nexus_uav.examples.controllers.policy.goto.geofence import GeofenceGuidance
+from tests.conftest import sim_from_loop
 from tests.usd.sensor_vehicle import scenario
 
 
@@ -90,7 +90,7 @@ def _fly_tour(policy: str, steps: int) -> tuple[np.ndarray, np.ndarray]:
     vehicle_usd, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle("astro_max_base").set_scene("empty"))
     orch = build_policy_loop(cfg, policy_path=policy, vehicle_usd=vehicle_usd, max_steps=steps)
     guidance = GeofenceGuidance(bounds=flight.FENCE)
-    with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+    with sim_from_loop(orch, guidance=guidance) as sim:
         guidance.set_mission(flight.WAYPOINTS)
         sim.run()
     traj = sim[f"vehicle/body/{sim.base_body}"].history()
@@ -124,7 +124,7 @@ def test_a_run_with_a_guidance_and_a_host_exchange_runs_two_device_segments_per_
     orch = build_policy_loop(cfg, policy_path=torchscript_policy(), vehicle_usd=vehicle_usd, max_steps=1)
     guidance = GeofenceGuidance(bounds=flight.FENCE)
     guidance.set_mission(flight.WAYPOINTS)
-    with caplog.at_level(logging.INFO, logger="nexus"), nx.Sim._from_loop(orch, guidance=guidance) as sim:
+    with caplog.at_level(logging.INFO, logger="nexus"), sim_from_loop(orch, guidance=guidance) as sim:
         sim.run()
     plan = next(m for m in (r.getMessage() for r in caplog.records) if m.startswith("stage plan:"))
     assert plan.count("eager(") + plan.count("graph(") == 2

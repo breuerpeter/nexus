@@ -382,38 +382,35 @@ def test_start_starts_each_serial_line_in_the_mode_and_at_the_rate_of_px4s_own_p
 @pytest.mark.xdist_group("px4_ports")
 @pytest.mark.usefixtures("warp_cpu")
 def test_serial_slots_stay_stable_across_layer_stacking_and_peer_deactivation(daemon, tree, tmp_path, monkeypatch):
-    """Explicit `nexus:serialSlots` keeps each peer on its assigned slot when layers stack or deactivate a peer.
-
-    Given a base vehicle declaring `Companion` and `Radio` with `nexus:serialSlots = ["Companion=1", "Radio=2"]`,
-    when an override layer deactivates `Companion` with `active = false`, then `build_from_launch` keeps `Radio` on
-    `MAV_2` rather than shifting it to `MAV_1`; and when a stronger layer adds `Radio` with `Radio=1` and
-    `Companion=2`, then `Radio` gets `MAV_1` and `Companion` gets `MAV_2`.
-    """
+    """Explicit `serial_slots` keeps each peer on its assigned slot when a caller omits one peer or changes order."""
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
     import nexus_uav._src.build.launch as L
     from nexus_uav._src.config import LaunchConfig
+    from nexus_uav.px4 import Px4MavlinkController
     from tests.usd import sensor_vehicle as sv
 
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(tree))
     _post(tree, tmp_path)
 
-    def build_case(case: str, root: str, layer_text: str) -> tuple[list[str], list[Mount]]:
+    def build_case(case: str, *, px4_peer: Px4Sitl, peer_list: list) -> tuple[list[str], list[Mount]]:
         daemon.clear()
         folder = tmp_path / case
         folder.mkdir()
-        vehicle_path = sv.vehicle(folder, root=root, px4=False)
-        layer_path = folder / "override.usda"
-        layer_path.write_text(layer_text)
+        vehicle_path = sv.vehicle(folder)
         launch = LaunchConfig.from_dict(
             {
                 "vehicle": vehicle_path,
                 "scene": sv.SCENE,
-                "layer": str(layer_path),
                 "runtime": {"device": "cpu"},
             }
         )
-        loop = L.build_from_launch(launch, preroll_timeout=10.0, components=sv.components(StandInPeerAPI=sv.radio()))
+        loop = L.build_from_launch(
+            launch,
+            preroll_timeout=10.0,
+            extra_components=[Px4MavlinkController()],
+            peer_instances=[px4_peer, *peer_list],
+        )
         try:
             launch_kw = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
             post_mount = next(m for m in launch_kw["mounts"] if m["Target"].endswith(".post"))
@@ -423,34 +420,24 @@ def test_serial_slots_stay_stable_across_layer_stacking_and_peer_deactivation(da
         finally:
             loop.close()
 
-    px4_with_slots = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Companion=1", "Radio=2"]',
-        kind="Scope",
-    )
+    radio_cls = sv.radio()
     deactivated_lines, deactivated_mounts = build_case(
         "deactivate_slot1",
-        px4_with_slots
-        + sv.companion(name="Companion", autopilot=sv.PX4_PRIM)
-        + sv.companion(name="Radio", autopilot=sv.PX4_PRIM),
-        '#usda 1.0\n\nover "vehicle"\n{\n    over "Companion" (\n        active = false\n    )\n    {\n    }\n}\n',
+        px4_peer=Px4Sitl(airframe="astro_max", serial_slots=["Companion=1", "Radio=2"]),
+        peer_list=[radio_cls(label="Radio", autopilot="px4_sitl")],
     )
     assert deactivated_lines == [
         "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_2_MODE -r p:MAV_2_RATE -x -f",
     ]
     assert [m["Target"] for m in deactivated_mounts] == ["/dev/serial/Radio"]
 
-    px4_swapped = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Radio=1", "Companion=2"]',
-        kind="Scope",
-    )
     stacked_lines, stacked_mounts = build_case(
         "stack_radio_slot1",
-        px4_swapped + sv.companion(name="Companion", autopilot=sv.PX4_PRIM),
-        '#usda 1.0\n\nover "vehicle"\n{\n' + sv.companion(name="Radio", autopilot=sv.PX4_PRIM) + "}\n",
+        px4_peer=Px4Sitl(airframe="astro_max", serial_slots=["Radio=1", "Companion=2"]),
+        peer_list=[
+            radio_cls(label="Companion", autopilot="px4_sitl"),
+            radio_cls(label="Radio", autopilot="px4_sitl"),
+        ],
     )
     assert stacked_lines == [
         "mavlink start -d /dev/serial/Radio -b 3000000 -m p:MAV_1_MODE -r p:MAV_1_RATE -x -f",
@@ -1352,16 +1339,23 @@ def test_build_from_launch_suppresses_battery_simulator_only_when_battery_schema
     )
 
     def _run_case(case: str, *, root: str = "", layer_text: str | None = None) -> bool:
+        from nexus_uav.px4 import Px4MavlinkController
+
         daemon.clear()
         folder = tmp_path / case
         folder.mkdir()
-        veh = sv.vehicle(folder, root=root, px4=True)
+        veh = sv.vehicle(folder, root=root)
         spec: dict = {"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu"}}
         if layer_text is not None:
             layer_path = folder / "override.usda"
             layer_path.write_text(layer_text)
             spec["layer"] = str(layer_path)
-        loop = L.build_from_launch(LaunchConfig.from_dict(spec), preroll_timeout=10.0)
+        loop = L.build_from_launch(
+            LaunchConfig.from_dict(spec),
+            preroll_timeout=10.0,
+            extra_components=[Px4MavlinkController()],
+            peer_instances=[Px4Sitl(airframe="astro_max")],
+        )
         try:
             launch_kw = next(kw for kind, kw in daemon if kind == "run" and kw.get("detach", True))
             assert _hook_values(launch_kw, tree) == {}
@@ -1640,23 +1634,100 @@ def test_public_replay_isolates_log_selected_commit_from_shared_ccache(daemon, t
     monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
     sha = _fork(tmp_path, monkeypatch)
     ulog = ulog_file.write(tmp_path / "flight.ulg", info={"ver_sw": sha})
-    vehicle = sv.vehicle(tmp_path, px4=True)
+    vehicle = sv.vehicle(tmp_path)
     monkeypatch.setattr(pins, "resolve", lambda name, layers=(): PeerPin(ref=f"example/px4@{sha}", source="pin.ref"))
     monkeypatch.setattr(api.Sim, "start", lambda self, *a, **kw: None)
     monkeypatch.setattr(replay_mod, "fly", lambda *a, **kw: None)
 
     daemon.clear()
-    run_replay(ulog, vehicle, scene=sv.SCENE, device="cpu", peers={"xrce_agent": None})
+    run_replay(ulog, vehicle, scene=sv.SCENE, airframe="astro_max", device="cpu", peers={"xrce_agent": None})
     log_build = next(kw for kind, kw in daemon if kind == "create")
     assert log_build["environment"] == {"HOME": "/tmp"}
     assert not any(m["Target"] == "/ccache" for m in log_build["mounts"])
     assert not (cache_dir / "px4_sitl/ccache").exists() and not _ISOLATED_BUILD_TREES
 
     daemon.clear()
-    run_replay(ulog, vehicle, scene=sv.SCENE, px4=str(tree), device="cpu", peers={"xrce_agent": None})
+    run_replay(
+        ulog, vehicle, scene=sv.SCENE, airframe="astro_max", px4=str(tree), device="cpu", peers={"xrce_agent": None}
+    )
     trusted_build = next(kw for kind, kw in daemon if kind == "create")
     assert trusted_build["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
     assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_build["mounts"]
+
+
+def test_project_px4_pin_disables_shared_ccache_in_prepare_and_start_until_trusted(daemon, tree, tmp_path, monkeypatch):
+    """Untrusted project catalog/preset PX4 pins skip shared host ``ccache`` in both ``prepare`` and ``start``."""
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.peers import pins
+    from nexus_uav._src.peers.px4_sitl import checkout
+    from nexus_uav._src.peers.px4_sitl.runner import prepare
+
+    cache_dir = tmp_path / "proj_ccache_root"
+    monkeypatch.setenv("NEXUS_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("NEXUS_PX4_CCACHE", raising=False)
+    monkeypatch.delenv("NEXUS_PX4_SITL_REF", raising=False)
+    monkeypatch.delenv(pins.TRUST_PROJECT_PINS_ENV, raising=False)
+
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(f"pins:\n  px4_sitl: {tree}\n")
+    project_src = CatalogSource(kind="project", name="project", path=cat_file)
+    cat_pin = checkout.check(pins.resolve(checkout.NAME, [project_src]))
+    preset_pin = checkout.check(
+        pins.resolve(
+            checkout.NAME,
+            [],
+            preset_pin=(str(tree), "preset custom (project)", "project", "project"),
+        )
+    )
+
+    def _has_ccache(kw: dict) -> bool:
+        return "CCACHE_DIR" in kw["environment"] or any(m["Target"] == "/ccache" for m in kw["mounts"])
+
+    for idx, pin in enumerate((cat_pin, preset_pin)):
+        assert pin.from_project is True
+
+        # Untrusted project pin omits /ccache in prepare() and creates no shared ccache directory.
+        daemon.clear()
+        prepare(pin, backend="docker")
+        prep_call = next(kw for kind, kw in daemon if kind == "create")
+        assert not _has_ccache(prep_call)
+        assert not (cache_dir / "px4_sitl/ccache").exists()
+
+        # Untrusted project pin also omits /ccache in Px4Sitl.start().
+        daemon.clear()
+        peer = Px4Sitl(
+            airframe="astro_max", pin=pin, instance=idx, log_dir=tmp_path / f"run_untrusted_{idx}", backend="docker"
+        )
+        peer.start()
+        try:
+            start_build = next(kw for kind, kw in daemon if kind == "create")
+            assert not _has_ccache(start_build)
+            assert not (cache_dir / "px4_sitl/ccache").exists()
+        finally:
+            peer.stop()
+
+    # Once explicitly trusted with NEXUS_TRUST_PROJECT_PINS=1, both prepare() and start() mount /ccache.
+    monkeypatch.setenv(pins.TRUST_PROJECT_PINS_ENV, "1")
+    daemon.clear()
+    prepare(preset_pin, backend="docker")
+    trusted_prep = next(kw for kind, kw in daemon if kind == "create")
+    assert trusted_prep["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
+    assert Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False) in trusted_prep["mounts"]
+
+    daemon.clear()
+    trusted_peer = Px4Sitl(
+        airframe="astro_max", pin=cat_pin, instance=0, log_dir=tmp_path / "run_trusted", backend="docker"
+    )
+    trusted_peer.start()
+    try:
+        trusted_start = next(kw for kind, kw in daemon if kind == "create")
+        assert trusted_start["environment"] == {"HOME": "/tmp", "CCACHE_DIR": "/ccache"}
+        assert (
+            Mount("/ccache", str(cache_dir / "px4_sitl/ccache"), type="bind", read_only=False)
+            in trusted_start["mounts"]
+        )
+    finally:
+        trusted_peer.stop()
 
 
 def test_ptrace_opt_in_adds_debug_caps_only_to_runtime_container(daemon, tree, tmp_path, monkeypatch):
@@ -1810,7 +1881,9 @@ def test_px4_command_runs_real_applets_and_stops_timed_out_exec(tmp_path, monkey
     if (prepared := checkout.tree(fetch_missing=False)) is not None:
         monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(prepared))
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
-    with nx.Sim("astro_max_base", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+    with nx.Sim(
+        "astro_max_base", scene="empty", preset="sitl", device="cpu", clean=True, run_dir=tmp_path / "run"
+    ) as sim:
         sim.start()
         assert "HW arch" in px4_command(sim, "ver all")
         assert "SYS_AUTOSTART" in px4_command(sim, ["param", "show", "SYS_AUTOSTART"])

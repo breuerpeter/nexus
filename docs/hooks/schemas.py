@@ -15,10 +15,23 @@ import re
 
 import nexus_uav  # noqa: F401  # registers the schema plugin
 from nexus_uav._src.usd import schema_names
-from nexus_uav._src.usd.reader import ROLES, roles
 
 _MARKER = "<!-- schema-reference -->"
 _FIELD = re.compile(r"^\s*(Range|Units):\s*(.+?)\s*$", re.MULTILINE)
+
+
+def _component_role(schema: str) -> str:
+    """Return the Python ``Component.role`` for a registered schema, or ``""`` when none applies."""
+    from nexus_uav._src.core.registry import Registry
+
+    try:
+        cls = Registry().resolve(schema)
+    except Exception:
+        return ""
+    if cls is None:
+        return ""
+    role = getattr(cls, "role", None)
+    return str(role) if isinstance(role, str) else ""
 
 
 def _attribute_row(definition, name: str) -> str:
@@ -66,8 +79,7 @@ def schema_reference(schemas: list[str] | None = None) -> str:
         definition = registry.FindAppliedAPIPrimDefinition(schema)
         types = registry.GetAPISchemaCanOnlyApplyToTypeNames(schema)
         applies_to = ", ".join(f"`{name}`" for name in types) or "any prim"
-        # A role schema states no role of its own, and a peer's schema none at all.
-        role = "" if schema in ROLES else ", ".join(roles(schema))
+        role = _component_role(schema)
         rows = [_attribute_row(definition, name) for name in definition.GetPropertyNames()]
         header = ["| Property | Type | Default | Units | Range | Description |", "|---|---|---|---|---|---|"]
         body = [f"## {schema}", "", definition.GetDocumentation(), "", f"Applies to: {applies_to}.", ""]

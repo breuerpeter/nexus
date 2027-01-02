@@ -20,13 +20,13 @@ from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.build.assembly import build_loop
 from nexus_uav._src.build.components import resolve_components
 from nexus_uav._src.core.context import BuildContext
-from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.physics.physics import NewtonPhysics
 from nexus_uav._src.physics.vehicle import VehicleUsd
 from nexus_uav._src.usd.reader import read_declarations
 from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY, AirframeDrag, airframe_drag_force
 from nexus_uav._src.vehicle.propulsion import RotorPropulsion
 from nexus_uav._src.vehicle.rotors import hover_joint_velocities, quat_to_R
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 from tests.vehicle import quad
 
@@ -208,7 +208,7 @@ def test_batched_multi_env_matches_independent_single_env_runs_bit_for_bit(tmp_p
 def _fly_free_body_horizontal(usd_path: Path, *, v0: float = 8.0, steps: int = 500):
     """Launch a free-flying single-body USD at horizontal speed ``v0`` and return ``(times, vx)``."""
     loop = build_loop("body", _FREE_CFG, VehicleUsd({"usd_path": str(usd_path)}), controllers=[quad.Commands((0.0,))])
-    with Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
         hist0 = sim["vehicle/body/body"].history_arrays()["t"]
         n0, t_launch = len(hist0), float(hist0[-1])
@@ -253,16 +253,9 @@ def test_closed_loop_free_body_matches_analytical_ode_and_coasts_without_drag(tm
 def test_quad_with_drag_layer_slows_horizontal_flight_and_adds_no_segment(tmp_path, caplog):
     """Applying ``NexusDragAPI`` to a quad via a USD layer slows 8 m/s flight and adds no host stage or segment."""
     base = quad.author(tmp_path / "quad.usda")
-    stage = Usd.Stage.Open(str(base))
-    UsdGeom.Scope.Define(stage, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
-    stage.GetRootLayer().Save()
     drag_layer = _author_drag_overlay(
         tmp_path / "drag_layer.usda", None, linear_drag=(0.2, 0.2, 0.3), drag_area=(0.3, 0.3, 0.5)
     )
-
-    class _ZeroCommands(quad.Commands):
-        def __init__(self, **kwargs):
-            super().__init__((0.0,) * 4)
 
     def _plan(layer: str | None) -> str:
         caplog.clear()
@@ -274,7 +267,7 @@ def test_quad_with_drag_layer_slows_horizontal_flight_and_adds_no_segment(tmp_pa
                 device="cpu",
                 max_steps=2,
                 layer=layer,
-                registry=Registry({"NexusPx4API_1": _ZeroCommands}),
+                components=[quad.Commands((0.0,) * 4)],
             ) as sim,
         ):
             sim.run()
@@ -295,7 +288,7 @@ def test_quad_with_drag_layer_slows_horizontal_flight_and_adds_no_segment(tmp_pa
         phys = loop.physics
         qd0 = int(phys.model.joint_qd_start.numpy()[phys._base_free_joints()[0]])
         phys.set_initial_joint_qd({**hover_joint_velocities(phys.model, vusd), qd0: 8.0})
-        with Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.run()
             return float(sim["vehicle/body/body"].history_arrays()["linear_velocity"][-1, 0])
 
@@ -620,7 +613,7 @@ def test_rotor_propulsion_supports_nexus_drag_api_parity_tape_and_validation(tmp
             recorder=Recorder(),
             max_steps=cmds.shape[1],
         )
-        with Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim._orch.engine.build()
             _seed_state(
                 phys_sim,

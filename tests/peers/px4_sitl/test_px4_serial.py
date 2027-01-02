@@ -1,4 +1,4 @@
-"""The serial link between the PX4 Software In The Loop (SITL) peer and a declared peer, from the far end: PX4
+"""The serial link between the PX4 Software In The Loop (SITL) peer and a configured peer, from the far end: PX4
 opens a MAVLink instance on its end of the link the run owns, and PX4's fake answers heartbeats on it as it answers
 the Hardware In The Loop (HIL) link.
 
@@ -36,7 +36,7 @@ from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.peers.px4_sitl import GCS_PORT
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
-from nexus_uav.px4 import OffboardClient
+from nexus_uav.px4 import OffboardClient, Px4MavlinkController
 from tests.peers import test_pins as pins
 from tests.usd import sensor_vehicle as sv
 
@@ -60,15 +60,16 @@ def _end(companion: type):
 
 
 def _spy_px4_peer():
-    """Return a thin :class:`Px4Sitl` subclass that records the raw ``serial`` links passed to it."""
+    """Return a thin :class:`Px4Sitl` subclass that records the raw ``serial`` links bound during run setup."""
 
     class _SpyPx4Sitl(Px4Sitl):
         seen: ClassVar[list[tuple[Px4Sitl, dict[str, str]]]] = []
 
-        def __init__(self, **kwargs):
-            raw_serial = dict(kwargs.get("serial") or {})
-            super().__init__(**kwargs)
-            self.seen.append((self, raw_serial))
+        def bind_run(self, ctx):
+            raw_serial = dict(ctx.serial)
+            bound = super().bind_run(ctx)
+            self.seen.append((bound, raw_serial))
+            return bound
 
     return _SpyPx4Sitl
 
@@ -240,15 +241,19 @@ class _Companion:
 def test_px4s_fake_answers_heartbeats_on_the_serial_link_as_on_the_hil_link(daemon, tmp_path):
     """PX4's fake answers heartbeats on the serial link as on the HIL link.
 
-    Given the PX4 fake and a stand-in declared peer whose prim wires its serial line to the fake's, when the stand-in
+    Given the PX4 fake and a stand-in configured peer requesting a serial line to the fake's, when the stand-in
     writes a MAVLink heartbeat to its end, then a heartbeat from the fake comes back on it within 2 s.
     """
     companion = sv.radio()
-    path = sv.vehicle(tmp_path, root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+    path = sv.vehicle(tmp_path)
     launch = LaunchConfig.from_dict({"vehicle": path, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
-    registry = sv.components(NexusPx4SitlAPI=Px4Fake, StandInPeerAPI=companion)
 
-    loop = L.build_from_launch(launch, preroll_timeout=10.0, components=registry)
+    loop = L.build_from_launch(
+        launch,
+        preroll_timeout=10.0,
+        extra_components=[Px4MavlinkController()],
+        peer_instances=[Px4Fake(), companion(label="Companion", autopilot="px4_sitl")],
+    )
     try:
         answered = False
         if _end(companion):
@@ -274,13 +279,18 @@ def test_the_pinned_px4_opens_a_mavlink_instance_on_its_end_of_the_serial_link(t
     """
     companion = sv.radio()
     px4_spy = _spy_px4_peer()
-    path = sv.vehicle(tmp_path, _sensors(), root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+    path = sv.vehicle(tmp_path, _sensors())
 
     offboard_connected = False
     mav_1_mode = None
     console = ""
-    registry = nx.Registry({"NexusPx4SitlAPI": px4_spy, "StandInPeerAPI": companion})
-    with nx.Sim(path, scene=sv.SCENE, registry=registry, clean=True) as sim:
+    with nx.Sim(
+        path,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[px4_spy(airframe="astro_max"), companion(label="Companion", autopilot="px4_sitl")],
+        clean=True,
+    ) as sim:
         sim.start(timeout=120.0)
         system_id = sim.ports["offboard"]["system_id"]
         with OffboardClient.connect(sim, 10.0) as client:
@@ -328,13 +338,19 @@ def test_a_serial_line_omits_px4s_stock_udp_14550_ground_station_link(tmp_path, 
         pytest.skip("UDP port 14550 is in use by another process")
 
     companion = sv.radio()
-    path = sv.vehicle(tmp_path, _sensors(), root=sv.companion(autopilot=sv.PX4_PRIM), px4=True)
+    path = sv.vehicle(tmp_path, _sensors())
 
     gcs_port = GCS_PORT
     elapsed = 0.0
     console = ""
     try:
-        with nx.Sim(path, scene=sv.SCENE, registry=nx.Registry({"StandInPeerAPI": companion}), clean=True) as sim:
+        with nx.Sim(
+            path,
+            scene=sv.SCENE,
+            components=[Px4MavlinkController()],
+            peers=[Px4Sitl(airframe="astro_max"), companion(label="Companion", autopilot="px4_sitl")],
+            clean=True,
+        ) as sim:
             sim.start(timeout=120.0)
             system_id = sim.ports["offboard"]["system_id"]
             gcs_port = GCS_PORT + (system_id - 1)
@@ -367,26 +383,26 @@ def test_two_serial_lines_honor_serial_slots_and_custom_mav_mode_and_rate_params
     """
     peers = sv.radio()
     px4_spy = _spy_px4_peer()
-    px4_prim = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\n'
-        'string[] nexus:serialSlots = ["Companion=1", "Radio=2"]\n'
-        'string[] nexus:params = ["MAV_1_MODE=11", "MAV_1_RATE=50000", "MAV_2_MODE=7", "MAV_2_RATE=20000"]',
-        kind="Scope",
-    )
-    root = (
-        px4_prim
-        + sv.companion(name="Radio", autopilot=sv.PX4_PRIM)
-        + sv.companion(name="Companion", autopilot=sv.PX4_PRIM)
-    )
-    path = sv.vehicle(tmp_path, _sensors(), root=root, px4=False)
+    path = sv.vehicle(tmp_path, _sensors())
 
     offboard_connected = False
     heartbeats = []
     console = ""
-    registry = nx.Registry({"NexusPx4SitlAPI": px4_spy, "StandInPeerAPI": peers})
-    with nx.Sim(path, scene=sv.SCENE, registry=registry, clean=True) as sim:
+    with nx.Sim(
+        path,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[
+            px4_spy(
+                airframe="astro_max",
+                serial_slots=["Companion=1", "Radio=2"],
+                params=["MAV_1_MODE=11", "MAV_1_RATE=50000", "MAV_2_MODE=7", "MAV_2_RATE=20000"],
+            ),
+            peers(label="Radio", autopilot="px4_sitl"),
+            peers(label="Companion", autopilot="px4_sitl"),
+        ],
+        clean=True,
+    ) as sim:
         sim.start(timeout=120.0)
         system_id = sim.ports["offboard"]["system_id"]
         ends = [_Companion(built["serial"]["autopilot"], system_id=system_id) for built in peers.built]
@@ -416,28 +432,28 @@ def test_serial_slot_zero_with_noforward_isolates_traffic_from_companion_slot_on
     """
     peers = sv.radio()
     px4_spy = _spy_px4_peer()
-    px4_prim = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\n'
-        'string[] nexus:serialSlots = ["Radio=0:noforward", "Companion=1"]\n'
-        'string[] nexus:params = ["MAV_0_MODE=0", "MAV_0_RATE=57600", "MAV_1_MODE=11", "MAV_1_RATE=50000"]',
-        kind="Scope",
-    )
-    root = (
-        px4_prim
-        + sv.companion("Radio", name="Radio", autopilot=sv.PX4_PRIM)
-        + sv.companion("Companion", name="Companion", autopilot=sv.PX4_PRIM)
-    )
-    path = sv.vehicle(tmp_path, _sensors(), root=root, px4=False)
+    path = sv.vehicle(tmp_path, _sensors())
 
     offboard_connected = False
     mav_0_rate = None
     radio_seen: set[int] = set()
     companion_seen: set[int] = set()
     console = ""
-    registry = nx.Registry({"NexusPx4SitlAPI": px4_spy, "StandInPeerAPI": peers})
-    with nx.Sim(path, scene=sv.SCENE, registry=registry, clean=True) as sim:
+    with nx.Sim(
+        path,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[
+            px4_spy(
+                airframe="astro_max",
+                serial_slots=["Radio=0:noforward", "Companion=1"],
+                params=["MAV_0_MODE=0", "MAV_0_RATE=57600", "MAV_1_MODE=11", "MAV_1_RATE=50000"],
+            ),
+            peers(label="Radio", autopilot="px4_sitl", greeting="Radio"),
+            peers(label="Companion", autopilot="px4_sitl", greeting="Companion"),
+        ],
+        clean=True,
+    ) as sim:
         sim.start(timeout=120.0)
         system_id = sim.ports["offboard"]["system_id"]
         by_name = {built["greeting"]: built["serial"]["autopilot"] for built in peers.built}

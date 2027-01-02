@@ -87,7 +87,7 @@ def _probe_heartbeat(sock: socket.socket, mavlink, timeout: float = 1.5) -> bool
 @pytest.mark.parametrize("cls", [SerialBridge, SerialBridgeFake])
 def test_validation_shared_between_real_and_fake(cls) -> None:
     """Both ``SerialBridge`` and ``SerialBridgeFake`` reject bad wiring, ports, reserved names, and line collisions."""
-    with pytest.raises(ValueError, match="wires no serial line"):
+    with pytest.raises(ValueError, match="no wired serial line"):
         cls(serial={})
     with pytest.raises(ValueError, match="one wired serial line"):
         cls(serial={"a": "/dev/null", "b": "/dev/null"})
@@ -122,7 +122,7 @@ def test_validation_shared_between_real_and_fake(cls) -> None:
 
 def test_tcp_serial_roundtrip_fanout_halfclose_resets_and_fair_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bridge forwards bidirectionally, keeps half-closed clients open, preserves write buffers, and stays fair."""
-    link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
+    link, port = SerialLink("Radio.serial.radio"), _free_port()
     bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
     far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
     tty.setraw(far_fd)
@@ -263,7 +263,7 @@ def test_tcp_serial_roundtrip_fanout_halfclose_resets_and_fair_scheduling(monkey
 
 def test_start_cleanup_on_bind_and_thread_failures_and_fatal_worker_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """Failed bind or thread launch releases all resources cleanly, and fatal worker errors surface in ``errors()``."""
-    link = SerialLink("/Vehicle/Radio.nexus:serial:radio")
+    link = SerialLink("Radio.serial.radio")
     far_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
     tty.setraw(far_fd)
     try:
@@ -330,6 +330,9 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
     pytest.importorskip("pxr")
     from pymavlink.dialects.v20 import common as mavlink
 
+    from nexus_uav.companion import Companion
+    from nexus_uav.px4 import Px4MavlinkController
+
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     base_port = _free_port_pair()
 
@@ -337,13 +340,8 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
     assert port_free("0.0.0.0", DEFAULT_PORT) is True
     assert Px4Fake.instance_free(0) is True and Px4Fake.instance_free(1) is True
 
-    radio_prim = (
-        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
-        f'    int nexus:port = {base_port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
-    )
     (tmp_path / "single").mkdir()
-    vehicle = sv.vehicle(tmp_path / "single", root=radio_prim, px4=True)
+    vehicle = sv.vehicle(tmp_path / "single")
     before = {t.name for t in threading.enumerate()}
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
@@ -354,7 +352,13 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                Px4Fake(),
+                SerialBridge(
+                    port=base_port, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"
+                ),
+            ],
             run_dir=tmp_path / "run_custom",
         ) as sim:
             sim.start()
@@ -386,33 +390,21 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
             super().start()
 
     # 2a. Two bridges sharing portName fail before any peer starts.
-    dup_dir = tmp_path / "dup_name"
-    dup_dir.mkdir()
     p1, p2 = _free_port(), _free_port()
-    two_slots = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["RadioA=1", "RadioB=2"]',
-        kind="Scope",
-    )
-    dup_root = (
-        two_slots
-        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {p1}\n        string nexus:portName = "rc"\n'
-        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
-        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {p2}\n        string nexus:portName = "rc"\n'
-        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
-    )
     _SpyPx4Fake.starts = 0
     with (
         pytest.raises(ValueError, match="duplicate port name 'rc'"),
         Sim(
-            sv.vehicle(dup_dir, root=dup_root, px4=False),
+            vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(serial_slots=["RadioA=1", "RadioB=2"]),
+                SerialBridge(port=p1, port_name="rc", target="px4_sitl", line="radio_a", label="RadioA"),
+                SerialBridge(port=p2, port_name="rc", target="px4_sitl", line="radio_b", label="RadioB"),
+            ],
             run_dir=tmp_path / "run_dup_name",
         ) as sim,
     ):
@@ -420,26 +412,22 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
     assert _SpyPx4Fake.starts == 0
 
     # 2b. Two bridges with distinct names sharing the same TCP port fail before any peer starts.
-    same_port_dir = tmp_path / "same_port"
-    same_port_dir.mkdir()
-    same_port_root = (
-        two_slots
-        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {DEFAULT_PORT}\n        string nexus:portName = "controller"\n'
-        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
-        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {DEFAULT_PORT}\n        string nexus:portName = "backup"\n'
-        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
-    )
     _SpyPx4Fake.starts = 0
     with (
         pytest.raises(ValueError, match=f"tcp {DEFAULT_PORT}.*conflicts"),
         Sim(
-            sv.vehicle(same_port_dir, root=same_port_root, px4=False),
+            vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(serial_slots=["RadioA=1", "RadioB=2"]),
+                SerialBridge(
+                    port=DEFAULT_PORT, port_name="controller", target="px4_sitl", line="radio_a", label="RadioA"
+                ),
+                SerialBridge(port=DEFAULT_PORT, port_name="backup", target="px4_sitl", line="radio_b", label="RadioB"),
+            ],
             run_dir=tmp_path / "run_same_port",
         ) as sim,
     ):
@@ -447,74 +435,39 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
     assert _SpyPx4Fake.starts == 0
 
     # 2c. A bridge configured to Companion's Ground Control Station (GCS) port (5790) fails before either peer starts.
-    comp_dir = tmp_path / "comp_conflict"
-    comp_dir.mkdir()
     fake_bin = tmp_path / "mavp2p"
     fake_bin.write_text("#!/bin/sh\nexit 0\n")
     fake_bin.chmod(0o755)
-    comp_slots = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Companion=1", "Radio=2:noforward"]',
-        kind="Scope",
-    )
-    comp_root = (
-        comp_slots
-        + '    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n    {\n'
-        + f"        rel nexus:serial:autopilot = <{sv.PX4_PRIM}>\n    }}\n"
-        + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {GCS_PORT}\n        string nexus:portName = "controller"\n'
-        + f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
-    )
     _SpyPx4Fake.starts = 0
     with (
         monkeypatch.context() as mp,
-        pytest.raises(ValueError, match=f"tcp {GCS_PORT}.*conflicts"),
+        pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'gcs'"),
     ):
         mp.setenv("NEXUS_COMPANION_REF", str(fake_bin))
         with Sim(
-            sv.vehicle(comp_dir, root=comp_root, px4=False),
+            vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=1.0,
-            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(serial_slots=["Companion=1", "Radio=2:noforward"]),
+                Companion(label="Companion"),
+                SerialBridge(port=GCS_PORT, port_name="controller", target="px4_sitl", line="radio", label="Radio"),
+            ],
             run_dir=tmp_path / "run_comp_conflict",
         ) as sim:
             sim.start()
     assert _SpyPx4Fake.starts == 0
 
-    # 3. Reserved portName on a vehicle prim fails cleanly at build time.
-    res_dir = tmp_path / "reserved"
-    res_dir.mkdir()
-    res_root = (
-        '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        '        string nexus:portName = "offboard"\n'
-        f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
-    )
-    with (
-        pytest.raises(ValueError, match="reserved"),
-        Sim(
-            sv.vehicle(res_dir, root=res_root, px4=True),
-            scene=sv.SCENE,
-            device="cpu",
-            rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
-            run_dir=tmp_path / "run_res",
-        ) as sim,
-    ):
-        sim.start()
+    # 3. Reserved portName fails cleanly at construction/build time.
+    with pytest.raises(ValueError, match="reserved"):
+        SerialBridge(port_name="offboard", target="px4_sitl", line="radio", label="Radio")
 
     # 4. Third-party dynamic peer whose ports() raises before start() builds and starts cleanly.
-    dyn_dir = tmp_path / "dynamic_peer"
-    dyn_dir.mkdir()
-
     class _DynamicPeer:
         name = "dynamic_radio"
         clock = "on_request"
-
-        @classmethod
-        def from_usd(cls, ctx, attrs):
-            return cls()
 
         def __init__(self) -> None:
             self._sock: socket.socket | None = None
@@ -537,13 +490,13 @@ def test_sim_integration_custom_port_claim_dual_fault_conflicts_and_dynamic_peer
                 raise RuntimeError("ports() must not be called before start()")
             return {"dynamic": {"protocol": "tcp", "host": "127.0.0.1", "port": self._sock.getsockname()[1]}}
 
-    dyn_vehicle = sv.vehicle(dyn_dir, root=sv.companion(name="DynRadio"), px4=True)
     with Sim(
-        dyn_vehicle,
+        vehicle,
         scene=sv.SCENE,
         device="cpu",
         rtf=0.0,
-        registry=Registry({"NexusPx4SitlAPI": Px4Fake, "StandInPeerAPI": _DynamicPeer}),
+        components=[Px4MavlinkController()],
+        peers=[Px4Fake(), _DynamicPeer()],
         run_dir=tmp_path / "run_dyn",
     ) as sim:
         sim.start()
@@ -561,7 +514,7 @@ def _wait_until(predicate, timeout: float = 2.0) -> bool:
 
 def test_half_close_idle_reaping_and_client_cap() -> None:
     """Half-closed clients receive delayed replies before reaping, quiet dead peers reap, and excess clients drop."""
-    link, port = SerialLink("/Vehicle/Radio.nexus:serial:radio"), _free_port()
+    link, port = SerialLink("Radio.serial.radio"), _free_port()
     bridge = SerialBridge(port=port, serial={"radio": link.ends[0]})
     bridge._half_close_idle_s = 0.3
     bridge._max_clients = 3
@@ -623,21 +576,22 @@ def test_repeated_disconnects_under_cut_serial_link_reap_without_leaks(tmp_path,
     pytest.importorskip("pxr")
     from pymavlink.dialects.v20 import common as mavlink
 
+    from nexus_uav.px4 import Px4MavlinkController
+
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     port = _free_port()
-    radio_prim = (
-        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
-        f'    int nexus:port = {port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
-    )
-    vehicle = sv.vehicle(tmp_path, root=radio_prim, px4=True)
+    vehicle = sv.vehicle(tmp_path)
     before = {t.name for t in threading.enumerate()}
     with Sim(
         vehicle,
         scene=sv.SCENE,
         device="cpu",
         rtf=0.0,
-        registry=Registry({"NexusPx4SitlAPI": Px4Fake}),
+        components=[Px4MavlinkController()],
+        peers=[
+            Px4Fake(),
+            SerialBridge(port=port, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"),
+        ],
         run_dir=tmp_path / "run_cut_reap",
     ) as sim:
         sim.start()
@@ -690,6 +644,9 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
 
+    from nexus_uav.companion import Companion
+    from nexus_uav.px4 import Px4MavlinkController
+
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
 
     class _SpyPx4Fake(Px4Fake):
@@ -699,15 +656,10 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             type(self).starts += 1
             super().start()
 
-    # 1a. SerialBridge authored on HIL_PORT (4560) alongside Px4Fake fails before any peer starts.
+    # 1a. SerialBridge configured on HIL_PORT (4560) alongside Px4Fake fails before any peer starts.
     hil_dir = tmp_path / "hil_fake"
     hil_dir.mkdir()
-    hil_prim = (
-        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
-        f'    int nexus:port = {HIL_PORT}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
-    )
-    hil_vehicle = sv.vehicle(hil_dir, root=hil_prim, px4=True)
+    hil_vehicle = sv.vehicle(hil_dir)
     _SpyPx4Fake.starts = 0
     with (
         pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'hil'"),
@@ -716,7 +668,13 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(),
+                SerialBridge(
+                    port=HIL_PORT, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"
+                ),
+            ],
             run_dir=tmp_path / "run_hil_fake",
         ) as sim,
     ):
@@ -754,14 +712,19 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             device="cpu",
             rtf=0.0,
             clean=True,
+            components=[Px4MavlinkController()],
+            peers=[
+                Px4Sitl(airframe="astro_max"),
+                SerialBridge(
+                    port=HIL_PORT, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"
+                ),
+            ],
             run_dir=tmp_path / "run_hil_real",
         ) as sim:
             sim.start()
     assert px4_starts == [0] and all(s.read_text() == "keep" for s in hil_sentinels)
 
     # 1c. With no Px4Sitl peer (controller-only run), Px4MavlinkController.reserved_ports() still blocks a port 4560 conflict.
-    no_px4_dir = tmp_path / "hil_component"
-    no_px4_dir.mkdir()
     target_peer = sv.radio()
 
     class _SpyBridge(SerialBridge):
@@ -771,99 +734,85 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             type(self).starts += 1
             super().start()
 
-    no_px4_root = (
-        sv.companion(name="PeerEnd")
-        + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {HIL_PORT}\n        string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        + "        rel nexus:serial:radio = </vehicle/PeerEnd>\n    }\n"
-    )
     _SpyBridge.starts = 0
     with (
         pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'hil'"),
         Sim(
-            sv.vehicle(no_px4_dir, root=no_px4_root, px4=False),
+            hil_vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"StandInPeerAPI": target_peer, "NexusSerialBridgeAPI": _SpyBridge}),
+            components=[Px4MavlinkController()],
+            peers=[
+                target_peer(label="PeerEnd"),
+                _SpyBridge(port=HIL_PORT, port_name=DEFAULT_PORT_NAME, target="PeerEnd", line="radio", label="Radio"),
+            ],
             run_dir=tmp_path / "run_hil_comp",
         ) as sim,
     ):
         sim.start()
     assert target_peer.events == [] and _SpyBridge.starts == 0
 
-    # 2. Two NexusSerialBridgeAPI prims fail identically under SerialBridgeFake as under real SerialBridge.
-    two_slots = sv.prim(
-        "Px4Sitl",
-        "NexusPx4SitlAPI",
-        'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["RadioA=1", "RadioB=2"]',
-        kind="Scope",
-    )
+    # 2. Two SerialBridgeFake peers fail identically to real SerialBridge.
     p1, p2 = _free_port(), _free_port()
-    dup_fake_dir = tmp_path / "dup_fake_name"
-    dup_fake_dir.mkdir()
-    dup_fake_root = (
-        two_slots
-        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {p1}\n        string nexus:portName = "rc"\n'
-        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
-        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {p2}\n        string nexus:portName = "rc"\n'
-        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
-    )
     _SpyPx4Fake.starts = 0
     with (
         pytest.raises(ValueError, match="duplicate port name 'rc'"),
         Sim(
-            sv.vehicle(dup_fake_dir, root=dup_fake_root, px4=False),
+            hil_vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake, "NexusSerialBridgeAPI": SerialBridgeFake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(serial_slots=["RadioA=1", "RadioB=2"]),
+                SerialBridgeFake(port=p1, port_name="rc", target="px4_sitl", line="radio_a", label="RadioA"),
+                SerialBridgeFake(port=p2, port_name="rc", target="px4_sitl", line="radio_b", label="RadioB"),
+            ],
             run_dir=tmp_path / "run_dup_fake_name",
         ) as sim,
     ):
         sim.start()
     assert _SpyPx4Fake.starts == 0
 
-    same_fake_dir = tmp_path / "same_fake_port"
-    same_fake_dir.mkdir()
-    same_fake_root = (
-        two_slots
-        + '    def Scope "RadioA" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {DEFAULT_PORT}\n        string nexus:portName = "controller"\n'
-        + f"        rel nexus:serial:radio_a = <{sv.PX4_PRIM}>\n    }}\n"
-        + '    def Scope "RadioB" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {DEFAULT_PORT}\n        string nexus:portName = "backup"\n'
-        + f"        rel nexus:serial:radio_b = <{sv.PX4_PRIM}>\n    }}\n"
-    )
     _SpyPx4Fake.starts = 0
     with (
         pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'controller'"),
         Sim(
-            sv.vehicle(same_fake_dir, root=same_fake_root, px4=False),
+            hil_vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake, "NexusSerialBridgeAPI": SerialBridgeFake}),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(serial_slots=["RadioA=1", "RadioB=2"]),
+                SerialBridgeFake(
+                    port=DEFAULT_PORT, port_name="controller", target="px4_sitl", line="radio_a", label="RadioA"
+                ),
+                SerialBridgeFake(
+                    port=DEFAULT_PORT, port_name="backup", target="px4_sitl", line="radio_b", label="RadioB"
+                ),
+            ],
             run_dir=tmp_path / "run_same_fake_port",
         ) as sim,
     ):
         sim.start()
     assert _SpyPx4Fake.starts == 0
 
-    # 3. A static_ports=True required peer conflicting with a declared SerialBridge fails before either starts.
-    req_dir = tmp_path / "req_conflict"
-    req_dir.mkdir()
+    # 3. A static_ports=True required peer conflicting with a SerialBridge fails before either starts.
     req_port = _free_port()
 
     class _SensorNeedingService(sv.StandInSensor):
         requires = ("telemetry_svc",)
 
+        def __init__(self) -> None:
+            super().__init__(None, "/Python/sensor/svc")
+
     class _StaticRequiredPeer:
         name = "telemetry_svc"
         clock = "on_request"
         static_ports = True
+        internal_service = True
         starts: ClassVar[int] = 0
 
         @classmethod
@@ -885,30 +834,22 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         def alive(self) -> bool:
             return True
 
-    req_radio = (
-        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
-        f'    int nexus:port = {req_port}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
-    )
-    req_vehicle = sv.vehicle(req_dir, sv.prim("SvcSensor", "StandInSensorAPI"), root=req_radio, px4=True)
     _SpyPx4Fake.starts = 0
     _SpyBridge.starts = 0
     _StaticRequiredPeer.starts = 0
     with (
-        pytest.raises(ValueError, match=r"port 'svc' \(tcp \d+\) conflicts with /vehicle/Radio port 'controller'"),
+        pytest.raises(ValueError, match=r"port 'svc' \(tcp \d+\) conflicts with .* port 'controller'"),
         Sim(
-            req_vehicle,
+            hil_vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry(
-                {
-                    "NexusPx4SitlAPI": _SpyPx4Fake,
-                    "NexusSerialBridgeAPI": _SpyBridge,
-                    "StandInSensorAPI": _SensorNeedingService,
-                    "telemetry_svc": _StaticRequiredPeer,
-                }
-            ),
+            registry=Registry({"telemetry_svc": _StaticRequiredPeer}),
+            components=[Px4MavlinkController(), _SensorNeedingService()],
+            peers=[
+                _SpyPx4Fake(),
+                _SpyBridge(port=req_port, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"),
+            ],
             run_dir=tmp_path / "run_req_conflict",
         ) as sim,
     ):
@@ -917,25 +858,9 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
 
     # 4. Dual-stack Companion Hypertext Transfer Protocol (HTTP) listener under ::1 conflicts with SerialBridge on 8080.
     if companion_runner._ipv6_dual_stack_supported():
-        ds_dir = tmp_path / "dual_stack_http"
-        ds_dir.mkdir()
         fake_bin = tmp_path / "mavp2p_ds"
         fake_bin.write_text("#!/bin/sh\nexit 0\n")
         fake_bin.chmod(0o755)
-        ds_slots = sv.prim(
-            "Px4Sitl",
-            "NexusPx4SitlAPI",
-            'string nexus:airframe = "astro_max"\nstring[] nexus:serialSlots = ["Companion=1", "Radio=2:noforward"]',
-            kind="Scope",
-        )
-        ds_root = (
-            ds_slots
-            + '    def Scope "Companion" (\n        prepend apiSchemas = ["NexusCompanionAPI"]\n    )\n    {\n'
-            + f"        rel nexus:serial:autopilot = <{sv.PX4_PRIM}>\n    }}\n"
-            + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-            + f'        int nexus:port = {HTTP_PORT}\n        string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-            + f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
-        )
         _SpyPx4Fake.starts = 0
         _SpyBridge.starts = 0
         with (
@@ -945,11 +870,18 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             mp.setenv("NEXUS_COMPANION_REF", str(fake_bin))
             mp.setenv("NEXUS_COMPANION_HOST", "::1")
             with Sim(
-                sv.vehicle(ds_dir, root=ds_root, px4=False),
+                hil_vehicle,
                 scene=sv.SCENE,
                 device="cpu",
                 rtf=1.0,
-                registry=Registry({"NexusPx4SitlAPI": _SpyPx4Fake, "NexusSerialBridgeAPI": _SpyBridge}),
+                components=[Px4MavlinkController()],
+                peers=[
+                    _SpyPx4Fake(serial_slots=["Companion=1", "Radio=2:noforward"]),
+                    Companion(label="Companion"),
+                    _SpyBridge(
+                        port=HTTP_PORT, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"
+                    ),
+                ],
                 run_dir=tmp_path / "run_dual_stack_http",
             ) as sim:
                 sim.start()
@@ -1020,11 +952,12 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         sensor_sentinels.append(s_sentinel)
 
     class _PortReservingSensor(sv.StandInSensor):
-        @classmethod
-        def from_usd(cls, ctx, attrs):
-            inst = super().from_usd(ctx, attrs)
-            inst._instance = ctx.run_instance
-            return inst
+        def __init__(self) -> None:
+            super().__init__(None, "/Python/sensor/radar")
+            self._instance = 0
+
+        def bind(self, ctx) -> None:
+            self._instance = ctx.run_instance
 
         def reserved_ports(self) -> dict[str, dict[str, object]]:
             return {"radar": {"protocol": "tcp", "host": "0.0.0.0", "port": DEFAULT_PORT + self._instance}}
@@ -1032,21 +965,16 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
     class _StaticPortSensor(sv.StandInSensor):
         static_ports = True
 
-        @classmethod
-        def from_usd(cls, ctx, attrs):
-            inst = super().from_usd(ctx, attrs)
-            inst._instance = ctx.run_instance
-            return inst
+        def __init__(self) -> None:
+            super().__init__(None, "/Python/sensor/radar_live")
+            self._instance = 0
+
+        def bind(self, ctx) -> None:
+            self._instance = ctx.run_instance
 
         def ports(self) -> dict[str, dict[str, object]]:
             return {"radar_live": {"protocol": "tcp", "host": "0.0.0.0", "port": DEFAULT_PORT + self._instance}}
 
-    sensor_radio = (
-        'def Scope "Radio" (\n    prepend apiSchemas = ["NexusSerialBridgeAPI"]\n)\n{\n'
-        f'    int nexus:port = {DEFAULT_PORT}\n    string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        f"    rel nexus:serial:radio = <{sv.PX4_PRIM}>\n}}\n"
-    )
-    sensor_vehicle = sv.vehicle(sensor_dir, sv.prim("Radar", "StandInSensorAPI"), root=sensor_radio, px4=True)
     for idx, (sensor_cls, key_name) in enumerate(((_PortReservingSensor, "radar"), (_StaticPortSensor, "radar_live"))):
         px4_starts[0] = 0
         _SpyBridge.starts = 0
@@ -1059,12 +987,18 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
             mp.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
             mp.setattr(Px4Sitl, "start", _fail_start)
             with Sim(
-                sensor_vehicle,
+                hil_vehicle,
                 scene=sv.SCENE,
                 device="cpu",
                 rtf=0.0,
                 clean=True,
-                registry=Registry({"StandInSensorAPI": sensor_cls, "NexusSerialBridgeAPI": _SpyBridge}),
+                components=[Px4MavlinkController(), sensor_cls()],
+                peers=[
+                    Px4Sitl(airframe="astro_max"),
+                    _SpyBridge(
+                        port=DEFAULT_PORT, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"
+                    ),
+                ],
                 run_dir=tmp_path / f"run_sensor_{idx}",
             ) as sim:
                 sim.start()
@@ -1075,8 +1009,6 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         )
 
     # 6. Dual-stack peer publishing one key on IPv6 :: and reserving the same key on IPv4 0.0.0.0 collides pre-start.
-    dual_dir = tmp_path / "dual_same_key"
-    dual_dir.mkdir()
     dual_port = _free_port()
 
     class _DualStackSameKeyPeer:
@@ -1085,12 +1017,11 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         static_ports = True
         starts: ClassVar[int] = 0
 
-        @classmethod
-        def from_usd(cls, ctx, attrs):
-            return cls(instance=ctx.run_instance)
-
         def __init__(self, *, instance: int = 0) -> None:
             self.instance = instance
+
+        def bind_run(self, ctx) -> None:
+            self.instance = ctx.run_instance
 
         def ports(self) -> dict[str, dict[str, object]]:
             return {"service": {"protocol": "tcp", "host": "::", "port": dual_port + self.instance}}
@@ -1107,29 +1038,22 @@ def test_prestart_port_validation_covers_hil_fakes_components_and_required_peers
         def alive(self) -> bool:
             return True
 
-    dual_root = (
-        sv.companion(name="DualSvc")
-        + '    def Scope "Radio" (\n        prepend apiSchemas = ["NexusSerialBridgeAPI"]\n    )\n    {\n'
-        + f'        int nexus:port = {dual_port}\n        string nexus:portName = "{DEFAULT_PORT_NAME}"\n'
-        + f"        rel nexus:serial:radio = <{sv.PX4_PRIM}>\n    }}\n"
-    )
     _SpyPx4Fake.starts = 0
     _SpyBridge.starts = 0
     _DualStackSameKeyPeer.starts = 0
     with (
         pytest.raises(ValueError, match=r"tcp \d+.*conflicts.*'service'"),
         Sim(
-            sv.vehicle(dual_dir, root=dual_root, px4=True),
+            hil_vehicle,
             scene=sv.SCENE,
             device="cpu",
             rtf=0.0,
-            registry=Registry(
-                {
-                    "NexusPx4SitlAPI": _SpyPx4Fake,
-                    "NexusSerialBridgeAPI": _SpyBridge,
-                    "StandInPeerAPI": _DualStackSameKeyPeer,
-                }
-            ),
+            components=[Px4MavlinkController()],
+            peers=[
+                _SpyPx4Fake(),
+                _DualStackSameKeyPeer(),
+                _SpyBridge(port=dual_port, port_name=DEFAULT_PORT_NAME, target="px4_sitl", line="radio", label="Radio"),
+            ],
             run_dir=tmp_path / "run_dual_same_key",
         ) as sim,
     ):

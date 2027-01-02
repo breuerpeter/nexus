@@ -16,6 +16,7 @@ from nexus_uav._src.build.launch import resolve_vehicle_usd
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav.examples.controllers.policy.assembly import build_policy_loop
 from nexus_uav.examples.controllers.policy.goto.geofence import GeofenceGuidance
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 
 pytestmark = pytest.mark.gpu
@@ -64,7 +65,7 @@ def _core(tmp_path) -> np.ndarray:
     vb, _ = resolve_vehicle_usd(LaunchConfig().set_vehicle("astro_max_base").set_scene("empty"))
     loop = build_policy_loop(cfg, policy_path=str(path), vehicle_usd=vb, max_steps=STEPS * TICKS_PER_STEP)
     guidance = GeofenceGuidance(bounds=((-50.0, -50.0, -50.0), (50.0, 50.0, 50.0)))
-    with nx.Sim._from_loop(loop, guidance=guidance) as sim:
+    with sim_from_loop(loop, guidance=guidance) as sim:
         guidance.set_mission([(0.0, 0.0, 1.0)])
         sim.run()
     rows = sim[f"vehicle/body/{sim.base_body}"].history()

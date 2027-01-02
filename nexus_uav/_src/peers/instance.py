@@ -27,7 +27,16 @@ from nexus_uav._src.core.locks import (
     open_lock_in,
 )
 
-COUNT = 256  # the instances a machine holds
+COUNT = 255  # instances 0..254 so 1-byte MAVLink system identifiers (instance + 1) stay in 1..255
+
+
+def check_instance(instance: int | None, *, owner: str = "peer") -> int | None:
+    """Check an optional explicit run instance index (0 through 254) and return it or ``None``."""
+    if instance is None:
+        return None
+    if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < COUNT:
+        raise ValueError(f"{owner} instance must be an integer in 0..{COUNT - 1}, got {instance!r}")
+    return instance
 
 
 def port_free(host: str, port: int, *, proto: Literal["tcp", "udp"] = "tcp") -> bool:
@@ -104,18 +113,26 @@ class InstanceClaim:
         self.stop()
 
 
-def claim_instance(peers: Iterable[type] = ()) -> InstanceClaim:
-    """Return a claim on the lowest instance free on this machine for every peer class in ``peers``.
+def claim_instance(peers: Iterable[type] = (), *, instance: int | None = None) -> InstanceClaim:
+    """Return a claim on the lowest free instance (or a specific ``instance``) for every peer class in ``peers``.
 
     Args:
         peers: Peer classes whose optional ``instance_free(instance)`` predicate must return ``True``.
+        instance: Optional specific instance index to claim instead of scanning from ``0``.
 
     Returns:
         An :class:`InstanceClaim` holding the exclusive lock until :meth:`InstanceClaim.stop`.
 
     Raises:
-        RuntimeError: Every one of 256 instances is in use.
+        ValueError: ``instance`` isn't an integer from ``0`` through ``254``.
+        RuntimeError: The requested instance or all 255 instances are in use.
     """
+    if instance is not None:
+        if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < COUNT:
+            raise ValueError(f"instance must be an integer in 0..{COUNT - 1}, got {instance!r}")
+        candidates: Iterable[int] = (instance,)
+    else:
+        candidates = range(COUNT)
     checks: list[Callable[[int], bool]] = []
     for peer in peers:
         check = getattr(peer, "instance_free", None)
@@ -128,24 +145,26 @@ def claim_instance(peers: Iterable[type] = ()) -> InstanceClaim:
         is_trusted=_is_trusted_system_symlink,
     )
     try:
-        for instance in range(COUNT):
-            lock = open_lock_in(dir_fd, f"{instance}.lock")  # the claim closes it at its stop
+        for cand in candidates:
+            lock = open_lock_in(dir_fd, f"{cand}.lock")  # the claim closes it at its stop
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 lock.close()
                 continue
             try:
-                free = all(check(instance) for check in checks)
+                free = all(check(cand) for check in checks)
             except BaseException:
                 lock.close()
                 raise
             if free:
-                return InstanceClaim(instance, lock)
+                return InstanceClaim(cand, lock)
             lock.close()
     finally:
         os.close(dir_fd)
+    if instance is not None:
+        raise RuntimeError(f"requested run instance {instance} is already in use")
     raise RuntimeError(f"no free instance on this machine: {COUNT} are in use")
 
 
-__all__ = ["COUNT", "InstanceClaim", "claim_instance", "lock_dir", "port_free"]
+__all__ = ["COUNT", "InstanceClaim", "check_instance", "claim_instance", "lock_dir", "port_free"]

@@ -17,7 +17,6 @@ from typing import Any
 
 import pytest
 
-import nexus_uav as nx
 from nexus_uav._src.cli.control import LOOPBACK_HOST, MAX_BODY_BYTES, ControlServer
 from nexus_uav._src.core import Component, Loop
 from nexus_uav._src.core.clock import Clock
@@ -25,6 +24,7 @@ from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.interfaces import Stage
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.recording import Recorder
+from tests.conftest import sim_from_loop
 from tests.core.test_fault_injection import _FakeEsc, _FakeGps, _NoopController, _StubPhysics
 from tests.core.test_link_fault_injection import _UdpEchoPeer
 
@@ -427,7 +427,7 @@ def test_real_sim_signal_and_link_fault_injection_and_stop(warp_cpu, monkeypatch
                 voltage=float(sim_ref[0].read("vehicle/commands/esc/voltage")),
             )
 
-    sim = nx.Sim._from_loop(
+    sim = sim_from_loop(
         Loop(
             clock=Clock(0.01, rtf=10.0),
             physics=_StubPhysics(),
@@ -590,7 +590,7 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
         def alive(self):
             return True
 
-    sim1 = nx.Sim._from_loop(
+    sim1 = sim_from_loop(
         Loop(
             clock=Clock(0.01),
             physics=_StubPhysics(),
@@ -667,7 +667,7 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
 
     ready.clear()
     release_tick4 = threading.Event()
-    sim2 = nx.Sim._from_loop(
+    sim2 = sim_from_loop(
         Loop(
             clock=Clock(0.01),
             physics=_StubPhysics(),
@@ -710,7 +710,7 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
     for attach_after, wait_attr in ((10**9, "polled"), (1, "prerolled")):
         ready.clear()
         ctrl = _WaitingController(attach_after=attach_after, answer_after=10**9)
-        sim_wait = nx.Sim._from_loop(
+        sim_wait = sim_from_loop(
             Loop(
                 clock=Clock(0.01),
                 physics=_StubPhysics(),
@@ -760,7 +760,7 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
             t2_release.wait(timeout=5.0)
 
     ready.clear()
-    sim_term = nx.Sim._from_loop(
+    sim_term = sim_from_loop(
         Loop(
             clock=Clock(0.01),
             physics=_StubPhysics(),
@@ -814,7 +814,7 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
 
     # Single-step run (max_steps=1) finishes without entering running or draining.
     ready.clear()
-    sim_one = nx.Sim._from_loop(
+    sim_one = sim_from_loop(
         Loop(
             clock=Clock(0.01),
             physics=_StubPhysics(),
@@ -854,7 +854,7 @@ def test_teardown_stopping_preroll_steps_and_stop_during_attach_or_preroll(warp_
             return True
 
     ready.clear()
-    sim_pre = nx.Sim._from_loop(
+    sim_pre = sim_from_loop(
         Loop(
             clock=Clock(0.01),
             physics=_StubPhysics(),

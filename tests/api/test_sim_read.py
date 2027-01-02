@@ -22,11 +22,11 @@ NOTE = {"mode": "hover"}  # the object the stand-in writes to its host signal
 
 
 class _Named(sv.Controller):
-    """The stand-in controller on the scope `Controller`: it writes `COMMAND` to its controls and `NOTE` to the
-    host signal `note`, so its signals sit at `vehicle/controllers/controller/<signal>`.
+    """The stand-in controller named ``controller``: it writes ``COMMAND`` to its controls and ``NOTE`` to the
+    host signal ``note``, so its signals sit at ``vehicle/controllers/controller/<signal>``.
     """
 
-    name = "stand_in"
+    name = "controller"
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -41,9 +41,14 @@ class _Named(sv.Controller):
 
 
 def _sim(tmp_path, *, fall_from=(0.0, 0.0, 5.0)):
-    """A `Sim` of the fixture vehicle in free fall from `fall_from`, flown by the named stand-in."""
-    loop = sv.build(sv.vehicle(tmp_path), components=sv.components(NexusPx4API_1=_Named), fall_from=fall_from)
-    return nx.Sim._from_loop(loop)
+    """A ``Sim`` of the fixture vehicle in free fall from ``fall_from``, flown by the named stand-in."""
+    return nx.Sim(
+        sv.vehicle(tmp_path),
+        scene=sv.SCENE,
+        device="cpu",
+        spawn=fall_from,
+        components=[_Named()],
+    )
 
 
 def test_a_struct_signal_reads_as_one_instance_of_its_type(tmp_path):

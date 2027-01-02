@@ -208,18 +208,51 @@ def test_a_barometer_prim_with_a_non_zero_translation_fails_the_build_and_names_
     assert f"{sv.BODY}/Baro0" in str(err.value)
 
 
-def test_a_sensor_schema_on_a_prim_whose_parent_is_not_a_rigid_body_fails_the_build_and_names_the_prim(tmp_path):
-    """A sensor schema on a prim whose parent isn't a rigid body fails the build and names the prim.
-
-    Given the fixture with the Global Positioning System (GPS) Xform under a plain Xform, itself under the base body, when built,
-    then the build fails naming the GPS prim's path.
+def test_a_sensor_schema_on_a_prim_outside_any_rigid_body_fails_the_build_and_names_the_prim(tmp_path):
+    """A sensor schema with no rigid-body ancestor fails the build and names the prim, while an intervening
+    rigid mount Xform under a rigid body builds cleanly (and rejects non-rigid scale on the intervening Xform).
     """
+    # Intervening plain Xform under the rigid body (such as a mounted payload bracket) succeeds.
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
     bracket = 'def Xform "Bracket"\n{\n' + sv.prim("Gps", "NexusGpsAPI") + "}\n"
+    loop = sv.build(sv.vehicle(ok_dir, bracket))
+    loop.close()
 
+    # Scaling an intervening mount Xform breaks rigid attachment and fails naming the sensor prim.
+    scaled_dir = tmp_path / "scaled"
+    scaled_dir.mkdir()
+    scaled_bracket = (
+        'def Xform "ScaledBracket"\n{\n'
+        "    float3 xformOp:scale = (2, 2, 2)\n"
+        '    uniform token[] xformOpOrder = ["xformOp:scale"]\n' + sv.prim("Imu0", "NexusImuAPI") + "}\n"
+    )
+    with pytest.raises(ValueError) as scaled_err:
+        sv.build(sv.vehicle(scaled_dir, scaled_bracket)).close()
+    assert f"{sv.BODY}/ScaledBracket/Imu0" in str(scaled_err.value)
+
+    # A sensor prim outside any rigid body fails the build naming the prim.
+    orphan_dir = tmp_path / "orphan"
+    orphan_dir.mkdir()
+    orphan_veh = orphan_dir / "orphan_sensor.usda"
+    orphan_veh.write_text(
+        "#usda 1.0\n"
+        "(\n"
+        '    defaultPrim = "vehicle"\n'
+        "    metersPerUnit = 1\n"
+        '    upAxis = "Z"\n'
+        f"    subLayers = [@{sv.BASE.resolve()}@]\n"
+        ")\n\n"
+        'over "vehicle"\n'
+        "{\n"
+        '    def Xform "FloatingBracket"\n'
+        "    {\n" + sv.prim("Gps", "NexusGpsAPI") + "    }\n"
+        "}\n"
+    )
     with pytest.raises(ValueError) as err:
-        sv.build(sv.vehicle(tmp_path, bracket)).close()
+        sv.build(str(orphan_veh)).close()
 
-    assert f"{sv.BODY}/Bracket/Gps" in str(err.value)
+    assert "/vehicle/FloatingBracket/Gps" in str(err.value)
 
 
 def test_an_imu_prim_whose_transform_scales_fails_the_build_and_names_the_prim(tmp_path):
@@ -300,8 +333,8 @@ def test_the_ground_truth_px4_receives_is_the_base_bodys_whatever_the_imus_mount
         "NexusImuAPI",
         'float nexus:gyroNoise = 0.5\nfloat xformOp:rotateZ = 90\nuniform token[] xformOpOrder = ["xformOp:rotateZ"]',
     )
-    path = sv.vehicle(tmp_path, sv.prim("Gps0", "NexusGpsAPI"), mast=turned, px4=True)
-    loop = sv.build(path, components=Registry(), peers={"px4_sitl": Px4Fake})
+    path = sv.vehicle(tmp_path, sv.prim("Gps0", "NexusGpsAPI"), mast=turned)
+    loop = sv.build(path, components=Registry(), preset="sitl", peers=[Px4Fake()])
     fake = loop.peers[0]
 
     n = 0

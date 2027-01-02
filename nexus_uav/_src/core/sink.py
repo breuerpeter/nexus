@@ -1,24 +1,24 @@
-"""Recording sink contract and ``nexus.sinks`` entry-point discovery.
+"""Recording sink contract and ``nexus.plugins`` sink discovery.
 
 The loop depends only on :class:`RecordingSink`, never on Rerun or any concrete recording format.
 When a run turns off logging and supplies no custom sink, no recording backend imports. External
-packages register custom recording sinks through the ``nexus.sinks`` entry-point group, and scripts
-can register sinks in process via :func:`register_sink`.
+packages register custom recording sinks through :class:`~nexus_uav.NexusPlugin` in the
+``nexus.plugins`` entry-point group, and scripts can register sinks in process via
+:func:`register_sink`.
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Mapping, Sequence
-from functools import cache
-from importlib.metadata import EntryPoint, entry_points
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+from .plugins import Target, load_import_target, merged_sinks
 
 if TYPE_CHECKING:
     from .schema import Image, PointCloud
 
-SINK_ENTRY_POINT_GROUP = "nexus.sinks"
-SinkTarget = type | str | EntryPoint
+SinkTarget = Target
 
 _SINKS_LOCK = threading.Lock()
 _CUSTOM_SINKS: dict[str, type | str] = {}
@@ -82,24 +82,9 @@ def _check_target(target: type | str) -> None:
     raise TypeError(f"sink target must be a class or 'module:Class' string, got {type(target).__name__}")
 
 
-@cache
-def _entry_point_sinks() -> dict[str, EntryPoint]:
-    """Installed ``nexus.sinks`` entry points, read lazily on first lookup."""
-    table: dict[str, EntryPoint] = {}
-    for entry in entry_points(group=SINK_ENTRY_POINT_GROUP):
-        existing = table.get(entry.name)
-        if existing is not None and existing.value != entry.value:
-            raise ValueError(
-                f"duplicate {SINK_ENTRY_POINT_GROUP!r} entry point {entry.name!r}: "
-                f"{existing.value!r} and {entry.value!r}"
-            )
-        table[entry.name] = entry
-    return table
-
-
 def list_sinks() -> list[str]:
     """Return sorted names of installed and registered recording sinks without importing their backends."""
-    installed = _entry_point_sinks()
+    installed = merged_sinks()
     with _SINKS_LOCK:
         names = set(installed) | set(_CUSTOM_SINKS)
     return sorted(names)
@@ -123,7 +108,7 @@ def register_sink(name: str, target: type | str) -> None:
 
 
 def resolve_sink(name: str) -> type:
-    """Resolve and load recording sink ``name`` from :func:`register_sink` or ``nexus.sinks``.
+    """Resolve and load recording sink ``name`` from :func:`register_sink` or ``nexus.plugins``.
 
     Args:
         name: Registered sink name, such as ``"rerun"``.
@@ -141,16 +126,14 @@ def resolve_sink(name: str) -> type:
     with _SINKS_LOCK:
         target: SinkTarget | None = _CUSTOM_SINKS.get(clean)
     if target is None:
-        target = _entry_point_sinks().get(clean)
+        target = merged_sinks().get(clean)
     if target is None:
         known = ", ".join(list_sinks()) or "none"
         raise KeyError(f"unknown recording sink {name!r}; registered sinks: {known}")
-    if isinstance(target, str):
-        target = EntryPoint(name=clean, value=target, group=SINK_ENTRY_POINT_GROUP)
-    loaded = target.load() if isinstance(target, EntryPoint) else target
+    loaded = load_import_target(target) if isinstance(target, str) else target
     if not isinstance(loaded, type):
         raise TypeError(f"recording sink {clean!r} resolved to {loaded!r}, expected a class")
     return loaded
 
 
-__all__ = ["SINK_ENTRY_POINT_GROUP", "RecordingSink", "list_sinks", "register_sink", "resolve_sink"]
+__all__ = ["RecordingSink", "list_sinks", "register_sink", "resolve_sink"]

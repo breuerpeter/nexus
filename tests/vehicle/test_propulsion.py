@@ -739,7 +739,7 @@ def test_rotor_propulsion_rejects_multi_controller_rotors(tmp_path) -> None:
         path = tmp_path / f"{label}.usda"
         quad.author(path, channels=channels)
         stage = pxr.Usd.Stage.Open(str(path))
-        pxr.UsdGeom.Scope.Define(stage, left).GetPrim().AddAppliedSchema("NexusPx4API_1")
+        pxr.UsdGeom.Scope.Define(stage, left).GetPrim().AddAppliedSchema("StandInControllerAPI")
         pxr.UsdGeom.Scope.Define(stage, right).GetPrim().AddAppliedSchema("StandInControllerAPI")
         for i, ctrl_path in enumerate((left, left, right, right)):
             stage.GetPrimAtPath(f"{quad.ROOT}/rotor_{i}").CreateRelationship(
@@ -756,7 +756,7 @@ def test_rotor_propulsion_rejects_multi_controller_rotors(tmp_path) -> None:
     partial = tmp_path / "partial.usda"
     quad.author(partial, channels=(1, 0, 2, 3))
     stage = pxr.Usd.Stage.Open(str(partial))
-    pxr.UsdGeom.Scope.Define(stage, left).GetPrim().AddAppliedSchema("NexusPx4API_1")
+    pxr.UsdGeom.Scope.Define(stage, left).GetPrim().AddAppliedSchema("StandInControllerAPI")
     pxr.UsdGeom.Scope.Define(stage, right).GetPrim().AddAppliedSchema("StandInControllerAPI")
     stage.GetPrimAtPath(f"{quad.ROOT}/rotor_0").CreateRelationship("nexus:inputs:controls", custom=False).SetTargets(
         [left]
@@ -835,8 +835,8 @@ def test_rotor_speeds_and_rpm_max_respect_motor_current_limit_in_propulsion_and_
     pytest.importorskip("pxr")
     import math
 
-    from nexus_uav._src.api.sim import Sim
     from nexus_uav._src.vehicle.rotors import RPM_PER_RADS, STANDARD_AIR_DENSITY, loaded_speed, rotor_speeds
+    from tests.conftest import sim_from_loop
     from tests.vehicle import quad
 
     kv, resistance, current_limit = 900.0, 0.15, 30.0
@@ -954,7 +954,7 @@ def test_rotor_speeds_and_rpm_max_respect_motor_current_limit_in_propulsion_and_
     assert a_line * omega_mid_sim + b_line * omega_mid_sim * omega_mid_sim - c_line == pytest.approx(0.7, abs=2e-3)
 
     # Live Sim with per-rotor Esc/Motor/Propeller settles at the same current-limited equilibrium.
-    with Sim._from_loop(quad.build(comp_usd, 300, quad.Commands((1.0, 1.0, 1.0, 1.0)))) as sim:
+    with sim_from_loop(quad.build(comp_usd, 300, quad.Commands((1.0, 1.0, 1.0, 1.0)))) as sim:
         sim.run()
         sim_rpm = float(sim["vehicle/joints/rotor_0_joint"].history()[-1]["qd"][0]) * RPM_PER_RADS
         sim_curr = float(sim["vehicle/actuators/rotor_0/current"].history()[-1]["current"])

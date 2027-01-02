@@ -1,9 +1,11 @@
-"""Command-line entry point for the ``nexus`` tool: ``run`` and ``list``.
+"""Command-line entry point for the ``nexus`` tool: ``run``, ``list``, and ``gen-schema``.
 
 ``run`` builds a :class:`~nexus_uav._src.api.sim.Sim` from the shared ``sim_argparser`` flags and
 drives it to completion. A vehicle whose Universal Scene Description (USD) file declares RTX sensors
-renders them in the run's own process, through its render stage. ``list`` prints the vehicles and
-scenes from the merged catalog without starting a simulation or fetching assets.
+renders them in the run's own process, through its render stage. ``list`` prints the merged catalog's
+vehicles, layers, scenes, and presets without starting a simulation or fetching assets. ``gen-schema``
+renders and validates OpenUSD ``plugInfo.json`` and ``generatedSchema.usda`` files from typed Python
+:class:`~nexus_uav.sdk.Schema` classes.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from nexus_uav._src.api.args import (
 )  # import-light: parses before the run builds
 
 if TYPE_CHECKING:
-    from nexus_uav._src.config.catalog import Catalog, VehicleVariant
+    from nexus_uav._src.config.catalog import Catalog, LayerSpec, PresetSpec, VehicleVariant
     from nexus_uav._src.config.models import AssetRef
 
 
@@ -117,56 +119,166 @@ def _format_vehicle(entry: VehicleVariant) -> str:
         return f"usd: {_asset_label(entry.usd)}"
     parts = [f"base: {entry.base}"]
     if entry.layers:
-        parts.append(f"layers: {', '.join(_asset_label(layer) for layer in entry.layers)}")
+        labels = [layer if isinstance(layer, str) else _asset_label(layer) for layer in entry.layers]
+        parts.append(f"layers: {', '.join(labels)}")
     return "  ".join(parts)
 
 
-def format_catalog(catalog: Catalog) -> str:
-    """Format a catalog's vehicles and scenes as aligned text for ``nexus list``."""
-    lines = ["Vehicles:"]
-    if catalog.vehicles:
-        vehicle_names = sorted(catalog.vehicles)
-        width = max(len(name) for name in vehicle_names)
-        for name in vehicle_names:
-            lines.append(f"  {name:<{width}}  {_format_vehicle(catalog.vehicles[name])}")
-    else:
-        lines.append("  (none)")
+def _format_layer(entry: LayerSpec) -> str:
+    """Format one named layer entry: its USD file plus optional mount prim target."""
+    parts = [f"usd: {_asset_label(entry.usd)}"]
+    if entry.mount is not None:
+        parts.append(f"mount: {entry.mount}")
+    return "  ".join(parts)
 
-    lines.append("")
-    lines.append("Scenes:")
-    if catalog.scenes:
-        scene_names = sorted(catalog.scenes)
-        width = max(len(name) for name in scene_names)
-        for name in scene_names:
-            lines.append(f"  {name:<{width}}  usd: {_asset_label(catalog.scenes[name].usd)}")
-    else:
+
+def _format_kwargs(kwargs: dict) -> str:
+    from nexus_uav._src.config.receipt import is_sensitive_key, redact_sensitive_value
+
+    parts: list[str] = []
+    for k, v in sorted(kwargs.items()):
+        if is_sensitive_key(str(k)):
+            parts.append(f"{k}=<redacted>")
+        else:
+            parts.append(f"{k}={redact_sensitive_value(v)!r}")
+    return ", ".join(parts)
+
+
+def _format_preset_peer(name: str, val: object) -> str:
+    """Format one peer entry inside ``nexus list`` preset output, preserving off state, refs, and kwargs."""
+    if val is None:
+        return f"{name}=off"
+    if isinstance(val, str):
+        return f"{name}={val}"
+    ref = getattr(val, "ref", None)
+    kwargs = getattr(val, "kwargs", None) or {}
+    if ref is not None and kwargs:
+        return f"{name}={ref}({_format_kwargs(kwargs)})"
+    if ref is not None:
+        return f"{name}={ref}"
+    if kwargs:
+        return f"{name}({_format_kwargs(kwargs)})"
+    return name
+
+
+def _format_preset(entry: PresetSpec) -> str:
+    """Format one catalog preset entry: its controllers, peers, layers, runtime and output overrides, and description."""
+    parts: list[str] = []
+    if entry.controllers:
+        ctrls = [
+            f"{ctrl.name}({_format_kwargs(ctrl.kwargs)})" if ctrl.kwargs else ctrl.name for ctrl in entry.controllers
+        ]
+        parts.append(f"controllers: {', '.join(ctrls)}")
+    if entry.peers:
+        peers = [_format_preset_peer(name, val) for name, val in sorted(entry.peers.items())]
+        parts.append(f"peers: {', '.join(peers)}")
+    if entry.layers:
+        labels = [layer if isinstance(layer, str) else _asset_label(layer) for layer in entry.layers]
+        parts.append(f"layers: {', '.join(labels)}")
+    for field in ("device", "solver", "rtf", "max_steps", "seed", "dt", "clean", "exchange_timeout"):
+        if field in entry.runtime.model_fields_set:
+            parts.append(f"{field}: {getattr(entry.runtime, field)}")
+    for field in ("log", "view", "debug"):
+        if field in entry.output.model_fields_set:
+            val = getattr(entry.output, field)
+            parts.append(field if val is True else f"{field}=false")
+    if entry.description:
+        parts.append(entry.description)
+    return "  ".join(parts) or "(empty)"
+
+
+def _format_section(
+    title: str,
+    kind: str,
+    items: dict,
+    formatter,
+    origins: dict[tuple[str, str], str],
+) -> list[str]:
+    """Render one aligned section of ``nexus list`` output with optional ``[origin]`` tags."""
+    lines = [f"{title}:"]
+    if not items:
         lines.append("  (none)")
-    return "\n".join(lines)
+        return lines
+    names = sorted(items)
+    width = max(len(name) for name in names)
+    for name in names:
+        detail = formatter(items[name])
+        origin = origins.get((kind, name))
+        suffix = f"  [{origin}]" if origin else ""
+        lines.append(f"  {name:<{width}}  {detail}{suffix}")
+    return lines
+
+
+def format_catalog(catalog: Catalog) -> str:
+    """Format a catalog's vehicles, layers, scenes, and presets as aligned text for ``nexus list``."""
+    origins = catalog.origins
+    sections = [
+        _format_section("Vehicles", "vehicle", catalog.vehicles, _format_vehicle, origins),
+        _format_section("Layers", "layer", catalog.layers, _format_layer, origins),
+        _format_section("Scenes", "scene", catalog.scenes, lambda s: f"usd: {_asset_label(s.usd)}", origins),
+        _format_section("Presets", "preset", catalog.presets, _format_preset, origins),
+    ]
+    return "\n\n".join("\n".join(section) for section in sections)
 
 
 def _list(args: argparse.Namespace) -> None:
-    """Load the merged catalog without fetching assets and print its vehicles and scenes."""
+    """Load the merged catalog without fetching assets and print its vehicles, layers, scenes, and presets."""
     import yaml
     from pydantic import ValidationError
 
     from nexus_uav._src.config.catalog import CatalogError, load_catalog
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.usd.snapshot import UsdAssetResolutionError
 
     try:
-        catalog = load_catalog(args.catalog, load_credentials=False)
-    except (CatalogError, OSError, UnicodeDecodeError, ValidationError, yaml.YAMLError) as exc:
+        catalog = load_catalog(args.catalog)
+    except (
+        AttributeError,
+        CatalogError,
+        ImportError,
+        OSError,
+        RunError,
+        TypeError,
+        UnicodeDecodeError,
+        UsdAssetResolutionError,
+        ValidationError,
+        ValueError,
+        yaml.YAMLError,
+    ) as exc:
         raise SystemExit(f"nexus: {exc}") from None
     print(format_catalog(catalog))
 
 
+def _gen_schema(args: argparse.Namespace) -> None:
+    """Generate or verify ``plugInfo.json`` and ``generatedSchema.usda`` from typed Python schemas."""
+    from nexus_uav._src.usd.schema_gen import generate_schema_files
+
+    source = args.source or "nexus_uav._src.usd.schemas"
+    try:
+        plug_path, usda_path = generate_schema_files(
+            source,
+            output_dir=args.output,
+            plugin_name=args.plugin_name,
+            check=args.check,
+            validate=not args.no_validate,
+        )
+    except (ImportError, OSError, SyntaxError, TypeError, ValueError) as exc:
+        raise SystemExit(f"nexus: {exc}") from None
+    verb = "Verified" if args.check else "Wrote"
+    print(f"{verb} {plug_path} and {usda_path}")
+
+
 def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
-    """Build the top-level ``nexus`` parser with its ``run`` and ``list`` subcommands."""
-    parser = argparse.ArgumentParser(
+    """Build the top-level ``nexus`` parser with its ``run``, ``list``, and ``gen-schema`` subcommands."""
+    from nexus_uav._src.api.args import _TrackingArgumentParser
+
+    parser = _TrackingArgumentParser(
         prog="nexus",
-        description="Fly vehicles and inspect the catalog.",
+        description="Fly vehicles, inspect the catalog, and generate OpenUSD schema plugins.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.allow_abbrev = False
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{run,list}")
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="{run,list,gen-schema}")
 
     run_parser = subparsers.add_parser(
         "run",
@@ -186,12 +298,49 @@ def _build_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
 
     list_parser = subparsers.add_parser(
         "list",
-        help="print the catalog's vehicles and scenes",
-        description="Print the vehicles and scenes in the catalog.",
+        help="print the catalog's vehicles, layers, scenes, and presets",
+        description="Print the vehicles, layers, scenes, and presets in the catalog.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     list_parser.allow_abbrev = False
     add_catalog_arg(list_parser)
+
+    gen_parser = subparsers.add_parser(
+        "gen-schema",
+        help="generate and validate OpenUSD plugInfo.json and generatedSchema.usda from Python schemas",
+        description="Generate deterministic OpenUSD codeless schema plugin files from typed Python Schema classes.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    gen_parser.allow_abbrev = False
+    gen_parser.add_argument(
+        "source",
+        nargs="?",
+        default=None,
+        help="Python module path (or .py file) defining Schema subclasses; defaults to core nexus schemas",
+    )
+    gen_parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="DIR",
+        help="output directory for plugInfo.json and generatedSchema.usda (defaults to the source module's directory)",
+    )
+    gen_parser.add_argument(
+        "--plugin-name",
+        default=None,
+        metavar="NAME",
+        help="OpenUSD plugin Name in plugInfo.json (defaults to module PLUGIN_NAME or output directory name)",
+    )
+    gen_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify existing files match generated output byte-for-byte without modifying them",
+    )
+    gen_parser.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="skip OpenUSD Plug.Registry and Usd.SchemaRegistry subprocess validation",
+    )
     return parser, run_parser
 
 
@@ -211,6 +360,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "list":
         _list(args)
         return
+    if args.command == "gen-schema":
+        _gen_schema(args)
+        return
 
     if args.log and args.view:  # serve or file, never both: a live server and a complete .rrd can't coexist in-process
         run_parser.error("--log (write .rrd) and --view (serve viewer) are mutually exclusive, pick one")
@@ -221,11 +373,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ValueError as exc:
         run_parser.error(str(exc))
 
+    import yaml
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import CatalogError
     from nexus_uav._src.core.errors import MissingExtraError, RunError
+    from nexus_uav._src.usd.snapshot import UsdAssetResolutionError
 
     try:
         _run(args)
-    except (RunError, MissingExtraError) as exc:  # missing optional extra or lost peer: say why, no traceback
+    except (
+        RunError,
+        MissingExtraError,
+        CatalogError,
+        UsdAssetResolutionError,
+        yaml.YAMLError,
+        ValidationError,
+    ) as exc:
         raise SystemExit(f"nexus: {exc}") from None
 
 

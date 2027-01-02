@@ -239,6 +239,8 @@ def test_run_options_ports_env_platform_command_mounts_relative_dir_and_collisio
         ({"image": "ubuntu:24.04", "env": ["NO_EQUALS"]}, "KEY=VALUE"),
         ({"image": "ubuntu:24.04", "env": ["1BAD=val"]}, "KEY=VALUE"),
         ({"image": "ubuntu:24.04", "env": ["GOOD=bad\x00val"]}, "NUL"),
+        ({"image": "ubuntu:24.04", "mount_run_dir": "false"}, "mount_run_dir"),
+        ({"image": "ubuntu:24.04", "mount_run_dir": 1}, "mount_run_dir"),
     ],
 )
 def test_app_container_rejects_invalid_config(tmp_path: Path, kwargs: dict[str, Any], match: str) -> None:
@@ -263,6 +265,8 @@ def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: P
 
     # Dynamic component (static_ports omitted / False) whose ports() requires connect() to have run first.
     class _DynamicSensor(Component):
+        role = "sensor"
+
         def __init__(self, **_kw: Any) -> None:
             super().__init__()
             self._connected_port: int | None = None
@@ -288,13 +292,16 @@ def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: P
         name, clock, static_ports, check_pin = "xrce_agent", "on_request", False, staticmethod(lambda p: p)
         from_usd = classmethod(lambda cls, ctx, attrs: cls(instance=ctx.run_instance))
 
-        def __init__(self, *, instance: int) -> None:
+        def __init__(self, *, instance: int = 0) -> None:
             self.instance, self._up = instance, False
             self._tcp_sock: socket.socket | None = None
             self._stop = threading.Event()
             self._thread: threading.Thread | None = None
             self.raw_tcp_port = 0
             self.raw_push_port = 0
+
+        def bind_run(self, ctx) -> None:
+            self.instance = ctx.run_instance
 
         def reserved_ports(self) -> dict[str, dict[str, Any]]:
             return {"xrce": {"protocol": "udp", "host": "0.0.0.0", "port": 8888 + self.instance}}
@@ -386,16 +393,16 @@ def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: P
         def alive(self) -> bool:
             return getattr(self, "_up", False)
 
-    # Author AppContainer before XrceAgent to verify discovery works in any USD prim order.
-    roots = sv.prim(
-        "AppContainer", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope"
-    ) + sv.prim("XrceAgent", "NexusXrceAgentAPI", kind="Scope")
-    vehicle = sv.vehicle(tmp_path, body=sv.prim("S", "StandInSensorAPI"), root=roots)
-    reg = sv.components(
-        StandInSensorAPI=_DynamicSensor, NexusXrceAgentAPI=_LivePass1Peer, NexusAppContainerAPI=_SpyAppPeer
-    )
-
-    with nx.Sim(vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg, run_dir=tmp_path / "run_ok") as sim:
+    # Pass AppContainer before XrceAgent to verify discovery works in any peer list order.
+    vehicle = sv.vehicle(tmp_path)
+    with nx.Sim(
+        vehicle=vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[sv.Controller(), _DynamicSensor()],
+        peers=[_SpyAppPeer(image="ubuntu:24.04"), _LivePass1Peer()],
+        run_dir=tmp_path / "run_ok",
+    ) as sim:
         pass1_peer = next(p for p in sim._orch.peers if isinstance(p, _LivePass1Peer))
         sim.start()
         assert events == ["pass1:start", "sensor:connect", "pass2:set_peer_ports", "pass2:start"]
@@ -456,12 +463,14 @@ def test_two_pass_live_proxy_delivery_dynamic_component_and_rollback(tmp_path: P
             )
             super().start()
 
-    reg_fail = sv.components(
-        StandInSensorAPI=_DynamicSensor, NexusXrceAgentAPI=_LivePass1Peer, NexusAppContainerAPI=_FailingPass2
-    )
     with pytest.raises(nx.RunError, match="boom on pass2"):
         with nx.Sim(
-            vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg_fail, run_dir=tmp_path / "run_fail"
+            vehicle=vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[sv.Controller(), _DynamicSensor()],
+            peers=[_FailingPass2(image="ubuntu:24.04"), _LivePass1Peer()],
+            run_dir=tmp_path / "run_fail",
         ) as sim:
             p1 = next(p for p in sim._orch.peers if isinstance(p, _LivePass1Peer))
             failed_push_ports.append(p1.raw_push_port)
@@ -542,12 +551,16 @@ def test_pass2_waiting_controller_wired_inputs_own_proxy_and_ipv6_push(tmp_path:
         unique_per_run = False
 
         def __init__(self, **kw: Any) -> None:
-            super().__init__(image="ubuntu:24.04", **kw)
+            kw.setdefault("image", "ubuntu:24.04")
+            super().__init__(**kw)
             self._api_srv: socket.socket | None = None
             self._stop = threading.Event()
             self._thread: threading.Thread | None = None
             self.raw_api_port = 0
             self._up = False
+
+        def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"imu": ("Imu",)}
 
         def ports(self) -> dict[str, dict[str, Any]]:
             return (
@@ -613,9 +626,15 @@ def test_pass2_waiting_controller_wired_inputs_own_proxy_and_ipv6_push(tmp_path:
             return self._up
 
     imu_prim = sv.prim("Imu", "NexusImuAPI")
-    vehicle = sv.vehicle(tmp_path, body=imu_prim, root=sv.companion(inputs={"imu": f"{sv.BODY}/Imu"}))
-    reg = nx.Registry({"NexusPx4API_1": _WaitingCtrl, "StandInPeerAPI": _WiredPass2Peer})
-    with nx.Sim(vehicle=vehicle, scene=sv.SCENE, device="cpu", registry=reg, run_dir=tmp_path / "run_wired") as sim:
+    vehicle = sv.vehicle(tmp_path, body=imu_prim)
+    with nx.Sim(
+        vehicle=vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_WaitingCtrl()],
+        peers=[_WiredPass2Peer()],
+        run_dir=tmp_path / "run_wired",
+    ) as sim:
         sim.start()
         sim.step()
         # 1. Start strictly preceded every wired take().
@@ -648,43 +667,31 @@ def test_app_container_clock_duplicates_pin_overrides_and_fake_in_sim(tmp_path: 
 
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
     monkeypatch.delenv("NEXUS_APP_CONTAINER_REF", raising=False)
-    veh = sv.vehicle(
-        tmp_path, root=sv.prim("App", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope")
-    )
-    empty_dir, dup_dir = tmp_path / "empty_veh", tmp_path / "dup_veh"
-    empty_dir.mkdir()
-    dup_dir.mkdir()
-    empty_veh = sv.vehicle(empty_dir, root=sv.prim("App", "NexusAppContainerAPI", kind="Scope"))
-    dup_veh = sv.vehicle(
-        dup_dir,
-        root=(
-            sv.prim("AppA", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope")
-            + sv.prim("AppB", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope")
-        ),
-    )
+    veh = sv.vehicle(tmp_path)
 
     # clock = "free" rejects rtf != 1; missing image fails; duplicate app declarations fail before any peer starts.
     with pytest.raises(nx.RunError, match="--rtf 1"):
         launch_mod.build_from_launch(
             nx.LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu"}}),
-            components=sv.components(),
+            extra_components=[sv.Controller()],
+            peer_instances=[AppContainerPeer(image="ubuntu:24.04")],
             run_dir=tmp_path / "run_rtf",
         )
     with pytest.raises(ValueError, match="image"):
         launch_mod.build_from_launch(
-            nx.LaunchConfig.from_dict(
-                {"vehicle": empty_veh, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": 1.0}}
-            ),
-            components=sv.components(),
+            nx.LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": 1.0}}),
+            extra_components=[sv.Controller()],
+            peer_instances=[AppContainerPeer()],
             run_dir=tmp_path / "run_empty",
         )
     for cls, rtf in ((AppContainerPeer, 1.0), (AppContainerFake, 0.0)):
-        with pytest.raises(ValueError, match=r"duplicate 'app_container'.*AppA"):
+        with pytest.raises(ValueError, match=r"duplicate 'app_container'"):
             launch_mod.build_from_launch(
                 nx.LaunchConfig.from_dict(
-                    {"vehicle": dup_veh, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": rtf}}
+                    {"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu", "rtf": rtf}}
                 ),
-                components=sv.components(NexusAppContainerAPI=cls),
+                extra_components=[sv.Controller()],
+                peer_instances=[cls(image="ubuntu:24.04"), cls(image="ubuntu:24.04")],
                 run_dir=tmp_path / f"run_dup_{cls.__name__}",
             )
 
@@ -695,13 +702,14 @@ def test_app_container_clock_duplicates_pin_overrides_and_fake_in_sim(tmp_path: 
             super().__init__(**kw)
             fakes.append(self)
 
-    # Env var, pin file, and peers={} each override USD nexus:image.
+    # Env var, pin file, and peers={} each override AppContainer image cleanly.
     monkeypatch.setenv("NEXUS_APP_CONTAINER_REF", "ghcr.io/example/env:v3")
     with nx.Sim(
-        vehicle=empty_veh,
+        vehicle=veh,
         scene=sv.SCENE,
         device="cpu",
-        registry=sv.components(NexusAppContainerAPI=_SpyFake),
+        components=[sv.Controller()],
+        peers=[_SpyFake()],
         run_dir=tmp_path / "r1",
     ) as sim:
         sim.start()
@@ -710,14 +718,16 @@ def test_app_container_clock_duplicates_pin_overrides_and_fake_in_sim(tmp_path: 
 
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "nexus.catalog.yaml").write_text("vehicles: {}\nscenes: {}\n")
-    (proj / "nexus.app_container.ref").write_text("ghcr.io/example/file:v4\n")
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles: {}\nscenes: {}\npins:\n  app_container: ghcr.io/example/file:v4\n"
+    )
     monkeypatch.chdir(proj)
     with nx.Sim(
-        vehicle=empty_veh,
+        vehicle=veh,
         scene=sv.SCENE,
         device="cpu",
-        registry=sv.components(NexusAppContainerAPI=_SpyFake),
+        components=[sv.Controller()],
+        peers=[_SpyFake()],
         run_dir=tmp_path / "r2",
     ) as sim:
         sim.start()
@@ -727,8 +737,9 @@ def test_app_container_clock_duplicates_pin_overrides_and_fake_in_sim(tmp_path: 
         vehicle=veh,
         scene=sv.SCENE,
         device="cpu",
+        components=[sv.Controller()],
         peers={"app_container": "ghcr.io/example/override:v9"},
-        registry=sv.components(NexusAppContainerAPI=_SpyFake),
+        registry=nx.Registry({"app_container": _SpyFake}),
         run_dir=tmp_path / "r3",
     ) as sim:
         sim.step()
@@ -756,7 +767,7 @@ def test_app_container_imports_cleanly_without_docker() -> None:
 
 def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path, monkeypatch) -> None:
     """USD-authored relative ``Dockerfile`` paths anchor to the authoring file and fall back to cwd if anonymous."""
-    from pxr import Sdf, Usd
+    from pxr import Usd
 
     from nexus_uav._src.core.context import BuildContext
     from nexus_uav._src.peers.app_container import AppContainerPeer
@@ -765,29 +776,24 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
     for d in (bdir / "b_app", odir / "o_app", cdir / "c_app"):
         d.mkdir(parents=True)
         (d / "Dockerfile").write_text("FROM scratch\n")
-    b_usd, o_usd, o_cmd = bdir / "v.usda", odir / "o.usda", odir / "c.usda"
-    b_usd.write_text('#usda 1.0\ndef Xform "Q" {\n  def Scope "A" {\n    string nexus:image = "./b_app"\n  }\n}\n')
-    sub = f"#usda 1.0\n(\n  subLayers = [@{b_usd.as_posix()}@]\n)\n"
-    o_usd.write_text(sub + 'over "Q" {\n  over "A" {\n    string nexus:image = "./o_app"\n  }\n}\n')
-    o_cmd.write_text(sub + 'over "Q" {\n  over "A" {\n    string[] nexus:command = ["run"]\n  }\n}\n')
+    b_usd, o_usd = bdir / "v.usda", odir / "o.usda"
+    b_usd.write_text('#usda 1.0\ndef Xform "Q" {}\n')
+    o_usd.write_text(f'#usda 1.0\n(\n  subLayers = [@{b_usd.as_posix()}@]\n)\nover "Q" {{}}\n')
     monkeypatch.chdir(cdir)
 
     def _from(stage: Any, image: str, veh: Path | None = None, pin: PeerPin | None = None) -> Path | None:
-        ctx = BuildContext(
-            stage=stage, prim_path="/Q/A", run_dir=tmp_path / "r", vehicle_file=veh and str(veh), pin=pin
-        )
+        ctx = BuildContext(stage=stage, run_dir=tmp_path / "r", vehicle_file=veh and str(veh), pin=pin)
         return AppContainerPeer.from_usd(ctx, {"image": image})._image_dir
 
     for path, img, exp in (
         (b_usd, "./b_app", bdir / "b_app"),
         (o_usd, "./o_app", odir / "o_app"),
-        (o_cmd, "./b_app", bdir / "b_app"),
     ):
         assert _from(Usd.Stage.Open(str(path)), img, path) == exp.resolve()
     with pytest.raises(ValueError, match=r"resolved to .*base/c_app.*does not exist"):
         _from(Usd.Stage.Open(str(b_usd)), "./c_app", b_usd)
     anon = Usd.Stage.CreateInMemory()
-    anon.DefinePrim("/Q/A", "Scope").CreateAttribute("nexus:image", Sdf.ValueTypeNames.String).Set("./c_app")
+    anon.DefinePrim("/Q", "Xform")
     assert _from(anon, "./c_app") == (cdir / "c_app").resolve()
     assert (
         _from(Usd.Stage.Open(str(b_usd)), "./b_app", b_usd, PeerPin(ref="./c_app", source="launch"))
@@ -805,9 +811,7 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
     monkeypatch.delenv("NEXUS_APP_CONTAINER_REF", raising=False)
     cat_src = tmp_path / "cat_src"
     cat_src.mkdir()
-    cat_veh = sv.vehicle(
-        cat_src, root=sv.prim("App", "NexusAppContainerAPI", 'string nexus:image = "./c_app"', kind="Scope")
-    )
+    cat_veh = sv.vehicle(cat_src)
     sha = hashlib.sha256(Path(cat_veh).read_bytes()).hexdigest()
     cat_file = tmp_path / "nexus.catalog.yaml"
     cat_file.write_text(
@@ -823,7 +827,8 @@ def test_usd_relative_dockerfile_anchoring_and_anonymous_fallback(tmp_path: Path
             }
         ),
         cache_dir=tmp_path / "cache",
-        components=sv.components(),
+        extra_components=[sv.Controller()],
+        peer_instances=[AppContainerPeer(image="./c_app")],
         run_dir=tmp_path / "r_cat",
     )
     try:
@@ -1100,17 +1105,253 @@ def test_build_preflight_rejects_deferred_warmup_and_port_collisions_before_pass
         def ports(self):
             return PortMap({}, missing={"xrce": "off"})
 
-    roots = sv.prim("Xrce", "NexusXrceAgentAPI", kind="Scope") + sv.prim(
-        "App", "NexusAppContainerAPI", 'string nexus:image = "ubuntu:24.04"', kind="Scope"
-    )
-    veh = sv.vehicle(tmp_path, root=roots)
+    veh = sv.vehicle(tmp_path)
     launch = nx.LaunchConfig.from_dict({"vehicle": veh, "scene": sv.SCENE, "runtime": {"device": "cpu"}})
     for app_cls, match in (
         (_WarmApp, r"set_peer_ports.*warm_up"),
         (_CollideApp, "override component port 'gimbal'"),
         (_SuppressPeerApp, "suppress peer port 'xrce'"),
     ):
-        reg = sv.components(NexusPx4API_1=_StaticCtrl, NexusXrceAgentAPI=_SpyPass1, NexusAppContainerAPI=app_cls)
         with pytest.raises(ValueError, match=match):
-            launch_mod.build_from_launch(launch, components=reg, run_dir=tmp_path / app_cls.__name__)
+            launch_mod.build_from_launch(
+                launch,
+                extra_components=[_StaticCtrl()],
+                peer_instances=[_SpyPass1(), app_cls(image="ubuntu:24.04")],
+                run_dir=tmp_path / app_cls.__name__,
+            )
     assert pass1_starts == []
+
+
+def test_app_container_relative_dockerfile_preserved_across_local_and_cached_usdz_snapshots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``AppContainerPeer`` keeps local ``.usdz`` authoring dirs and falls back to cwd for cached ``.usdz`` archives."""
+    import zipfile
+
+    from nexus_uav._src.assets.resolver import StageLayer, sha256_file, stack_layers
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from nexus_uav._src.usd.reader import open_stage
+
+    def _write_usdz(dst: Path) -> None:
+        with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "veh.usda",
+                '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\ndef Xform "vehicle"\n{\n}\n',
+            )
+
+    # 1. Local .usdz beside ./app/Dockerfile resolves relative to /proj even from another cwd, standalone and stacked.
+    proj = tmp_path / "proj"
+    local_app = proj / "app"
+    local_app.mkdir(parents=True)
+    (local_app / "Dockerfile").write_text("FROM scratch\n")
+    local_usdz = proj / "veh.usdz"
+    _write_usdz(local_usdz)
+
+    ov = tmp_path / "ov.usda"
+    ov.write_text('#usda 1.0\nover "vehicle"\n{\n    custom int flag = 1\n}\n')
+    cache = tmp_path / "run_cache"
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    standalone_stage = open_stage(local_usdz, cache_dir=cache)
+    ctx_standalone = BuildContext(
+        stage=standalone_stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_local",
+        cache_dir=cache,
+        vehicle_file=str(local_usdz),
+    )
+    peer_standalone = AppContainerPeer.from_usd(ctx_standalone, {"image": "./app"})
+    assert peer_standalone._image_dir == local_app.resolve()
+
+    composed = stack_layers(
+        [StageLayer(path=ov, sha256=sha256_file(ov))],
+        local_usdz,
+        sha256_file(local_usdz),
+        cache_dir=cache,
+    )
+    stacked_stage = open_stage(composed, cache_dir=cache)
+    ctx_stacked = BuildContext(
+        stage=stacked_stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_stacked",
+        cache_dir=cache,
+        vehicle_file=str(composed),
+    )
+    peer_stacked = AppContainerPeer.from_usd(ctx_stacked, {"image": "./app"})
+    assert peer_stacked._image_dir == local_app.resolve()
+
+    # 2. Catalog-cached .usdz inside asset cache resolves ./c_app relative to cwd, never the asset cache folder.
+    asset_cache = tmp_path / "asset_cache"
+    cached_dir = asset_cache / ("a" * 64)
+    cached_dir.mkdir(parents=True)
+    cached_usdz = cached_dir / "veh.usdz"
+    _write_usdz(cached_usdz)
+
+    cwd_dir = tmp_path / "work_cwd"
+    cwd_app = cwd_dir / "c_app"
+    cwd_app.mkdir(parents=True)
+    (cwd_app / "Dockerfile").write_text("FROM scratch\n")
+    monkeypatch.chdir(cwd_dir)
+
+    cached_stage = open_stage(cached_usdz, cache_dir=asset_cache)
+    ctx_cached = BuildContext(
+        stage=cached_stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_cached",
+        cache_dir=asset_cache,
+        vehicle_file=str(cached_usdz),
+    )
+    peer_cached = AppContainerPeer.from_usd(ctx_cached, {"image": "./c_app"})
+    assert peer_cached._image_dir == cwd_app.resolve()
+
+
+def test_byte_identical_usdz_archives_in_different_dirs_preserve_distinct_authoring_dirs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Opening matching ``.usdz`` archives from separate folders in one shared cache keeps each folder's base dir."""
+    import zipfile
+
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from nexus_uav._src.usd.reader import open_stage
+
+    content = '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\ndef Xform "vehicle"\n{\n}\n'
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    (dir_a / "app").mkdir(parents=True)
+    (dir_b / "app").mkdir(parents=True)
+    (dir_a / "app" / "Dockerfile").write_text("FROM scratch\n")
+    (dir_b / "app" / "Dockerfile").write_text("FROM scratch\n")
+
+    usdz_a = dir_a / "vehicle.usdz"
+    usdz_b = dir_b / "vehicle.usdz"
+    with zipfile.ZipFile(usdz_a, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("veh.usda", content)
+    usdz_b.write_bytes(usdz_a.read_bytes())
+
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    shared_cache = tmp_path / "shared_cache"
+
+    stage_a = open_stage(usdz_a, cache_dir=shared_cache)
+    stage_b = open_stage(usdz_b, cache_dir=shared_cache)
+
+    peer_a = AppContainerPeer.from_usd(
+        BuildContext(
+            stage=stage_a,
+            prim_path="/vehicle/App",
+            run_instance=0,
+            run_dir=tmp_path / "run_a",
+            cache_dir=shared_cache,
+            vehicle_file=str(usdz_a),
+        ),
+        {"image": "./app"},
+    )
+    peer_b = AppContainerPeer.from_usd(
+        BuildContext(
+            stage=stage_b,
+            prim_path="/vehicle/App",
+            run_instance=0,
+            run_dir=tmp_path / "run_b",
+            cache_dir=shared_cache,
+            vehicle_file=str(usdz_b),
+        ),
+        {"image": "./app"},
+    )
+    assert peer_a._image_dir == (dir_a / "app").resolve()
+    assert peer_b._image_dir == (dir_b / "app").resolve()
+
+
+def test_preset_supplied_app_container_image_anchors_consistently_to_cwd_with_or_without_layers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Preset-supplied relative ``image`` paths anchor to the working folder with or without stacked layers."""
+    import nexus_uav._src.build.launch as L
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+    from tests.usd import sensor_vehicle as sv
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    work_cwd = tmp_path / "work"
+    (work_cwd / "app").mkdir(parents=True)
+    (work_cwd / "app" / "Dockerfile").write_text("FROM scratch\n")
+
+    vehicles_dir = tmp_path / "vehicles"
+    (vehicles_dir / "app").mkdir(parents=True)
+    (vehicles_dir / "app" / "Dockerfile").write_text("FROM scratch\n")
+    veh = sv.vehicle(vehicles_dir)
+    cal = tmp_path / "cal.usda"
+    cal.write_text('#usda 1.0\nover "vehicle"\n{\n    custom int cal = 1\n}\n')
+
+    seen_dirs: list[Path | None] = []
+
+    class _SpyAppContainer(AppContainerPeer):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            inst = super().from_usd(ctx, attrs)
+            seen_dirs.append(inst._image_dir)
+            return inst
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    (work_cwd / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  with_app:\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      app_container:\n"
+        '        kwargs: { image: "./app" }\n'
+    )
+    monkeypatch.chdir(work_cwd)
+    reg = sv.components(app_container=_SpyAppContainer)
+
+    # 1. Standalone unlayered local vehicle: preset image anchors to work_cwd/app, not vehicles_dir/app.
+    L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, preset="with_app", runtime={"device": "cpu"}),
+        components=reg,
+        extra_components=[sv.Controller()],
+        cache_dir=tmp_path / "cache",
+        run_dir=tmp_path / "run_plain",
+    ).close()
+    # 2. Same vehicle with an unrelated calibration layer: preset image still anchors to work_cwd/app.
+    L.build_from_launch(
+        LaunchConfig(vehicle=veh, scene=sv.SCENE, layers=[str(cal)], preset="with_app", runtime={"device": "cpu"}),
+        components=reg,
+        extra_components=[sv.Controller()],
+        cache_dir=tmp_path / "cache",
+        run_dir=tmp_path / "run_layered",
+    ).close()
+
+    expected = (work_cwd / "app").resolve()
+    assert seen_dirs == [expected, expected]
+
+
+def test_app_container_parse_env_never_echoes_secret_values(tmp_path: Path) -> None:
+    """Invalid ``AppContainerPeer`` ``env`` values fail cleanly without echoing credential values."""
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+
+    cases = [
+        ([{"API_KEY": "privatevalue"}], "privatevalue"),
+        ({"API_KEY": "privatevalue"}, "privatevalue"),
+        (["secret_without_equals"], "secret_without_equals"),
+        (["1BAD=privatevalue"], "privatevalue"),
+        (["GOOD=private\x00value"], "private"),
+        (b"API_KEY=privatevalue", "privatevalue"),
+    ]
+    for bad_env, forbidden in cases:
+        with pytest.raises(ValueError) as exc_info:
+            AppContainerPeer(image="ubuntu:24.04", env=bad_env, instance=0, log_dir=tmp_path / "run")  # type: ignore[arg-type]
+        assert forbidden not in str(exc_info.value)

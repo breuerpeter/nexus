@@ -22,12 +22,14 @@ Down (FRD) convention: thrust points along −body-z.
 
 from __future__ import annotations
 
+from typing import Any, ClassVar
+
 import numpy as np
 import warp as wp
 import warp.optim
 from newton.geometry import sdf_capsule  # warp-callable Signed Distance Field (SDF) for the collision-cost kernel
 
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.schema import PoseTwist
 from nexus_uav._src.core.signals import Signal
 from nexus_uav.examples._lib import build_rotor_mixer_from_layout, motor_alpha, rigid_body_wrench_world
@@ -238,16 +240,18 @@ class SamplingMPCController(Component):
     captured forward/backward replayed for the optimisation steps, sampling done outside the graph.
     """
 
+    role: ClassVar[Role] = "controller"
+
     def __init__(
         self,
         *,
-        batch_model,
-        mass,
-        rotor_offsets,
-        turning_dirs,
-        rotors,  # the rotors the vehicle declares, in the layout's order, each with its own values
+        batch_model=None,
+        mass=None,
+        rotor_offsets=None,
+        turning_dirs=None,
+        rotors=None,  # the rotors the vehicle declares, in the layout's order, each with its own values
         goal_w=(0.0, 0.0, 1.0),  # initial target; the guidance advances it, through the setpoint
-        dt,
+        dt=None,
         num_rollouts=16,
         control_points=5,  # trajectory knots; interpolated over the horizon: low-dim → effective sampling
         point_step=16,  # rollout steps between knots → horizon = control_points * point_step, 80 steps ≈ 0.8 s:
@@ -258,23 +262,110 @@ class SamplingMPCController(Component):
         lr=0.03,
         noise_scale=0.10,
         collision_margin=0.6,
-        motor_tau,  # required: the rotors' speed time constant [s], from the vehicle's motors, motor_time_constant
-        rotor_inertia,  # required: the rotors' spin inertia [kg·m²], from the vehicle's rotors, rotor_spin_inertia
+        motor_tau=None,  # the rotors' speed time constant [s], from the vehicle's motors, motor_time_constant
+        rotor_inertia=None,  # the rotors' spin inertia [kg·m²], from the vehicle's rotors, rotor_spin_inertia
+        pre_spin_hover: bool = True,
     ):
-        import newton.solvers
-
         self.num_rollouts = int(num_rollouts)
-        self.n_points = int(control_points) + 1  # +1 knot for the final interpolation segment
+        self._control_points = int(control_points)
+        self.n_points = self._control_points + 1  # +1 knot for the final interpolation segment
         self.point_step = int(point_step)
-        self.horizon = int(control_points) * self.point_step
-        self.control_dim = len(turning_dirs)
-        self.n_rotors = len(turning_dirs)
-        self.dt = float(dt)
+        self.horizon = self._control_points * self.point_step
         self.plan_dt = float(plan_dt)
         self.optim_steps = int(optim_steps)
         self.replan_every = int(replan_every)
         self.noise_scale = float(noise_scale)
         self.collision_margin = float(collision_margin)
+        self.lr = float(lr)
+        self._goal_w = tuple(float(x) for x in goal_w)
+        self._pre_spin_hover = bool(pre_spin_hover)
+        structural = {
+            "batch_model": batch_model,
+            "mass": mass,
+            "rotor_offsets": rotor_offsets,
+            "turning_dirs": turning_dirs,
+            "rotors": rotors,
+            "dt": dt,
+        }
+        provided = [k for k, v in structural.items() if v is not None]
+        if provided and len(provided) != len(structural):
+            raise ValueError(
+                f"SamplingMPCController received partial explicit plant parameters ({', '.join(provided)}); "
+                f"supply all of ({', '.join(structural)}, motor_tau, rotor_inertia) or omit all structural "
+                "plant parameters to bind from USD"
+            )
+        if provided and (motor_tau is None or rotor_inertia is None):
+            raise ValueError(
+                "SamplingMPCController requires motor_tau and rotor_inertia when explicit plant parameters are supplied"
+            )
+        self._explicit_plant = bool(provided)
+        self._init_motor_tau = None if motor_tau is None else float(motor_tau)
+        self._init_rotor_inertia = None if rotor_inertia is None else float(rotor_inertia)
+        self._motor_tau: float | None = self._init_motor_tau
+        self._rotor_inertia: float | None = self._init_rotor_inertia
+        # The ACTIVE target: the setpoint, a persistent (1,) vec3 buffer the rollout reads. The guidance
+        # writes it in place without invalidating the captured CUDA graph, because the rollout reads its
+        # current contents. The guidance owns mission sequencing, advance on arrival, uniform with policy/pid.
+        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[self._goal_w])
+        # The vehicle's estimate, the base body's pose and twist an estimator writes: each plan starts there.
+        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        self.controls = None
+        self._cmd = None
+        self.model = None
+        self.solver = None
+        self.tape = None
+        self._graph = None
+        self._k = 0
+        self._step = 0
+        self._logger = None  # the loop hands over the Logger, None when off; gates the horizon viz
+
+        if self._explicit_plant:
+            self._init_planner(
+                batch_model=batch_model,
+                mass=mass,
+                rotor_offsets=rotor_offsets,
+                turning_dirs=turning_dirs,
+                rotors=rotors,
+                dt=dt,
+                motor_tau=motor_tau,
+                rotor_inertia=rotor_inertia,
+            )
+
+    def _reset_controls(self, n_rotors: int) -> None:
+        if self.controls is not None and self.controls.shape == (1, n_rotors):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, n_rotors))
+        self._cmd = np.zeros((1, n_rotors), dtype=np.float32)
+
+    def _init_planner(
+        self,
+        *,
+        batch_model,
+        mass,
+        rotor_offsets,
+        turning_dirs,
+        rotors,
+        dt,
+        motor_tau,
+        rotor_inertia,
+    ) -> None:
+        import newton.solvers
+
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
+        self.tape = None
+        self._graph = None
+        self._k = 0
+        self._step = 0
+        self._logger = None
+        self.control_dim = len(turning_dirs)
+        self.n_rotors = len(turning_dirs)
+        self.dt = float(dt)
         # The obstacles are simply the scene: its static capsule shapes, discovered from the model.
         # The scene USD authored them; nothing threads in anything scene-specific. The avoidance SDF
         # supports capsules; the cost ignores other static scene shapes.
@@ -283,15 +374,8 @@ class SamplingMPCController(Component):
         obs_indices = [i for i in range(len(sb)) if sb[i] == -1 and st[i] == int(newton.GeoType.CAPSULE)]
         self.obs_indices = wp.array(np.asarray(obs_indices, dtype=np.int32), dtype=int)
         self.num_obstacles = len(obs_indices)
-        # The ACTIVE target: the setpoint, a persistent (1,) vec3 buffer the rollout reads. The guidance
-        # writes it in place without invalidating the captured CUDA graph, because the rollout reads its
-        # current contents. The guidance owns mission sequencing, advance on arrival, uniform with policy/pid.
-        self.setpoint = Signal("setpoint", wp.vec3, shape=(1,), default=[goal_w])
         # The controls this controller writes: one command per rotor.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.n_rotors))
-        self._cmd = np.zeros((1, self.n_rotors), dtype=np.float32)
-        # The vehicle's estimate, the base body's pose and twist an estimator writes: each plan starts there.
-        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        self._reset_controls(self.n_rotors)
 
         self.model = batch_model
         self.solver = newton.solvers.SolverSemiImplicit(batch_model)
@@ -302,6 +386,8 @@ class SamplingMPCController(Component):
         self._offsets_wp = wp.array(mixer.rotor_offsets.astype(np.float32), dtype=wp.vec3)  # (nr,) base-frame offsets
         self._spins_wp = wp.array(np.asarray(mixer.spins, dtype=np.float32), dtype=float)  # (nr,) spin signs
         self.rotor_inertia = float(rotor_inertia)
+        self._motor_tau = float(motor_tau)
+        self._rotor_inertia = float(rotor_inertia)
         self.thrust_sign = -1.0  # FRD-authored USD: thrust along −body-z, rotors spawned up
         # Each rotor's hover speed and the command that holds it, its share of the weight through its own thrust
         # map and command line, in channel order.
@@ -338,15 +424,100 @@ class SamplingMPCController(Component):
             for _ in range(self.horizon + 1)
         ]
         self.costs = wp.zeros(self.num_rollouts, dtype=float, requires_grad=True)
-        self.lr = float(lr)
         self.opt = warp.optim.Adam([self.rollouts.flatten()], lr=self.lr)  # per-param normalised: stable over the
         # deep, long-horizon backprop where Stochastic Gradient Descent (SGD) explodes, and follows the weak
         # heading/attitude gradients
+
+    def bind(self, ctx) -> None:
+        """Build the collapsed single-body planning model and bind rotor dynamics from the build context."""
+        from nexus_uav._src.core import logger
+        from nexus_uav._src.physics import VehicleUsd
+        from nexus_uav._src.vehicle.rotors import hover_joint_velocities, single_controller_rotors
+        from nexus_uav.examples._lib.motor import motor_time_constant, rotor_spin_inertia
+        from nexus_uav.examples._lib.single_body import collapse_to_single_body
+
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
         self.tape = None
         self._graph = None
-
         self._k = 0
-        self._logger = None  # the loop hands over the Logger, None when off; gates the horizon viz
+        self._step = 0
+        self._logger = None
+
+        if ctx.model is None or ctx.stage is None:
+            if self._explicit_plant and self.model is not None:
+                self._reset_controls(self.n_rotors)
+                self.seed.zero_()
+                self.nominal.assign(np.tile(self.hover.astype(np.float32), (1, self.n_points, 1)))
+                self.opt = warp.optim.Adam([self.rollouts.flatten()], lr=self.lr)
+            return
+
+        declared_rotors = single_controller_rotors(ctx.stage, consumer="SamplingMPCController")
+        if self._pre_spin_hover and ctx.physics is not None:
+            ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
+
+        if self._explicit_plant:
+            self._reset_controls(self.n_rotors)
+            self.seed.zero_()
+            self.nominal.assign(np.tile(self.hover.astype(np.float32), (1, self.n_points, 1)))
+            self.opt = warp.optim.Adam([self.rollouts.flatten()], lr=self.lr)
+            return
+
+        if not ctx.scene_file:
+            raise ValueError("the sampling MPC needs a scene with obstacles (resolve with scene='slalom')")
+        vehicle_usd = VehicleUsd({"usd_path": str(ctx.vehicle_file)})
+        batch = collapse_to_single_body(
+            vehicle_usd,
+            count=self.num_rollouts,
+            requires_grad=True,
+            cfg={"scene_usd_path": str(ctx.scene_file), "scene_start": ctx.scene_start},
+        )
+        mass, offsets, dirs, rotors = batch.mass, batch.offsets, batch.dirs, batch.rotors
+        tau = self._init_motor_tau if self._init_motor_tau is not None else motor_time_constant(ctx.model, rotors)
+        inertia = (
+            self._init_rotor_inertia
+            if self._init_rotor_inertia is not None
+            else rotor_spin_inertia(ctx.model, [rotor.joint for rotor in rotors])
+        )
+        logger.info(
+            f"sampling-mpc-loop: mass={mass:.4f} kg, goal={self._goal_w}, num_rollouts={self.num_rollouts}, "
+            f"motor time constant {tau * 1000:.1f} ms"
+        )
+        self._init_planner(
+            batch_model=batch.model,
+            mass=mass,
+            rotor_offsets=offsets,
+            turning_dirs=dirs,
+            rotors=rotors,
+            dt=ctx.dt,
+            motor_tau=tau,
+            rotor_inertia=inertia,
+        )
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive sampling MPC settings for ``TestedConfig`` receipts."""
+        cfg: dict[str, Any] = {
+            "goal_w": [float(x) for x in self._goal_w],
+            "num_rollouts": int(self.num_rollouts),
+            "control_points": int(self._control_points),
+            "point_step": int(self.point_step),
+            "horizon": int(self.horizon),
+            "plan_dt": float(self.plan_dt),
+            "optim_steps": int(self.optim_steps),
+            "replan_every": int(self.replan_every),
+            "lr": float(self.lr),
+            "noise_scale": float(self.noise_scale),
+            "collision_margin": float(self.collision_margin),
+            "pre_spin_hover": bool(self._pre_spin_hover),
+        }
+        if self._motor_tau is not None:
+            cfg["motor_tau"] = float(self._motor_tau)
+        if self._rotor_inertia is not None:
+            cfg["rotor_inertia"] = float(self._rotor_inertia)
+        return cfg
 
     def connect(self, links) -> None:
         pass

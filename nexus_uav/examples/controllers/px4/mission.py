@@ -38,7 +38,7 @@ from nexus_uav.examples.controllers.px4.log_warnings import px4_warnings
 from nexus_uav.px4 import NAV_WAYPOINT, OffboardClient, read_plan
 
 PLAN = pathlib.Path(__file__).with_name("box.plan")  # the mission flown; swap the file, fly another
-VEHICLE = "astro_max_base"  # the catalog vehicle flown, which declares PX4
+VEHICLE = "astro_max_base"  # Pure Plant catalog vehicle flown under the sitl preset
 SCENE = "empty"  # flat ground: this example proves the mission path, not a place
 DEFAULT_TIMEOUT_S = 200.0  # --timeout default: budget for PX4 to boot, wall-clock, and to reach lockstep
 UPLOAD_TIMEOUT_S = 60.0  # budget [sim s] for the MISSION_COUNT, MISSION_ITEM, MISSION_ACK handshake to settle
@@ -76,7 +76,7 @@ def main() -> int:
         # altitude is over mean sea level, the datum the flat scene's origin takes.
         nx.logger.info(f"[mission] {PLAN.name}: {len(plan.items)} items, home {lat:.6f},{lon:.6f}")
         layer = origin_layer(lat, lon, alt)
-        with nx.Sim(VEHICLE, scene=SCENE, layer=layer, device="cuda", log=True, clean=True) as sim:
+        with nx.Sim(VEHICLE, scene=SCENE, preset="sitl", layer=layer, device="cuda", log=True, clean=True) as sim:
             sim.start(timeout=args.timeout)  # drive setup as far as PX4 lockstep
             link = sim.ports["offboard"]  # the run owns the address of the link this script opens
             nx.logger.info(f"[mission] PX4 lockstep established: uploading the plan over :{link['port']}")

@@ -21,7 +21,6 @@ per-consumer copy.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +29,8 @@ from typing import Any
 import numpy as np
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.usd.reader import StageData, read_declarations, read_stage, roles
+from nexus_uav._src.usd.reader import StageData, read_declarations, read_stage
+from nexus_uav._src.usd.reader import match_labels as _match_labels
 
 STANDARD_AIR_DENSITY = 1.225  # kg/m^3 at standard sea level
 RPM_PER_RADS = 60.0 / (2.0 * math.pi)  # rad/s → rpm; ct is N/min², so thrust = ct·rpm²
@@ -126,10 +126,6 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 f"as {MOTOR_SCHEMA} declares a rotor's motor"
             )
 
-    declared_controllers = list(
-        dict.fromkeys(prim for prim, schema, _ in data.declarations if "controller" in roles(schema))
-    )
-    sole_controller = declared_controllers[0] if len(declared_controllers) == 1 else None
     declared: dict[str, dict[str, dict]] = {}  # each body's declarations, by schema
     for body, schema, kwargs in read_declarations(data):
         if schema in ROTOR_SCHEMAS:
@@ -154,7 +150,7 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
                 f"{body}: nexus:inputs:controls targets {' and '.join(targets)}; "
                 "an ESC reads controls from one controller"
             )
-        controller = targets[0] if targets else sole_controller
+        controller = targets[0] if targets else None
         parent = next(iter(joint.GetRelationship("physics:body0").GetTargets()), None)
         found.append(
             Rotor(
@@ -172,7 +168,13 @@ def rotors(source: str | Path | StageData | Any) -> list[Rotor]:
         )
 
     if not found:
-        root = stage.GetDefaultPrim().GetPath() if stage.GetDefaultPrim() else stage.GetRootLayer().identifier or source
+        from nexus_uav._src.usd.snapshot import layer_real_path
+
+        root = (
+            stage.GetDefaultPrim().GetPath()
+            if stage.GetDefaultPrim()
+            else layer_real_path(stage.GetRootLayer()) or stage.GetRootLayer().identifier or source
+        )
         raise NoRotor(
             f"{root}: the vehicle declares no rotor; apply {', '.join(ROTOR_SCHEMAS)} to each rotor's rigid body"
         )
@@ -267,51 +269,6 @@ def _order_by_world(
         counts = [len(by_world[w]) for w in range(world_count)]
         raise ValueError(f"{label}: expected one {kind} per world across {world_count} worlds, found {counts}")
     return [by_world[w][0] for w in range(world_count)]
-
-
-def _match_labels(labels: Sequence[str], target: str, world_count: int = 1) -> list[int]:
-    """Return indices matching ``target`` or genuine environment clones across the model.
-
-    Tier 1 matches exact paths, prefixed clones (``/env_1/quad/Physics/rotor_0_joint``),
-    renamed-root clones (``/quad_1/Physics/rotor_0_joint`` or ``/quad_1``), and prefixed
-    renamed-root clones (``/World/quad_0/Physics/rotor_0_joint``).
-    Only when Tier 1 finds no match and ``target`` has segments below its root prim, Tier 2 falls
-    back to a single unambiguous root-replaced multi-segment mount group such as
-    ``/World/envs/env_0/Robot/...`` while rejecting top-level siblings (``/scene/...``), subpaths
-    nested under the original root (``/quad/payload/...``), and ambiguous multi-group fallbacks.
-    """
-    del world_count
-    target_parts = tuple(p for p in target.split("/") if p)
-    if not target_parts:
-        return [i for i, label in enumerate(labels) if label == target]
-    depth = len(target_parts)
-    root, rest = target_parts[0], target_parts[1:]
-    clone_root = re.compile(rf"^{re.escape(root)}(?:_\w+|\d+)$")
-    matched: list[int] = []
-    for i, label in enumerate(labels):
-        parts = tuple(p for p in label.split("/") if p)
-        root_pos = len(parts) - depth
-        if (
-            root_pos >= 0
-            and parts[root_pos + 1 :] == rest
-            and (parts[root_pos] == root or clone_root.match(parts[root_pos]))
-        ):
-            matched.append(i)
-    if matched or not rest:
-        return matched
-    tail_len = len(rest)
-    groups: dict[tuple[int, str], list[int]] = {}
-    for i, label in enumerate(labels):
-        parts = tuple(p for p in label.split("/") if p)
-        if len(parts) <= tail_len or parts[-tail_len:] != rest:
-            continue
-        prefix = parts[:-tail_len]
-        if len(prefix) < 2:
-            continue
-        if any(seg == root or clone_root.match(seg) for seg in prefix[:-1]):
-            continue
-        groups.setdefault((len(prefix), prefix[-1]), []).append(i)
-    return next(iter(groups.values())) if len(groups) == 1 else []
 
 
 def _check_rotor_joint(

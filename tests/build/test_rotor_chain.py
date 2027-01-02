@@ -17,7 +17,6 @@ pytest.importorskip("pxr")
 
 import warp as wp
 
-from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.build.assembly import assemble, build_loop, resolve_device, same_prim_links
 from nexus_uav._src.build.launch import resolve_vehicle_usd
 from nexus_uav._src.config import LaunchConfig
@@ -27,6 +26,7 @@ from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.physics import NewtonPhysics
 from nexus_uav._src.physics.vehicle import VehicleUsd
 from nexus_uav._src.scene.world import GRAVITY
+from tests.conftest import sim_from_loop
 from tests.usd.sensor_vehicle import HostController, scenario
 from tests.vehicle import quad
 
@@ -68,6 +68,8 @@ class _Stream(HostController):
 class _Narrow(Component):
     """A device-native controller whose controls hold three values, one short of the quad's four rotors."""
 
+    role = "controller"
+
     def __init__(self):
         self.controls = Signal("controls", wp.float32, shape=(1, 3))
 
@@ -83,6 +85,8 @@ class _Narrow(Component):
 
 class _Silent(Component):
     """A device-native controller that writes no controls."""
+
+    role = "controller"
 
     def connect(self, links):
         pass
@@ -101,6 +105,8 @@ def _add_lift(bodies: wp.array(dtype=wp.int32), fz: float, body_f: wp.array(dtyp
 
 class _Lift(Component):
     """A force element that adds an upward world force of `fz` newtons on each of `bodies`, every tick."""
+
+    role = "force"
 
     def __init__(self, bodies, fz: float):
         self.bodies = wp.array(list(bodies), dtype=wp.int32)
@@ -153,7 +159,7 @@ def _loop(path, controller, *, commands=(), forces=()):
 
 def _flown(orch) -> tuple[float, float | None]:
     """The airframe's climb over the flight [m], and the gimbal joint's final angle [rad] when it has one."""
-    with wp.ScopedDevice("cpu"), Sim._from_loop(orch) as sim:
+    with wp.ScopedDevice("cpu"), sim_from_loop(orch) as sim:
         sim.run()
         rows = sim["vehicle/body/body"].history_arrays()["position"]
         gimbal = sim["vehicle/joints/gimbal_joint"] if "vehicle/joints/gimbal_joint" in sim else None
@@ -229,7 +235,7 @@ def test_a_controller_whose_controls_are_narrower_than_a_reader_needs_fails_the_
     """
     path = quad.author(tmp_path / "quad.usda")
     orch = quad.build(path, quad.FLIGHT_STEPS, _Narrow())
-    with wp.ScopedDevice("cpu"), Sim._from_loop(orch) as sim:
+    with wp.ScopedDevice("cpu"), sim_from_loop(orch) as sim:
         with pytest.raises(ValueError) as e:
             sim.run()
         histories = len(sim)
@@ -246,7 +252,7 @@ def test_an_input_no_component_writes_fails_the_run_naming_the_reader_and_the_si
     recording holds no history.
     """
     orch = quad.build(quad.author(tmp_path / "quad.usda"), quad.FLIGHT_STEPS, _Silent())
-    with wp.ScopedDevice("cpu"), Sim._from_loop(orch) as sim:
+    with wp.ScopedDevice("cpu"), sim_from_loop(orch) as sim:
         with pytest.raises(ValueError) as e:
             sim.run()
         histories = len(sim)

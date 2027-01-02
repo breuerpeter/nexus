@@ -24,6 +24,7 @@ from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.peers.relay import LinkFaultRelay
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.recording import Recorder
+from tests.conftest import sim_from_loop
 
 
 @wp.kernel
@@ -271,7 +272,7 @@ def test_exported_ports_proxies_tcp_udp_server_udp_push_and_numeric_recording() 
         peers=[tcp_peer, udp_peer, push_peer],
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         # Before start(), sim.ports returns raw ports with zero proxies started.
         raw_ports = sim.ports
         assert raw_ports["video"]["port"] == tcp_peer.raw_port
@@ -427,7 +428,7 @@ def test_cuda_port_proxy_and_numeric_degradation_recording() -> None:
             peers=[peer],
             recorder=Recorder(),
         )
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.start()
             assert sim._orch.engine.captured
             sim.step()
@@ -481,7 +482,7 @@ def test_setup_port_proxy_failure_stops_earlier_proxies_cleanly() -> None:
             peers=[tcp_peer, _ConflictingPushPeer()],
             recorder=Recorder(),
         )
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             with pytest.raises(nx.RunError, match=rf"cannot proxy link 'busy' on 127\.0\.0\.1:{busy_port}"):
                 sim.start()
         assert loop._port_proxies == {}
@@ -511,7 +512,7 @@ def test_rerun_sink_records_distinct_tabs_for_link_fault_numeric_histories(tmp_p
         recorder=Recorder(staging=4),
         sink=sink,
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
         sim.step()
         sim.inject("radio", "degrade", delay_ms=75.0, loss=0.1, rate_kbps=300.0)
@@ -543,26 +544,32 @@ def test_round3_polish_serial_suffix_atomic_rollback_non_serial_relay_width_roll
     monkeypatch,
 ) -> None:
     """Covers all #517 Round-3 review items:
-    1. Multi-segment ``nexus:serial:`` suffixes preserved by ``SerialLink`` and ``launch._serial_links``.
+    1. Multi-segment ``.serial.`` suffixes preserved by ``SerialLink`` and ``launch._serial_links``.
     2. Atomic relay/recorder mutation in ``SessionRunner.inject`` (relay failure and record failure both roll back).
     3. ``_fault_link_registry`` unwraps ``.relay`` only for ``SerialLink`` instances, not arbitrary objects.
     4. First-fault rollback in ``TickEngine.record_link_fault`` clears widths so retries pick up new link counts.
     5. Mid-run colliding link names give both owners callable disambiguation aliases in ``aliases`` and ``ambiguous``.
     """
-    # 1. Multi-segment nexus:serial: suffix preservation.
-    direct = SerialLink("/vehicle/Companion.nexus:serial:bus.0:tx")
+    # 1. Multi-segment .serial. suffix preservation.
+    direct = SerialLink("Companion.serial.bus.0:tx")
     try:
         assert direct.link_name == "bus.0:tx"
         assert "bus.0:tx" in direct.fault_links()
-        assert "/vehicle/Companion.nexus:serial:bus.0:tx" in direct.fault_links()
+        assert "Companion.serial.bus.0:tx" in direct.fault_links()
     finally:
         direct.stop()
 
+    class _CompPeerWithSerial:
+        label = "CompA"
+
+        def peer_serial_links(self) -> dict[str, str]:
+            return {"bus:main.0": "px4_sitl"}
+
     declared = [
-        PeerSpec("/vehicle/CompA", "StandInPeerAPI", object, {}),
-        PeerSpec("/vehicle/Px4", "NexusPx4SitlAPI", object, {}),
+        PeerSpec("peer:comp", "comp", _CompPeerWithSerial, {}, instance=_CompPeerWithSerial()),
+        PeerSpec("peer:px4_sitl", "px4_sitl", object, {}),
     ]
-    built_links, _ends = _serial_links(declared, {"/vehicle/CompA": {"bus:main.0": "/vehicle/Px4"}})
+    built_links, _ends = _serial_links(declared)
     try:
         assert built_links[0].link_name == "bus:main.0"
         assert "bus:main.0" in built_links[0].fault_links()
@@ -661,7 +668,7 @@ def test_round3_polish_serial_suffix_atomic_rollback_non_serial_relay_width_roll
         fault_links={"custom": custom},
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
 
         # 4. First-fault failure rolls back _link_modes + numeric buffers so retry with wider link set succeeds.
@@ -961,7 +968,7 @@ def test_port_proxy_host_rewrite_defensive_copies_and_udp_push_reserved_ports(mo
         ],
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         # Pre-start sim.ports returns defensive copies and leaves non-mappings untouched.
         pre = sim.ports
         assert pre["meta_note"] == "opaque-scalar"
@@ -1055,7 +1062,7 @@ def test_concurrent_runs_reserve_distinct_udp_push_client_ports_and_release_on_c
         recorder=Recorder(),
     )
 
-    with nx.Sim._from_loop(loop_a) as sim_a:
+    with sim_from_loop(loop_a) as sim_a:
         sim_a.start()
         port_a = int(sim_a.ports["offboard"]["port"])
         assert port_a in locks_mod._CLAIMED_PUSH_PORTS
@@ -1095,7 +1102,7 @@ def test_concurrent_runs_reserve_distinct_udp_push_client_ports_and_release_on_c
                 return addr
 
         monkeypatch.setattr(loop_mod.socket, "socket", _ReuseFirstProbeSocket)
-        with nx.Sim._from_loop(loop_b) as sim_b:
+        with sim_from_loop(loop_b) as sim_b:
             sim_b.start()
             port_b = int(sim_b.ports["offboard"]["port"])
             assert reuse_state["intercepted"] is True
@@ -1145,7 +1152,7 @@ def test_peer_exporting_same_key_in_ports_and_fault_links_reuses_peer_relay() ->
         peers=[peer],
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
         assert "video" not in loop._port_proxies
         assert sim.ports["video"]["port"] == peer.exposed_port
@@ -1206,7 +1213,7 @@ def test_method_only_custom_relay_never_mutated_on_capture_failure_and_rolls_bac
         fault_links={"custom": custom},
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
 
         # 1. Capture failure on first fault never invokes cut() or any setter on the live relay.
@@ -1302,7 +1309,7 @@ def test_write_link_fault_rolls_back_all_four_buffers_atomically_on_partial_fail
         peers=[peer],
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
         # Base slot initial committed state: (2, 20.0, 0.1, 256.0).
         sim.inject("base_link", "degrade", delay_ms=20.0, rate_kbps=256.0)
@@ -1572,7 +1579,7 @@ def test_wildcard_offboard_proxy_binds_all_interfaces_pins_first_peer_and_narrow
         for sock in (remote_peer, hijacker, same_host_spoof, client):
             sock.settimeout(2.0)
 
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.start()
             proxy = loop._port_proxies["offboard"]
             assert proxy.local_addr == ("0.0.0.0", raw_port)
@@ -1624,7 +1631,7 @@ def test_explicit_fault_link_skips_auto_proxy_without_ambiguity() -> None:
             fault_links={"video": explicit_relay},
             recorder=Recorder(),
         )
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.start()
             assert "video" not in loop._port_proxies
             assert sim.ports["video"]["port"] == peer.raw_port
@@ -1654,7 +1661,7 @@ def test_failed_write_link_fault_preserves_delayed_tcp_frame_in_flight(monkeypat
         peers=[peer],
         recorder=Recorder(),
     )
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         sim.start()
         live_port = int(sim.ports["video"]["port"])
         tcp_cli = socket.create_connection(("127.0.0.1", live_port), timeout=2.0)
@@ -1714,7 +1721,7 @@ def test_waiting_component_publishing_port_after_attach_is_proxied_and_faultable
             controllers=[_LatePortController()],
             recorder=Recorder(),
         )
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             assert "late_stream" not in sim.ports
             sim.start()
             assert "late_stream" in loop._port_proxies

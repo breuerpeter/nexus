@@ -33,12 +33,13 @@ the caller sets no ``LD_LIBRARY_PATH``, whichever way it builds the controller.
 from __future__ import annotations
 
 import os
+from typing import Any, ClassVar
 
 import numpy as np
 import warp as wp
 
 from nexus_uav._src.core.cache_root import cache_root
-from nexus_uav._src.core.interfaces import Component, Stage
+from nexus_uav._src.core.interfaces import Component, Role, Stage
 from nexus_uav._src.core.schema import PoseTwist, ReferenceTrajectory
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY
@@ -163,20 +164,22 @@ class AcadosNMPCController(Component):
     tick, the controller holds hover.
     """
 
+    role: ClassVar[Role] = "controller"
+
     def __init__(
         self,
         *,
-        mass,
-        inertia,
-        rotor_offsets,
-        turning_dirs,
-        rotors,
-        dt,
+        mass=None,
+        inertia=None,
+        rotor_offsets=None,
+        turning_dirs=None,
+        rotors=None,
+        dt=None,
         horizon=20,  # N=20 shooting nodes
         tf=1.0,  # horizon length [s] → node dt = tf/N = 50 ms
         reaction_k=0.05,
-        linear_drag=(0.0, 0.0, 0.0),
-        drag_area=(0.0, 0.0, 0.0),
+        linear_drag=None,
+        drag_area=None,
         air_density=STANDARD_AIR_DENSITY,
         q_pos=(200.0, 200.0, 500.0),
         q_att=(5.0, 5.0, 200.0),
@@ -185,42 +188,208 @@ class AcadosNMPCController(Component):
         r_thrust=(6.0, 6.0, 6.0, 6.0),
         snapshot_every=6,  # log the predicted horizon every Nth tick, viz only
         codegen_dir=None,  # where acados writes the generated C solver; None takes the cache root's, out of the repo
+        pre_spin_hover: bool = True,
     ):
+        self.N = int(horizon)
+        self._tf = float(tf)
+        self.node_dt = self._tf / self.N
+        self._reaction_k = float(reaction_k)
+        self._explicit_linear_drag = None if linear_drag is None else tuple(float(x) for x in linear_drag)
+        self._explicit_drag_area = None if drag_area is None else tuple(float(x) for x in drag_area)
+        self._init_linear_drag = (0.0, 0.0, 0.0) if self._explicit_linear_drag is None else self._explicit_linear_drag
+        self._init_drag_area = (0.0, 0.0, 0.0) if self._explicit_drag_area is None else self._explicit_drag_area
+        self._linear_drag = self._init_linear_drag
+        self._drag_area = self._init_drag_area
+        self._air_density = float(air_density)
+        self._q_pos = tuple(float(x) for x in q_pos)
+        self._q_att = tuple(float(x) for x in q_att)
+        self._q_vel = tuple(float(x) for x in q_vel)
+        self._q_omega = tuple(float(x) for x in q_omega)
+        self._r_thrust = tuple(float(x) for x in r_thrust)
+        self._weights = np.array(
+            [*self._q_pos, *self._q_att, *self._q_vel, *self._q_omega, *self._r_thrust], dtype=np.float64
+        )
+        self._pre_spin_hover = bool(pre_spin_hover)
+        structural = {
+            "mass": mass,
+            "inertia": inertia,
+            "rotor_offsets": rotor_offsets,
+            "turning_dirs": turning_dirs,
+            "rotors": rotors,
+            "dt": dt,
+        }
+        provided = [k for k, v in structural.items() if v is not None]
+        if provided and len(provided) != len(structural):
+            raise ValueError(
+                f"AcadosNMPCController received partial explicit plant parameters ({', '.join(provided)}); "
+                f"supply all of ({', '.join(structural)}) or omit all to bind from USD"
+            )
+        self._explicit_plant = bool(provided)
+        self.snapshot_every = int(snapshot_every)
+        self.codegen_dir = str(codegen_dir or cache_root() / "acados_codegen" / "quad_nmpc")
+        self.mass = None if mass is None else float(mass)
+        self.n = 0
+        self.dt = 0.0 if dt is None else float(dt)
+        # The setpoint the guidance writes, a ReferenceTrajectory on the host, and the one this controller
+        # last read, so it notices a new reference by its identity.
+        self.setpoint = Signal("setpoint", ReferenceTrajectory)
+        # The vehicle's estimate, the base body's pose and twist an estimator writes: each solve starts there.
+        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
+        self.controls = None
+        self._cmd = None
+        self._solver = None
+        self._reset_run_state()
+
+        if self._explicit_plant:
+            self._init_plant(
+                mass=mass,
+                inertia=inertia,
+                rotor_offsets=rotor_offsets,
+                turning_dirs=turning_dirs,
+                rotors=rotors,
+                dt=dt,
+                linear_drag=self._init_linear_drag,
+                drag_area=self._init_drag_area,
+            )
+
+    def _reset_controls(self, n_rotors: int) -> None:
+        if self.controls is not None and self.controls.shape == (1, n_rotors):
+            self.controls.buffer = None
+            self.controls.writers = ()
+        else:
+            self.controls = Signal("controls", wp.float32, shape=(1, n_rotors))
+        self._cmd = np.zeros((1, n_rotors), dtype=np.float32)
+
+    def _reset_run_state(self) -> None:
+        """Reset per-run signals, tracking metrics, and solver warm-start state."""
+        # Preserve Signal object identities for any caller holding references before bind().
+        self.setpoint.buffer = None
+        self.setpoint.writers = ()
+        self.estimate.buffer = None
+        self.estimate.writers = ()
+        self._read = None
+        self.reference = None  # the tracked reference, from the setpoint
+        self._ref_step0 = None  # the control step at which the active reference started, the time anchor
+        self._logger = None  # the loop hands over the Logger, None when off; gates the horizon viz
+        self.track_err = []  # per-tick ‖realized − reference‖ world position error, the evo-style APE gate
+        self._step = 0
+        self._first = True
+        self.solve_time_total = 0.0  # accumulated acados solve time → mean per-tick, the realtime metric
+        self._linear_drag = self._init_linear_drag
+        self._drag_area = self._init_drag_area
+
+    def _init_plant(
+        self,
+        *,
+        mass,
+        inertia,
+        rotor_offsets,
+        turning_dirs,
+        rotors,
+        dt,
+        linear_drag,
+        drag_area,
+    ) -> None:
+        self._reset_run_state()
+        self.mass = float(mass)
         self.n = len(turning_dirs)
         self.dt = float(dt)
-        self.N = int(horizon)
-        self.node_dt = float(tf) / self.N
+        self._linear_drag = tuple(float(x) for x in linear_drag)
+        self._drag_area = tuple(float(x) for x in drag_area)
         # Each rotor's thrust map, in channel order: kf [N·s²], the loaded speed at full command [rad/s] and the
         # command line, u = a·Ω + b·Ω² − c, the throttle that holds a speed.
         self.kf = np.array([rotor.propeller["ct"] for rotor in rotors], dtype=np.float64) * RPM_PER_RADS**2
         self.omega_max = rotor_speeds(rotors) / RPM_PER_RADS
         self.lines = command_lines(rotors)
         self.t_max = self.kf * self.omega_max**2  # each rotor's max thrust [N] = its clamp at throttle 1
-        self.hover = float(mass) * GRAVITY / self.n
-        # The setpoint the guidance writes, a ReferenceTrajectory on the host, and the one this controller
-        # last read, so it notices a new reference by its identity.
-        self.setpoint = Signal("setpoint", ReferenceTrajectory)
+        self.hover = self.mass * GRAVITY / self.n
         # The controls this controller writes: one throttle per rotor.
-        self.controls = Signal("controls", wp.float32, shape=(1, self.n))
-        self._cmd = np.zeros((1, self.n), dtype=np.float32)
-        # The vehicle's estimate, the base body's pose and twist an estimator writes: each solve starts there.
-        self.estimate = Signal("estimate", PoseTwist, shape=(1,))
-        self._read = None
-        self.reference = None  # the tracked reference, from the setpoint
-        self._ref_step0 = None  # the control step at which the active reference started, the time anchor
-        self._logger = None  # the loop hands over the Logger, None when off; gates the horizon viz
-        self.track_err = []  # per-tick ‖realized − reference‖ world position error, the evo-style APE gate
-        self.snapshot_every = int(snapshot_every)
-        self.codegen_dir = str(codegen_dir or cache_root() / "acados_codegen" / "quad_nmpc")
-        self._step = 0
-        self._first = True
-        self.solve_time_total = 0.0  # accumulated acados solve time → mean per-tick, the realtime metric
-
+        self._reset_controls(self.n)
         self._solver = self._build_solver(
-            mass=mass, inertia=inertia, rotor_offsets=rotor_offsets, turning_dirs=turning_dirs,
-            reaction_k=reaction_k, linear_drag=linear_drag, drag_area=drag_area, air_density=air_density, tf=tf,
-            weights=np.array([*q_pos, *q_att, *q_vel, *q_omega, *r_thrust], dtype=np.float64),
-        )  # fmt: skip
+            mass=self.mass,
+            inertia=inertia,
+            rotor_offsets=rotor_offsets,
+            turning_dirs=turning_dirs,
+            reaction_k=self._reaction_k,
+            linear_drag=linear_drag,
+            drag_area=drag_area,
+            air_density=self._air_density,
+            tf=self._tf,
+            weights=self._weights,
+        )
+
+    def bind(self, ctx) -> None:
+        """Bind vehicle inertia, rotor geometry, drag, and optional hover pre-spin from the build context."""
+        self._reset_run_state()
+        if ctx.model is None or ctx.stage is None:
+            if self._explicit_plant and self.n > 0:
+                self._reset_controls(self.n)
+            return
+
+        import newton
+
+        from nexus_uav._src.core import logger
+        from nexus_uav._src.usd.reader import read_stage
+        from nexus_uav._src.vehicle.rotors import hover_joint_velocities, rotor_of, single_controller_rotors
+
+        declared_rotors = single_controller_rotors(ctx.stage, consumer="AcadosNMPCController")
+        if self._pre_spin_hover and ctx.physics is not None:
+            ctx.physics.set_initial_joint_qd(hover_joint_velocities(ctx.model, declared_rotors))
+
+        if self._explicit_plant:
+            self._reset_controls(self.n)
+            return
+
+        found = [rotor_of(ctx.model, rotor.body) for rotor in declared_rotors]
+        bodies, base = [body for _dof, _coord, body, _base in found], found[0][3]
+        rest = ctx.model.state()
+        newton.eval_fk(ctx.model, ctx.model.joint_q, ctx.model.joint_qd, rest)
+        bq = rest.body_q.numpy()
+        mass = float(ctx.model.body_mass.numpy().sum())
+        base_inertia = np.asarray(ctx.model.body_inertia.numpy()[base]).reshape(3, 3)
+        rotor_offsets = (bq[bodies, :3] - bq[base, :3]).astype(np.float32)
+        rotor_zz = 1.0 - 2.0 * (bq[bodies, 3] ** 2 + bq[bodies, 4] ** 2)
+        turning_dirs = (-np.sign(rotor_zz)).astype(np.float32)
+        airframe_path = declared_rotors[0].parent
+        stage_data = read_stage(ctx.stage)
+        drags = [
+            attrs
+            for prim, schema, attrs in stage_data.declarations
+            if prim == airframe_path and schema == "NexusDragAPI"
+        ]
+        usd_linear_drag = tuple(float(sum(d.get("linear_drag", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        usd_drag_area = tuple(float(sum(d.get("drag_area", (0.0, 0.0, 0.0))[i] for d in drags)) for i in range(3))
+        linear_drag = self._explicit_linear_drag if self._explicit_linear_drag is not None else usd_linear_drag
+        drag_area = self._explicit_drag_area if self._explicit_drag_area is not None else usd_drag_area
+        logger.info(f"acados-loop: mass={mass:.4f} kg")
+        self._init_plant(
+            mass=mass,
+            inertia=base_inertia,
+            rotor_offsets=rotor_offsets,
+            turning_dirs=turning_dirs,
+            rotors=declared_rotors,
+            dt=ctx.dt,
+            linear_drag=linear_drag,
+            drag_area=drag_area,
+        )
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive acados NMPC settings for ``TestedConfig`` receipts."""
+        return {
+            "horizon": int(self.N),
+            "tf": float(self._tf),
+            "reaction_k": float(self._reaction_k),
+            "linear_drag": [float(x) for x in self._linear_drag],
+            "drag_area": [float(x) for x in self._drag_area],
+            "air_density": float(self._air_density),
+            "q_pos": list(self._q_pos),
+            "q_att": list(self._q_att),
+            "q_vel": list(self._q_vel),
+            "q_omega": list(self._q_omega),
+            "r_thrust": list(self._r_thrust),
+            "snapshot_every": int(self.snapshot_every),
+            "pre_spin_hover": bool(self._pre_spin_hover),
+        }
 
     def _build_solver(
         self,

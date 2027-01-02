@@ -37,6 +37,10 @@ class TrackingGuidance(Guidance):
         self._planned = False
         self.reference_started_at: float | None = None
 
+    def receipt_config(self) -> dict[str, float]:
+        """Return non-sensitive tracking guidance settings for ``TestedConfig`` receipts."""
+        return {"final_hold_s": self._final_hold_s}
+
     def set_mission(self, setpoints: list[Setpoint]) -> None:
         """Set the waypoints the reference flies through; the guidance plans them in the run's start.
 

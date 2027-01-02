@@ -1,9 +1,8 @@
-"""Resolve the components and the peers a vehicle Universal Scene Description (USD) file declares through nexus
-schemas.
+"""Resolve physical components a vehicle Universal Scene Description (USD) file declares through nexus schemas.
 
-The registry maps each applied schema to its class. A component schema states its role by including a role
-schema as a built-in. A peer schema states no role: the class it maps to is a peer, one with ``start``,
-``stop`` and ``alive``, and so the build sorts a declared peer from a component.
+The registry maps each applied physical schema to its :class:`~nexus_uav.Component` subclass, and
+``Component.role`` places the component on the tick ring. Peers are never declared in USD; they enter
+strictly through run configuration (``--preset``, ``--peer``, or ``Sim(peers=[...])``).
 """
 
 from __future__ import annotations
@@ -12,17 +11,15 @@ import pathlib
 from dataclasses import dataclass
 from typing import Any
 
-from nexus_uav._src.usd import peer_names
-from nexus_uav._src.usd.reader import ROLES, StageData, read_declarations, roles
+from nexus_uav._src.usd.reader import StageData, read_declarations
 
+from .interfaces import TICK_ROLES
 from .registry import Registry
 
 
 @dataclass(frozen=True)
 class ComponentSpec:
-    """One declared component: the prim that declares it, its schema, its class, its keyword arguments and the
-    role its schema states.
-    """
+    """One resolved component: its prim path, schema or key, class, keyword arguments, and Python tick-ring role."""
 
     prim: str
     schema: str
@@ -33,12 +30,13 @@ class ComponentSpec:
 
 @dataclass(frozen=True)
 class PeerSpec:
-    """One declared peer: the prim that declares it, its schema, its class and its keyword arguments."""
+    """One explicitly configured or required peer to launch for a run."""
 
     prim: str
-    schema: str
+    name: str
     cls: type
     kwargs: dict
+    instance: Any = None
 
 
 def instance_name(prim: str) -> str:
@@ -50,9 +48,6 @@ def instance_name(prim: str) -> str:
 
 
 # A component reads only its own schema's attributes, and takes what it needs from another component as a signal.
-# A class that still read another schema's attributes through `siblings` would stand here by its import path,
-# with the issue that removes the read; none does. `check_siblings` fails a class that declares `siblings`, and
-# the build runs it for the command, actuator and force roles alone.
 SIBLINGS_EXEMPT: tuple[str, ...] = ()
 
 
@@ -78,68 +73,41 @@ def is_peer(cls: type) -> bool:
     return all(callable(getattr(cls, name, None)) for name in ("start", "stop", "alive"))
 
 
-def resolve_declarations(
-    source: str | pathlib.Path | StageData | Any,
-    registry: Registry | None = None,
-    *,
-    skip_schemas: set[str] | frozenset[str] | None = None,
-    only_roles: set[str] | frozenset[str] | None = None,
-) -> tuple[list[ComponentSpec], list[PeerSpec]]:
-    """One record per applied nexus schema in the vehicle stage `source`, a component's or a peer's, in the
-    order of the prims.
-
-    Creates nothing. With no `registry`, the install resolves each schema. Schemas named in ``skip_schemas``
-    bypass resolution so peers turned off for a run don't import their implementation modules. With
-    ``only_roles``, schemas whose USD metadata states none of those roles skip resolution so
-    role-scoped callers don't import unrelated optional-extra modules.
-
-    Raises:
-        ValueError: A prim applies a schema no class claims, a component schema that states no role or more
-            than one, or a peer schema that states a role; the message names the prim and the schema, and the
-            roles it states.
-    """
-    if registry is None:
-        registry = Registry()
-    known_peer_schemas = peer_names() if only_roles is not None else {}
-    components, peers = [], []
-    for prim, schema, kwargs in read_declarations(source):
-        if skip_schemas and schema in skip_schemas:
-            continue
-        stated = roles(schema)
-        if only_roles is not None:
-            if stated:
-                if not any(role in only_roles for role in stated):
-                    continue
-            elif schema in known_peer_schemas:
-                continue
-        cls = registry.resolve(schema)
-        if cls is None:
-            raise ValueError(f"{prim}: no class claims {schema}; map it with register or a nexus.registry entry point")
-        if is_peer(cls):
-            if stated:
-                raise ValueError(f"{prim}: {schema} declares a peer, {cls.__name__}, and states the {stated[0]} role")
-            peers.append(PeerSpec(prim, schema, cls, kwargs))
-            continue
-        if not stated:
-            raise ValueError(
-                f"{prim}: {schema} states no role; a component schema includes one role schema as a built-in, "
-                f"one of {', '.join(ROLES)}"
-            )
-        if len(stated) > 1:
-            raise ValueError(
-                f"{prim}: {schema} states {len(stated)} roles, {' and '.join(stated)}; a component schema states one"
-            )
-        components.append(ComponentSpec(prim, schema, cls, kwargs, stated[0]))
-    return components, peers
-
-
 def resolve_components(
     source: str | pathlib.Path | StageData | Any,
     registry: Registry | None = None,
     *,
     only_roles: set[str] | frozenset[str] | None = None,
 ) -> list[ComponentSpec]:
-    """One record per component the vehicle stage `source` declares: its prim, class, keyword arguments and
-    role. :func:`resolve_declarations` states what fails.
+    """Resolve physical component schemas declared in ``source`` to :class:`ComponentSpec` records.
+
+    Creates nothing. With no ``registry``, the installed plugin and bundled registrations resolve each
+    schema. Each resolved class supplies its tick-ring role via ``cls.role``.
+
+    Raises:
+        ValueError: A prim applies a schema no class claims, resolves to a peer class (peers never launch
+            from USD), or maps to a class missing a valid ``role`` attribute.
     """
-    return resolve_declarations(source, registry, only_roles=only_roles)[0]
+    if registry is None:
+        registry = Registry()
+    components: list[ComponentSpec] = []
+    for prim, schema, kwargs in read_declarations(source):
+        cls = registry.resolve(schema)
+        if cls is None:
+            raise ValueError(f"{prim}: no class claims {schema}; map it with register or a NexusPlugin entry point")
+        if is_peer(cls):
+            raise ValueError(
+                f"{prim}: {schema} resolves to peer {cls.__name__}; peers never live in USD, "
+                "launch them via --preset, --peer, or Sim(peers=[...])"
+            )
+        role = getattr(cls, "role", None)
+        if not isinstance(role, str) or role not in TICK_ROLES:
+            valid = ", ".join(sorted(TICK_ROLES))
+            raise ValueError(
+                f"{prim}: {cls.__name__} for {schema} declares invalid role {role!r}; "
+                f"set `role` on the Component subclass to one of {valid}"
+            )
+        if only_roles is not None and role not in only_roles:
+            continue
+        components.append(ComponentSpec(prim, schema, cls, kwargs, role))
+    return components

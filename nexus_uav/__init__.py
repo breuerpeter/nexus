@@ -27,9 +27,13 @@ _LAZY_EXPORTS = {
     "save_run_artifacts": "nexus_uav._src.api",
     # The error a run raises when it has no verdict: it never started, or it lost a peer.
     "RunError": "nexus_uav._src.core.errors",
-    # Configuration: the vehicle and scene catalog, and the launch config.
+    # Configuration: the vehicle, layer, scene, and preset catalog, and the launch config.
     "Catalog": "nexus_uav._src.config",
     "LaunchConfig": "nexus_uav._src.config",
+    "LayerSpec": "nexus_uav._src.config",
+    "PresetSpec": "nexus_uav._src.config",
+    # Plugin discovery contract for downstream packages.
+    "NexusPlugin": "nexus_uav._src.core.plugins",
     # The component contract and the types its stages speak.
     "BuildContext": "nexus_uav._src.core.context",
     "Component": "nexus_uav._src.core.interfaces",
@@ -86,14 +90,17 @@ __all__ = [
     "Image",
     "ImuSample",
     "LaunchConfig",
+    "LayerSpec",
     "LidarScan",
     "MagSample",
+    "NexusPlugin",
     "OptixCameraSensor",
     "OptixLidarSensor",
     "Peer",
     "PointCloud",
     "PoseTwist",
     "PositionGoal",
+    "PresetSpec",
     "RecordingSink",
     "ReferenceTrajectory",
     "Registry",
@@ -131,11 +138,12 @@ if TYPE_CHECKING:
         save_run_artifacts,
         sim_argparser,
     )
-    from nexus_uav._src.config import Catalog, LaunchConfig
+    from nexus_uav._src.config import Catalog, LaunchConfig, LayerSpec, PresetSpec
     from nexus_uav._src.core import logger
     from nexus_uav._src.core.context import BuildContext
     from nexus_uav._src.core.errors import RunError
     from nexus_uav._src.core.interfaces import Component, Stage, Tick
+    from nexus_uav._src.core.plugins import NexusPlugin
     from nexus_uav._src.core.registry import Registry, register
     from nexus_uav._src.core.schema import (
         BaroSample,

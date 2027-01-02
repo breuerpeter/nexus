@@ -24,8 +24,6 @@ import re
 from pathlib import Path
 
 import yaml
-from mkdocs.structure.files import File
-from mkdocs.utils import get_relative_url
 
 from nexus_uav._src.assets.resolver import hosted_url, stage_hash
 from nexus_uav._src.config import Catalog
@@ -69,6 +67,8 @@ def _local_glb(basename: str) -> Path:
 
 def on_files(files, config):
     """Serve any locally present preview glb, from `assets/local/*.glb`, at `assets/models/`."""
+    from mkdocs.structure.files import File
+
     for _stem, (_url, basename) in _glb_targets().items():
         local = _local_glb(basename)
         if local.exists():
@@ -94,6 +94,8 @@ def _embed(src: str, name: str) -> str:
 def on_page_markdown(markdown: str, *, page, config, files) -> str:
     if not _MARKER.search(markdown):
         return markdown
+    from mkdocs.utils import get_relative_url
+
     targets = _glb_targets()
 
     def replace(match: re.Match) -> str:

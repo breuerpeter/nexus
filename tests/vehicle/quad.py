@@ -14,9 +14,9 @@ import pytest
 import warp as wp
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
-from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.build.assembly import build_loop
 from nexus_uav._src.physics.vehicle import VehicleUsd
+from tests.conftest import sim_from_loop
 from tests.usd.sensor_vehicle import HostController, scenario
 
 ROOT = "/Vehicle"
@@ -220,20 +220,16 @@ def author(
 
 
 def declare_gimbal(path, *, camera=CAMERA, joints=CAMERA_JOINTS, motors=True, controller=True, gains=None):
-    """Declare on the quad at `path`, authored with `camera`, its two controllers and the gimbal's motors.
+    """Declare on the Pure Plant quad at ``path`` its physical gimbal controller and gimbal motors.
 
-    `NexusPx4API_1` sits on the `Scope` `Autopilot`, for a run that maps it to a stand-in, and each rotor's ESC
-    reads its controls. With `controller`, `NexusGimbalControllerAPI` sits on the `Scope` `GimbalController` with
-    the gains `GIMBAL_GAINS`, or `gains` in their place, its `nexus:inputs:camera` targets `camera`, none for
-    `None`, and its `nexus:inputs:joints` targets `joints` in order. With `motors` too, each joint of
-    `CAMERA_JOINTS` applies `NexusTorqueMotorAPI`, on the controls entry of its place in the chain, and reads the
-    gimbal controller's controls. Returns the path.
+    With ``controller``, ``NexusGimbalControllerAPI`` sits on the ``Scope`` ``GimbalController`` with
+    the gains ``GIMBAL_GAINS``, or ``gains`` in their place, its ``nexus:inputs:camera`` targets ``camera``,
+    none for ``None``, and its ``nexus:inputs:joints`` targets ``joints`` in order. With ``motors`` too, each
+    joint of ``CAMERA_JOINTS`` applies ``NexusTorqueMotorAPI``, on the controls entry of its place in the chain,
+    and reads the gimbal controller's controls. Unwired rotor ESCs bind automatically to the run's attached flight
+    controller. Returns the path.
     """
     stage = Usd.Stage.Open(str(path))
-    UsdGeom.Scope.Define(stage, AUTOPILOT).GetPrim().AddAppliedSchema("NexusPx4API_1")
-    for i in range(4):
-        rotor = stage.GetPrimAtPath(f"{ROOT}/rotor_{i}")
-        rotor.CreateRelationship("nexus:inputs:controls", custom=False).SetTargets([AUTOPILOT])
     if controller:
         scope = UsdGeom.Scope.Define(stage, GIMBAL_CONTROLLER).GetPrim()
         scope.AddAppliedSchema("NexusGimbalControllerAPI")
@@ -279,7 +275,7 @@ def fly(orch, field="position"):
     """Fly the built run to its end and return the airframe's recorded `field`, one row per tick: its positions
     [m], or its orientations, `(x, y, z, w)`.
     """
-    with wp.ScopedDevice("cpu"), Sim._from_loop(orch) as sim:
+    with wp.ScopedDevice("cpu"), sim_from_loop(orch) as sim:
         sim.run()
         return sim["vehicle/body/body"].history_arrays()[field]
 

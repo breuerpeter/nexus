@@ -12,7 +12,6 @@ pytest.importorskip("newton")
 
 import torch
 
-from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.build.launch import resolve_scenario, resolve_vehicle_usd
 from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.guidance import MissionGuidance
@@ -21,6 +20,7 @@ from nexus_uav.examples.controllers.policy.assembly import build_policy_loop
 from nexus_uav.examples.controllers.policy.goto.geofence import GeofenceGuidance
 from nexus_uav.examples.controllers.sampling_mpc.assembly import build_sampling_mpc_loop
 from nexus_uav.examples.design_opt import gain_tuning, mass_recovery
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 
 TICKS = 50  # 0.2 s at the 4 ms tick, long past a motor's spin-up of about 8 ms
@@ -37,7 +37,7 @@ def _cpu() -> dict:
 
 def _flown(loop, guidance, mission) -> list[float]:
     """Fly `loop` toward `mission` for its ticks, and return each rotor joint's speed at the last tick, in rad/s."""
-    with Sim._from_loop(loop, guidance=guidance) as sim:
+    with sim_from_loop(loop, guidance=guidance) as sim:
         guidance.set_mission(mission)
         sim.run()
     rotors = [path for path in sim if path.startswith("vehicle/joints/") and "rotor" in path]

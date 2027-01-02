@@ -63,6 +63,7 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     import nexus_uav._src.vehicle.rotors as rotors_mod
     from nexus_uav._src.build.launch import build_from_launch
     from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.usd.snapshot import layer_real_path
     from tests.usd import sensor_vehicle as sv
 
     camera = sv.prim(
@@ -80,6 +81,8 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     def _spy_open(path, *args, **kwargs):
         if isinstance(path, str | Path):
             opened.append(Path(path).resolve())
+        elif real := layer_real_path(path):
+            opened.append(Path(real).resolve())
         return real_open(path, *args, **kwargs)
 
     stage_reads = 0
@@ -107,6 +110,7 @@ def test_build_from_launch_opens_the_vehicle_usd_stage_exactly_once(tmp_path, mo
     loop = build_from_launch(
         launch,
         components=sv.components(NexusCameraAPI=TestCameraSensor),
+        extra_components=[sv.Controller()],
         run_dir=tmp_path / "run",
     )
     try:
@@ -183,9 +187,10 @@ def test_build_loop_skips_rerun_sink_creation_when_connection_validation_fails(t
     # Case 3: physics body output type doesn't match reader's signal type (ImuSample against PoseTwist).
     body_dir = tmp_path / "wrong_body"
     body_dir.mkdir()
+    imu_reader = sv.estimator(nx.Signal("imu", nx.ImuSample, shape=(1,)))
     wrong_body = sv.prim(
-        "Px4Ctrl",
-        "NexusPx4API_1",
+        "EstBad",
+        "StandInEstimatorAPI",
         "rel nexus:inputs:imu = </vehicle/body/rotor_1>",
         kind="Scope",
     )
@@ -195,25 +200,35 @@ def test_build_loop_skips_rerun_sink_creation_when_connection_validation_fails(t
     launch_body.output.log = True
 
     with pytest.raises(ValueError, match=r"writes no 'imu'|PoseTwist"):
-        build_from_launch(launch_body, run_dir=tmp_path / "bad_conn_body")
+        build_from_launch(
+            launch_body,
+            components=sv.components(StandInEstimatorAPI=imu_reader),
+            extra_components=[sv.Controller()],
+            run_dir=tmp_path / "bad_conn_body",
+        )
 
     # Case 4: two writers targeted for a scalar (non-list) input.
     multi_dir = tmp_path / "multi_scalar"
     multi_dir.mkdir()
     imus = sv.prim("ImuA", "NexusImuAPI") + sv.prim("ImuB", "NexusImuAPI")
-    multi_ctrl = sv.prim(
-        "Px4Multi",
-        "NexusPx4API_1",
+    multi_est = sv.prim(
+        "EstMulti",
+        "StandInEstimatorAPI",
         "rel nexus:inputs:imu = [</vehicle/body/ImuA>, </vehicle/body/ImuB>]",
         kind="Scope",
     )
-    vehicle_multi = sv.vehicle(multi_dir, imus, root=multi_ctrl)
+    vehicle_multi = sv.vehicle(multi_dir, imus, root=multi_est)
     launch_multi = LaunchConfig().set_vehicle(str(vehicle_multi)).set_scene(sv.SCENE)
     launch_multi.runtime.device = "cpu"
     launch_multi.output.log = True
 
     with pytest.raises(ValueError, match="names one writer"):
-        build_from_launch(launch_multi, run_dir=tmp_path / "bad_conn_multi")
+        build_from_launch(
+            launch_multi,
+            components=sv.components(StandInEstimatorAPI=imu_reader),
+            extra_components=[sv.Controller()],
+            run_dir=tmp_path / "bad_conn_multi",
+        )
 
     assert created == []
 
@@ -248,13 +263,13 @@ def test_build_loop_closes_owned_rerun_sink_when_loop_construction_raises(tmp_pa
     launch.output.log = True
 
     with pytest.raises(RuntimeError, match="loop init failed"):
-        build_from_launch(launch, run_dir=tmp_path / "loop_boom")
+        build_from_launch(launch, extra_components=[sv.Controller()], run_dir=tmp_path / "loop_boom")
     assert closed == [True]
 
 
 @pytest.mark.xdist_group("px4_ports")
 def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cpu):
-    """Invalid vehicles, scope attributes, or authored target paths fail before declared peers start."""
+    """Invalid vehicles, scope attributes, or authored target paths fail before configured peers start."""
     pytest.importorskip("newton")
     pytest.importorskip("pxr")
 
@@ -275,67 +290,46 @@ def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cp
     gimbal_dir = tmp_path / "bad_gimbal"
     gimbal_dir.mkdir()
     bad_gimbal = sv.prim("GimbalController", "NexusGimbalControllerAPI", "float nexus:rateLimit = 0", kind="Scope")
-    vehicle_path = sv.vehicle(gimbal_dir, root=bad_gimbal, px4=True)
-    launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE)
+    vehicle_path = sv.vehicle(gimbal_dir, root=bad_gimbal)
+    launch = LaunchConfig().set_vehicle(str(vehicle_path)).set_scene(sv.SCENE).set_preset("sitl")
     launch.runtime.device = "cpu"
     launch.runtime.clean = True
 
     with pytest.raises(ValueError, match=r"rate_limit|rateLimit|joints|camera"):
         build_from_launch(
             launch,
-            components=sv.components(NexusPx4SitlAPI=_SpyPeer),
+            components=sv.components(px4_sitl=_SpyPeer),
             run_dir=tmp_path / "bad_scope",
         )
 
-    # Case 2: scope-only USD with no rigid bodies fails physics build before peer starts.
+    # Case 2: empty Pure Plant USD with no rigid bodies fails physics build before peer starts.
     no_body = tmp_path / "no_body.usda"
-    no_body.write_text(
-        '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-        'def Xform "vehicle"\n{\n'
-        '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
-        '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-        '    {\n        string nexus:airframe = "astro_max"\n    }\n}\n'
-    )
-    launch_no_body = LaunchConfig().set_vehicle(str(no_body)).set_scene(sv.SCENE)
+    no_body.write_text('#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\ndef Xform "vehicle"\n{\n}\n')
+    launch_no_body = LaunchConfig().set_vehicle(str(no_body)).set_scene(sv.SCENE).set_preset("sitl")
     launch_no_body.runtime.device = "cpu"
     launch_no_body.runtime.clean = True
     with pytest.raises(ValueError, match="floating base"):
         build_from_launch(
             launch_no_body,
-            components=sv.components(NexusPx4SitlAPI=_SpyPeer),
+            components=sv.components(px4_sitl=_SpyPeer),
             run_dir=tmp_path / "no_body_run",
         )
 
     # Case 3: scope connection targeting a missing prim fails before peer starts.
     missing_target_dir = tmp_path / "missing_target"
     missing_target_dir.mkdir()
-    bad_px4 = sv.prim("Px4Bad", "NexusPx4API_1", "rel nexus:inputs:imu = </vehicle/Missing>", kind="Scope")
-    vehicle_missing = sv.vehicle(missing_target_dir, root=bad_px4, px4=True)
+    bad_est = sv.prim("EstBad", "StandInEstimatorAPI", "rel nexus:inputs:imu = </vehicle/Missing>", kind="Scope")
+    vehicle_missing = sv.vehicle(missing_target_dir, root=bad_est)
     launch_missing = LaunchConfig().set_vehicle(str(vehicle_missing)).set_scene(sv.SCENE)
     launch_missing.runtime.device = "cpu"
     launch_missing.runtime.clean = True
     with pytest.raises(ValueError, match="Missing"):
         build_from_launch(
             launch_missing,
-            components=sv.components(NexusPx4SitlAPI=_SpyPeer),
+            components=sv.components(StandInEstimatorAPI=sv.estimator(nx.Signal("imu", nx.ImuSample, shape=(1,)))),
+            extra_components=[sv.Controller()],
+            peer_instances=[_SpyPeer()],
             run_dir=tmp_path / "missing_target_run",
-        )
-
-    # Case 3b: scope connection targeting a declared peer prim as a writer fails before peer starts.
-    peer_target_dir = tmp_path / "peer_target"
-    peer_target_dir.mkdir()
-    bad_peer_target = sv.prim(
-        "Px4PeerTarget", "NexusPx4API_1", "rel nexus:inputs:imu = </vehicle/Px4Sitl>", kind="Scope"
-    )
-    vehicle_peer_target = sv.vehicle(peer_target_dir, root=bad_peer_target, px4=True)
-    launch_peer_target = LaunchConfig().set_vehicle(str(vehicle_peer_target)).set_scene(sv.SCENE)
-    launch_peer_target.runtime.device = "cpu"
-    launch_peer_target.runtime.clean = True
-    with pytest.raises(ValueError, match="Px4Sitl"):
-        build_from_launch(
-            launch_peer_target,
-            components=sv.components(NexusPx4SitlAPI=_SpyPeer),
-            run_dir=tmp_path / "peer_target_run",
         )
 
     # Case 4: explicit Peer subclass omitting from_usd raises TypeError naming class and prim.
@@ -358,13 +352,13 @@ def test_scope_components_validate_before_declared_peers_start(tmp_path, warp_cp
 
     valid_dir = tmp_path / "incomplete_peer"
     valid_dir.mkdir()
-    vehicle_valid = sv.vehicle(valid_dir, px4=True)
-    launch_incomplete = LaunchConfig().set_vehicle(str(vehicle_valid)).set_scene(sv.SCENE)
+    vehicle_valid = sv.vehicle(valid_dir)
+    launch_incomplete = LaunchConfig().set_vehicle(str(vehicle_valid)).set_scene(sv.SCENE).set_preset("sitl")
     launch_incomplete.runtime.device = "cpu"
     with pytest.raises(TypeError, match=r"_IncompletePeer.*from_usd"):
         build_from_launch(
             launch_incomplete,
-            components=sv.components(NexusPx4SitlAPI=_IncompletePeer),
+            components=sv.components(px4_sitl=_IncompletePeer),
             run_dir=tmp_path / "incomplete_peer_run",
         )
 
@@ -396,6 +390,7 @@ def test_edited_local_vehicle_file_reloads_cleanly_while_previous_sim_stays_aliv
             str(vehicle_path),
             scene=sv.SCENE,
             device="cpu",
+            components=[sv.Controller()],
             registry=sv.components(NexusCameraAPI=TestCameraSensor),
             run_dir=tmp_path / "run_one",
         )
@@ -409,6 +404,7 @@ def test_edited_local_vehicle_file_reloads_cleanly_while_previous_sim_stays_aliv
             str(vehicle_path),
             scene=sv.SCENE,
             device="cpu",
+            components=[sv.Controller()],
             registry=sv.components(NexusCameraAPI=TestCameraSensor),
             run_dir=tmp_path / "run_two",
         ) as sim_two:
@@ -436,6 +432,8 @@ def test_every_declared_component_receives_deterministic_per_prim_seed(tmp_path,
     seen_seeds: dict[str, int] = {}
 
     class _SeededForce(Component):
+        role = "force"
+
         @classmethod
         def from_usd(cls, ctx, attrs):
             seen_seeds[ctx.prim_path] = ctx.seed
@@ -493,3 +491,103 @@ def test_every_declared_component_receives_deterministic_per_prim_seed(tmp_path,
         "/vehicle/body/LiftB": tree.seed_for("/vehicle/body/LiftB"),
     }
     assert seen_seeds["/vehicle/body/LiftA"] != seen_seeds["/vehicle/body/LiftB"]
+
+
+def test_build_context_deeply_freezes_vehicle_metadata_and_isolates_peer_kwargs(tmp_path, warp_cpu):
+    """Nested ``ctx.vehicle_metadata`` containers are immutable and isolated from peer kwargs and ``TestedConfig``."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+
+    from types import MappingProxyType
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import Catalog, LaunchConfig
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers import Peer
+    from tests.usd import sensor_vehicle as sv
+
+    # 1) Direct BuildContext freezes nested dicts, lists, and sets recursively.
+    raw_meta = {"px4_params": ["MC_ROLL_P=6.5"], "nested": {"flags": {"a", "b"}}}
+    direct_ctx = BuildContext(vehicle_metadata=raw_meta)
+    assert isinstance(direct_ctx.vehicle_metadata, MappingProxyType)
+    assert isinstance(direct_ctx.vehicle_metadata["px4_params"], tuple)
+    assert isinstance(direct_ctx.vehicle_metadata["nested"], MappingProxyType)
+    assert isinstance(direct_ctx.vehicle_metadata["nested"]["flags"], frozenset)
+    with pytest.raises(TypeError):
+        direct_ctx.vehicle_metadata["nested"]["x"] = 1  # type: ignore[index]
+
+    # 2) In a real build, a component's bind(ctx) receives frozen metadata and mutating peer kwargs doesn't alter TestedConfig.
+    veh = sv.vehicle(tmp_path)
+    seen_peer_params: list[list[str]] = []
+
+    class _MetaPeer(Peer):
+        name = "meta_peer"
+        clock = "stepped"
+        uses_instance = False
+        vehicle_metadata_kwargs = MappingProxyType({"px4_params": "params"})
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del ctx
+            inst = cls()
+            params = attrs.get("params")
+            assert isinstance(params, list)
+            params.append("MUTATED_BY_PEER=1")
+            seen_peer_params.append(params)
+            return inst
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _MetaCheckingController(Component):
+        role = "controller"
+
+        def __init__(self) -> None:
+            import warp as wp
+
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+            self.saw_frozen = False
+
+        def bind(self, ctx) -> None:
+            assert isinstance(ctx.vehicle_metadata["px4_params"], tuple)
+            assert ctx.vehicle_metadata["px4_params"] == ("MC_ROLL_P=6.5",)
+            assert isinstance(ctx.vehicle_metadata["nested"], MappingProxyType)
+            self.saw_frozen = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctrl", "host", lambda _t: None, writes=(self.controls,))]
+
+    cat = Catalog.from_dict(
+        {
+            "vehicles": {
+                "meta_v": {
+                    "usd": {"path": str(veh)},
+                    "metadata": {"px4_params": ["MC_ROLL_P=6.5"], "nested": {"group": ["x"]}},
+                }
+            },
+            "scenes": {"s": {"usd": {"path": str(sv.SCENE)}}},
+            "presets": {"with_meta": {"peers": {"meta_peer": {}}}},
+        }
+    )
+    ctrl = _MetaCheckingController()
+    loop = build_from_launch(
+        LaunchConfig(vehicle="meta_v", scene="s", preset="with_meta", runtime={"device": "cpu"}),
+        catalog=cat,
+        components=sv.components(meta_peer=_MetaPeer),
+        extra_components=[ctrl],
+        run_dir=tmp_path / "run_meta_frozen",
+    )
+    try:
+        assert ctrl.saw_frozen is True
+        assert seen_peer_params == [["MC_ROLL_P=6.5", "MUTATED_BY_PEER=1"]]
+        assert loop.settings["vehicle_metadata"]["px4_params"] == ["MC_ROLL_P=6.5"]
+    finally:
+        loop.close()

@@ -53,7 +53,9 @@ def test_astro_max_base_slows_in_level_manual_flight_instead_of_coasting(tmp_pat
     monkeypatch.setenv("NEXUS_PX4_SITL_REF", str(px4_tree))
     monkeypatch.setenv("NEXUS_CACHE_DIR", str(tmp_path / "cache"))
 
-    with nx.Sim("astro_max_base", scene="empty", device="cpu", clean=True, run_dir=tmp_path / "run") as sim:
+    with nx.Sim(
+        "astro_max_base", scene="empty", preset="sitl", device="cpu", clean=True, run_dir=tmp_path / "run"
+    ) as sim:
         sim.start(timeout=120.0)
         body_key = f"vehicle/body/{sim.base_body}"
 

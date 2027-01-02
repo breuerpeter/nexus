@@ -5,7 +5,7 @@ framework package. Install it and run the command-line tool:
 
 ```bash
 uv sync                 # installs the framework
-uv run nexus run --vehicle astro_max_base --scene empty   # fly a vehicle against PX4 SITL
+uv run nexus run --vehicle astro_max_base --scene empty --preset sitl   # fly a vehicle against PX4 SITL
 ```
 
 ## Pre-commit hooks
@@ -94,15 +94,16 @@ The tests run in parallel. The worker count is one per logical CPU, or as many a
 
 A fake is a stand-in in this process that speaks a peer's or service's contract and starts no external process or renderer. `Px4Fake`, in `nexus_uav/_src/peers/px4_sitl/fake.py`, answers each `HIL_SENSOR` with one fixed `HIL_ACTUATOR_CONTROLS` over the Hardware In The Loop (HIL) lockstep. `CompanionFake`, in `nexus_uav/_src/peers/companion/fake.py`, records wired camera frames and optionally exchanges serial heartbeats without `mavp2p`, `mediamtx`, or `ffmpeg`. `RenderStageFake`, in `nexus_uav/_src/vehicle/sensors/rtx/fake.py`, answers each camera or lidar request with a synthetic frame or point cloud and needs no GPU.
 
-A test maps a peer or service to its fake with a row of its own registry. A declared peer uses its schema, and a required service uses the name a class requires it by:
+A test substitutes an explicit peer with its fake directly through `peers=[...]`, and swaps a required
+in-process service such as the RTX render stage through `Registry`:
 
 ```python
 from nexus_uav import Registry, Sim
-from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav.px4 import Px4Fake
 from nexus_uav._src.vehicle.sensors.rtx.fake import RenderStageFake
 
-registry = Registry({"NexusPx4SitlAPI": Px4Fake, "ovrtx": RenderStageFake})
-with Sim("astro_max_fpv", scene="empty", registry=registry) as sim:
+registry = Registry({"ovrtx": RenderStageFake})
+with Sim("astro_max_fpv", scene="empty", preset="sitl", peers=[Px4Fake()], registry=registry) as sim:
     sim.run()
 ```
 

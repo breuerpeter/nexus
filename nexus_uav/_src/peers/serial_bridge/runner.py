@@ -12,10 +12,11 @@ import time
 import tty
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import check_instance, port_free
 
 NAME, DEFAULT_PORT, DEFAULT_PORT_NAME, HOST = "serial_bridge", 5890, "controller", "0.0.0.0"
 RESERVED_PORT_NAMES = frozenset({"hil", "offboard", "gcs", "rtsp", "http", "xrce"})
@@ -58,9 +59,9 @@ def _check_serial(serial: Mapping[str, str] | None) -> tuple[str, str]:
     ends = dict(serial or ())
     if len(ends) != 1:
         msg = (
-            "NexusSerialBridgeAPI wires no serial line; author one nexus:serial:<name> relationship"
+            "serial_bridge has no wired serial line; set target=<peer> or pass one serial endpoint"
             if not ends
-            else f"NexusSerialBridgeAPI supports one wired serial line, got {len(ends)}: {', '.join(sorted(ends))}"
+            else f"serial_bridge supports one wired serial line, got {len(ends)}: {', '.join(sorted(ends))}"
         )
         raise ValueError(msg)
     ((line_name, serial_end),) = ends.items()
@@ -88,6 +89,7 @@ class SerialBridge:
     """Pure-Python Transmission Control Protocol (TCP) to serial byte bridge on the ``Peer`` contract."""
 
     name, clock, static_ports = NAME, "on_request", True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"port", "port_name", "target", "line", "label"})
     instance_free = _InstanceFreeDescriptor()
 
     @classmethod
@@ -97,24 +99,78 @@ class SerialBridge:
         return _make_instance_probe(port)
 
     @classmethod
+    def default_serial_links(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, str]:
+        """Return requested serial link for a preset or command-line serial bridge peer."""
+        cfg = dict(attrs or {})
+        target = cfg.get("target", "px4_sitl")
+        line = str(cfg.get("line", "link")).strip() or "link"
+        return {line: str(target)} if target else {}
+
+    @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> SerialBridge:
-        """Construct the serial bridge peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
-        return cls(**attrs, instance=ctx.run_instance, log_dir=ctx.run_dir, serial=dict(ctx.serial))
+        """Construct the serial bridge peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
+        merged: dict[str, Any] = {
+            **attrs,
+            "instance": ctx.run_instance,
+            "log_dir": ctx.run_dir,
+            "serial": dict(ctx.serial),
+        }
+        return cls(**merged)
+
+    def peer_serial_links(self) -> dict[str, str]:
+        """Return the serial link requested by this serial bridge peer."""
+        return {self._requested_line: self.target} if self.target else {}
+
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def bind_run(self, ctx: Any) -> SerialBridge:
+        """Bind a Python-constructed :class:`SerialBridge` to the run's instance, log dir, and serial link."""
+        serial = (
+            dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else None)
+        )
+        bound = check_instance(ctx.run_instance, owner="serial_bridge")
+        assert bound is not None
+        self.instance = bound
+        self.port = _check_port(self.base_port, self.instance)
+        self.line_name, self.serial_end = _check_serial(serial)
+        self.port_name = _check_port_name(self._init_port_name, line_name=self.line_name)
+        self.log_dir = (
+            Path(self._init_log_dir)
+            if self._init_log_dir is not None
+            else (Path(ctx.run_dir) if ctx.run_dir is not None else None)
+        )
+        return self
 
     def __init__(
         self,
         *,
         port: int = DEFAULT_PORT,
         port_name: str = DEFAULT_PORT_NAME,
-        instance: int = 0,
+        target: str | None = None,
+        line: str = "link",
+        label: str | None = None,
+        instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
-        **run: Any,
     ) -> None:
-        del pin, run
-        self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
-        self.line_name, self.serial_end = _check_serial(serial)
+        del pin
+        self._explicit_instance = check_instance(instance, owner="serial_bridge")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
+        self.target: str | None = None if target is None else (str(target).strip() or None)
+        self._requested_line = str(line).strip() or "link"
+        self.label: str | None = None if label is None else (str(label).strip() or None)
+        self._init_serial = dict(serial) if serial is not None else None
+        self._init_port_name = port_name
+        self._init_log_dir = log_dir
+        self.port, self.base_port, self.instance = _check_port(port, resolved_instance), port, resolved_instance
+        if serial is not None or self.target is None:
+            self.line_name, self.serial_end = _check_serial(serial)
+        else:
+            self.line_name, self.serial_end = self._requested_line, ""
         self.port_name = _check_port_name(port_name, line_name=self.line_name)
         self.log_dir = Path(log_dir) if log_dir is not None else None
         self._server: socket.socket | None = None
@@ -127,6 +183,26 @@ class SerialBridge:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._error: str | None = None
+
+    @property
+    def line(self) -> str:
+        """Resolved serial line name bridged to the TCP listener."""
+        return self.line_name
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive serial bridge settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "port": self.base_port,
+            "port_name": self.port_name,
+            "line": self.line_name,
+        }
+        if self.target is not None:
+            out["target"] = self.target
+        if self.label is not None:
+            out["label"] = self.label
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     def ports(self) -> dict[str, dict[str, Any]]:
         """Return the bridge's served TCP port under :attr:`port_name`, faultable by default."""

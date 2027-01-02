@@ -523,8 +523,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"[px4_policy] vehicle={args.vehicle} scene={args.scene} device={args.device} "
             f"policy={policy_label} hover_thrust={hover:.3f}"
         )
-        with nx.Sim(args.vehicle, scene=args.scene, device=args.device, clean=True, log=True) as sim:
-            attach_default_estimator(sim)
+        with nx.Sim(
+            args.vehicle,
+            scene=args.scene,
+            preset="sitl",
+            device=args.device,
+            components=[TimedGroundTruthEstimator()],
+            clean=True,
+            log=True,
+        ) as sim:
             sim.start(timeout=args.timeout)
             est_path = _find_estimate_path(sim, None)
             with OffboardClient.connect(sim, args.timeout) as op:

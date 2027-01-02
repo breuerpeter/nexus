@@ -20,6 +20,7 @@ import warp as wp
 from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.physics.vehicle import VehicleUsd
 from nexus_uav._src.vehicle.rotors import Rotor, find_rotor_joints, rotors
+from tests.conftest import sim_from_loop
 from tests.vehicle import quad
 from tests.vehicle.quad import ESC, FLIGHT_STEPS, LIFT_CT, MOTOR, PROPELLER, ROOT, WEAK_CT
 from tests.vehicle.quad import author as _author
@@ -239,7 +240,7 @@ def _settled_rotor(path, command: float) -> tuple[dict | None, str | None]:
     try:
         with (
             wp.ScopedDevice("cpu"),
-            Sim._from_loop(quad.build(path, FLIGHT_STEPS, quad.Commands([command] * 4))) as sim,
+            sim_from_loop(quad.build(path, FLIGHT_STEPS, quad.Commands([command] * 4))) as sim,
         ):
             sim.run()
             return {
@@ -368,7 +369,9 @@ def _author_controllers(path, *, controllers, targets, channels=(0, 1, 0, 1), gi
     _author(path, channels=channels, gimbal=gimbal_channel is not None)
     stage = Usd.Stage.Open(str(path))
     for name, schema in controllers:
-        UsdGeom.Scope.Define(stage, f"{ROOT}/{name}").GetPrim().AddAppliedSchema(schema)
+        prim = UsdGeom.Scope.Define(stage, f"{ROOT}/{name}").GetPrim()
+        if schema:
+            prim.AddAppliedSchema(schema)
     for i, target in enumerate(targets):
         if target is not None:
             rel = stage.GetPrimAtPath(f"{ROOT}/rotor_{i}").CreateRelationship("nexus:inputs:controls", custom=False)
@@ -402,12 +405,19 @@ def test_two_controllers_each_drive_rotors_from_channel_zero_with_independent_co
     left, right = f"{ROOT}/Left", f"{ROOT}/Right"
     path = _author_controllers(
         tmp_path / "dual.usda",
-        controllers=(("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI")),
+        controllers=(("Left", "StandInControllerAPI"), ("Right", "StandInControllerAPI")),
         targets=(left, left, right, right),
         gimbal_channel=0,
     )
     left_cmd, right_cmd = (0.2, 0.9), (0.5, 1.0)
-    reg = Registry({"NexusPx4API_1": _const_controller(left_cmd), "StandInControllerAPI": _const_controller(right_cmd)})
+
+    class _SplitController(quad.Commands):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            return quad.Commands(left_cmd if ctx.prim_path == left else right_cmd)
+
+    reg = Registry({"StandInControllerAPI": _SplitController})
     with (
         wp.ScopedDevice("cpu"),
         Sim(str(path), scene=sv.SCENE, device="cpu", max_steps=5, registry=reg, run_dir=tmp_path / "run") as sim,
@@ -418,11 +428,11 @@ def test_two_controllers_each_drive_rotors_from_channel_zero_with_independent_co
 
 
 def test_rotors_orders_multi_controller_and_single_controller_vehicles_deterministically(tmp_path):
-    """`rotors()` orders by controller path then channel, and single-controller vehicles preserve channel order."""
-    left, right, autopilot = f"{ROOT}/Left", f"{ROOT}/Right", f"{ROOT}/Autopilot"
+    """`rotors()` orders by controller path then channel, and unwired Pure Plant vehicles preserve channel order."""
+    left, right = f"{ROOT}/Left", f"{ROOT}/Right"
     dual = _author_controllers(
         tmp_path / "ordered.usda",
-        controllers=(("Right", "NexusPx4API_1"), ("Left", "StandInControllerAPI")),
+        controllers=(("Right", "StandInControllerAPI"), ("Left", "StandInControllerAPI")),
         targets=(right, right, left, left),
         channels=(1, 0, 1, 0),
     )
@@ -434,12 +444,12 @@ def test_rotors_orders_multi_controller_and_single_controller_vehicles_determini
     ]
     single = _author_controllers(
         tmp_path / "single.usda",
-        controllers=(("Autopilot", "NexusPx4API_1"),),
+        controllers=(),
         targets=(None, None, None, None),
         channels=(3, 2, 1, 0),
     )
     assert [(r.body, r.controller, r.channel) for r in rotors(single)] == [
-        (f"{ROOT}/rotor_{3 - ch}", autopilot, ch) for ch in range(4)
+        (f"{ROOT}/rotor_{3 - ch}", None, ch) for ch in range(4)
     ]
 
 
@@ -447,11 +457,11 @@ def test_two_escs_on_one_controller_sharing_a_channel_fail_naming_both_and_the_c
     """Duplicate channels on one controller, unresolved and explicit collisions, and multi-target ESCs all fail."""
     left, right, autopilot = f"{ROOT}/Left", f"{ROOT}/Right", f"{ROOT}/Autopilot"
     r0, r1, r2, r3 = (f"{ROOT}/rotor_{i}" for i in range(4))
-    dual = (("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI"))
-    one = (("Autopilot", "NexusPx4API_1"),)
+    dual = (("Left", "StandInControllerAPI"), ("Right", "StandInControllerAPI"))
+    one = (("Autopilot", "StandInControllerAPI"),)
     cases = [
         ("dup_right", dual, (left, left, right, right), (0, 1, 0, 0), (r2, r3, "channel 0", right)),
-        ("mixed_single", one, (autopilot, None, None, None), (0, 0, 2, 3), (r0, r1, "channel 0", autopilot)),
+        ("mixed_single", one, (autopilot, None, None, None), (0, 0, 2, 3), (r0, r1, "channel 0")),
         ("exp_then_none", dual, (left, None, right, right), (0, 0, 1, 2), (r0, r1, "channel 0")),
         ("none_then_exp", dual, (None, left, right, right), (0, 0, 1, 2), (r0, r1, "channel 0")),
         ("multi_target", dual, ((left, right), left, right, right), (0, 1, 0, 1), (r0, left, right)),
@@ -475,7 +485,7 @@ def test_single_controller_consumers_reject_multi_controller_rotors(tmp_path):
     for label, channels in (("overlapping", (0, 1, 0, 1)), ("disjoint", (2, 3, 0, 1))):
         path = _author_controllers(
             tmp_path / f"{label}.usda",
-            controllers=(("Left", "NexusPx4API_1"), ("Right", "StandInControllerAPI")),
+            controllers=(("Left", None), ("Right", None)),
             targets=(left, left, right, right),
             channels=channels,
             gimbal_channel=0 if label == "overlapping" else None,

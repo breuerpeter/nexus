@@ -19,12 +19,10 @@ pytest.importorskip("pxr")
 
 import warp as wp
 
-import nexus_uav as nx
 from nexus_uav._src.core.interfaces import Component, Stage
-from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
-from tests.conftest import fly_recorded
+from tests.conftest import fly_recorded, sim_from_loop
 from tests.usd import sensor_vehicle as sv
 
 DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.gpu)]
@@ -51,6 +49,7 @@ FALL_FROM = (0.0, 0.0, 10.0)
 class _TickWriter(Component):
     """A controller named `standin` whose host stage writes the tick's step index into each of its 16 controls."""
 
+    role = "controller"
     name = "standin"
 
     def __init__(self, **kwargs):
@@ -72,6 +71,8 @@ class _TickWriter(Component):
 
 class _DeviceOnly(Component):
     """A controller whose one stage is a device stage that commands nothing."""
+
+    role = "controller"
 
     def __init__(self, **kwargs):
         self.controls = Signal("controls", wp.float32, shape=(1, 4))
@@ -140,8 +141,8 @@ def _build(tmp_path, body: str, *, device: str = "cpu", controller=None, estimat
     stand-in that commands nothing, over `estimator`, by default the passthrough. `fall_from`, a position,
     places the vehicle there in free flight.
     """
-    registry = sv.components() if controller is None else sv.components(NexusPx4API_1=controller)
-    loop = sv.build(sv.vehicle(tmp_path, body), device=device, components=registry, fall_from=fall_from)
+    ctrl = sv.Controller() if controller is None else controller()
+    loop = sv.build(sv.vehicle(tmp_path, body), device=device, controller=ctrl, fall_from=fall_from)
     loop.estimators.append(GroundTruthEstimator() if estimator is None else estimator)
     return loop
 
@@ -149,7 +150,7 @@ def _build(tmp_path, body: str, *, device: str = "cpu", controller=None, estimat
 @contextlib.contextmanager
 def _flown(loop, ticks: int):
     """`loop` hosted by `Sim` and stepped `ticks` ticks, open for a test to read, then closed."""
-    with nx.Sim._from_loop(loop) as sim:
+    with sim_from_loop(loop) as sim:
         for _ in range(ticks):
             assert sim.step()
         yield sim
@@ -307,7 +308,7 @@ def test_a_historys_key_is_its_writers_path_then_the_signals_name_and_the_clock_
         [
             *currents,
             *esc_signals,
-            "vehicle/controllers/controller/controls",
+            "vehicle/controllers/standin/controls",
             "vehicle/estimators/truth/estimate",
             "vehicle/estimators/truth/wind",
             "vehicle/sensors/imu/imu",
@@ -420,7 +421,7 @@ def test_an_input_no_component_writes_keeps_no_history(tmp_path):
     """
     from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
 
-    loop = sv.build(sv.vehicle(tmp_path, IMU, px4=True), components=Registry(), peers={"px4_sitl": Px4Fake})
+    loop = sv.build(sv.vehicle(tmp_path, IMU), preset="sitl", peers=[Px4Fake()])
     with _flown(loop, 3):
         keys = sorted(k for k in loop.recorder.histories if k.endswith("gps"))
 

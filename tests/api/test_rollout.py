@@ -9,11 +9,12 @@ from pxr import Gf, Sdf, Usd, UsdGeom
 
 import nexus_uav as nx
 from nexus_uav._src.build.assembly import elements as build_elements
-from nexus_uav._src.core import Clock, Loop, Registry
+from nexus_uav._src.core import Clock, Loop
 from nexus_uav._src.physics import NewtonPhysics, VehicleUsd
 from nexus_uav._src.recording import Recorder
 from nexus_uav._src.vehicle.forces import STANDARD_AIR_DENSITY
 from nexus_uav._src.vehicle.rotors import rotors, vehicle_rotors
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 from tests.vehicle import quad
 
@@ -413,7 +414,6 @@ def _state(pos, yaws=None, lin=None, ang=None, w=None) -> nx.RolloutState:
 def _quad_usd(tmp_path, name: str, *, drag=None, batteries=None, esc=None, edit=None):
     path = quad.author(tmp_path / name, esc=esc)
     st = Usd.Stage.Open(str(path))
-    UsdGeom.Scope.Define(st, f"{quad.ROOT}/Controller").GetPrim().AddAppliedSchema("NexusPx4API_1")
     if drag is not None:
         b = st.GetPrimAtPath(f"{quad.ROOT}/body")
         b.ApplyAPI("NexusDragAPI")
@@ -467,8 +467,13 @@ def _sim_traj(sim: nx.Sim) -> dict[str, np.ndarray]:
 def _sim_ref(usd, trace: np.ndarray, init: nx.RolloutState | None = None, *, dt=0.004, substeps=1, use_cpu=True):
     with wp.ScopedDevice("cpu"):
         if init is None:
-            reg = Registry({"NexusPx4API_1": _replay_cls(trace)})
-            with nx.Sim(str(usd), scene=sv.SCENE, device="cpu", max_steps=len(trace), registry=reg) as sim:
+            with nx.Sim(
+                str(usd),
+                scene=sv.SCENE,
+                device="cpu",
+                max_steps=len(trace),
+                components=[_replay_cls(trace)()],
+            ) as sim:
                 sim.start()
                 tr0 = _sim_traj(sim)
                 sim.run()
@@ -491,7 +496,7 @@ def _sim_ref(usd, trace: np.ndarray, init: nx.RolloutState | None = None, *, dt=
             clock=Clock(dt), physics=phys, commands=c, actuators=a, forces=f, sensors=[],
             controllers=[_replay_cls(trace)()], connections=links, recorder=Recorder(), max_steps=len(trace), physics_substeps=substeps,
         )  # fmt: skip
-        with nx.Sim._from_loop(loop) as sim:
+        with sim_from_loop(loop) as sim:
             sim.run()
             return init, _sim_traj(sim)
 
@@ -666,3 +671,1123 @@ def test_rollout_open_loop_bus_voltage_override_and_validation(tmp_path) -> None
     )  # fmt: skip
     with pytest.raises(ValueError, match="aero_hforce"):
         _roll(bad_prop, init, cmds)
+
+
+@wp.kernel
+def _rollout_upward_boost(
+    bodies: wp.array(dtype=wp.int32),
+    force_z: float,
+    body_f: wp.array(dtype=wp.spatial_vector),
+):
+    bi = bodies[wp.tid()]
+    wp.atomic_add(body_f, bi, wp.spatial_vector(w=wp.vec3(0.0, 0.0, force_z), v=wp.vec3(0.0, 0.0, 0.0)))
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_tier1_python_force_component_and_role_guard(tmp_path) -> None:
+    """``rollout_open_loop(..., components=[...])`` binds custom Python force models and rejects controllers."""
+
+    class _RolloutBoost(nx.Component):
+        role = "force"
+        name = "rollout_boost"
+
+        def __init__(self, force_z: float) -> None:
+            self.force_z = float(force_z)
+            self._bodies: wp.array | None = None
+
+        def bind(self, ctx) -> None:
+            indices = [i for i, lbl in enumerate(ctx.model.body_label) if lbl.endswith("/body")]
+            self._bodies = wp.array(indices, dtype=wp.int32, device=ctx.model.device)
+
+        def stages(self) -> list[nx.Stage]:
+            return [nx.Stage("boost", "device", self._apply)]
+
+        def _apply(self, tick) -> None:
+            assert self._bodies is not None
+            wp.launch(
+                _rollout_upward_boost,
+                dim=len(self._bodies),
+                inputs=(self._bodies, self.force_z, tick.state.body_f),
+                device=self._bodies.device,
+            )
+
+    class _BadController(nx.Component):
+        role = "controller"
+
+        def stages(self) -> list[nx.Stage]:
+            return [nx.Stage("act", "host", lambda _t: None)]
+
+    vehicle_path = sv.vehicle(tmp_path)
+    init = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 5.0], [1.0, 0.0, 5.0]], dtype=np.float32),
+        orientation=np.stack([_frd_upright_quat(0.0), _frd_upright_quat(0.0)]),
+        linear_velocity=np.zeros((2, 3), dtype=np.float32),
+        angular_velocity=np.zeros((2, 3), dtype=np.float32),
+        rotor_speeds=np.full((2, 4), 200.0, dtype=np.float32),
+    )
+    cmds = np.full((15, 4), 0.2, dtype=np.float32)
+
+    base = nx.rollout_open_loop(vehicle_path, init, cmds, dt=0.004, scene=sv.SCENE, device="cpu")
+    boosted = nx.rollout_open_loop(
+        vehicle_path,
+        init,
+        cmds,
+        dt=0.004,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_RolloutBoost(force_z=200.0)],
+    )
+    assert np.all(boosted.position[:, -1, 2] > base.position[:, -1, 2] + 0.02)
+
+    with pytest.raises(ValueError, match="controller"):
+        nx.rollout_open_loop(
+            vehicle_path,
+            init,
+            cmds,
+            dt=0.004,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_BadController()],
+        )
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_rollout_open_loop_pathlike_layer_prefers_local_file_over_named_catalog_entry(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` treats ``Path`` layer arguments as local files even when a named layer matches."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    from pathlib import Path
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    _quad_usd(proj, "quad.usda")
+    cat_layer = proj / "cat_cal.usda"
+    cat_layer.write_text(
+        '#usda 1.0\nover "Vehicle"\n{\n    over "rotor_0"\n    {\n        float nexus:aeroHforce = -0.5\n    }\n}\n'
+    )
+    local_target = proj / "local_cal.usda"
+    local_target.write_text(
+        '#usda 1.0\nover "Vehicle"\n{\n    over "rotor_0"\n    {\n        float nexus:busVoltage = 30.0\n    }\n}\n'
+    )
+    local_cal = proj / "calibration"
+    local_cal.symlink_to(local_target)
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  q:\n    usd: { path: quad.usda }\n"
+        "layers:\n"
+        "  calibration:\n    usd: { path: cat_cal.usda }\n"
+        "scenes:\n"
+        f"  s:\n    usd: {{ path: {sv.SCENE!r} }}\n"
+    )
+    monkeypatch.chdir(proj)
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.6, dtype=np.float32)
+
+    # Named entry 'calibration' authors invalid negative aeroHforce and fails; Path('calibration') uses local file.
+    with pytest.raises(ValueError, match="aero_hforce"):
+        nx.rollout_open_loop("q", init, cmds, scene="s", catalog=str(cat), layers=["calibration"], device="cpu")
+
+    res_base = nx.rollout_open_loop("q", init, cmds, scene="s", catalog=str(cat), device="cpu")
+    res_plural = nx.rollout_open_loop(
+        "q", init, cmds, scene="s", catalog=str(cat), layers=[Path("calibration")], device="cpu"
+    )
+    res_singular = nx.rollout_open_loop(
+        "q", init, cmds, scene="s", catalog=str(cat), layer=Path("calibration"), device="cpu"
+    )
+    np.testing.assert_array_equal(res_plural.rotor_speeds, res_singular.rotor_speeds)
+    assert float(res_plural.rotor_speeds[0, -1, 0]) > float(res_base.rotor_speeds[0, -1, 0]) + 5.0
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_usdz_cache_dir_propagation_stays_inside_explicit_cache_with_readonly_home(tmp_path, monkeypatch) -> None:
+    """``read_stage``, ``rollout_open_loop``, and ``build_from_launch`` honor ``cache_dir`` and hash each ``.usdz`` once."""
+    pytest.importorskip("newton")
+    pytest.importorskip("pxr")
+    import zipfile
+    from pathlib import Path
+
+    from nexus_uav._src.build.launch import build_from_launch
+    from nexus_uav._src.config import LaunchConfig
+    from nexus_uav._src.usd import snapshot as snap_mod
+    from nexus_uav._src.usd.reader import read_stage
+
+    ro_home = tmp_path / "ro_home"
+    ro_xdg = tmp_path / "ro_xdg"
+    ro_home.mkdir()
+    ro_xdg.mkdir()
+    ro_home.chmod(0o555)
+    ro_xdg.chmod(0o555)
+    monkeypatch.setenv("HOME", str(ro_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(ro_xdg))
+    monkeypatch.delenv("NEXUS_ASSET_CACHE", raising=False)
+
+    try:
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        veh_usda = _quad_usd(src_dir, "quad.usda")
+        veh_usdz = src_dir / "quad.usdz"
+        with zipfile.ZipFile(veh_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(veh_usda, arcname="quad.usda")
+
+        scene_usdz = src_dir / "scene.usdz"
+        with zipfile.ZipFile(scene_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(Path(sv.SCENE), arcname="scene.usda")
+
+        no_origin_usdz = src_dir / "no_origin_scene.usdz"
+        with zipfile.ZipFile(no_origin_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "scene.usda",
+                '#usda 1.0\n(\n    defaultPrim = "World"\n    upAxis = "Z"\n    metersPerUnit = 1\n)\n'
+                'def Xform "World" {}\n',
+            )
+
+        explicit_cache = tmp_path / "writable_cache"
+        stage_data = read_stage(veh_usdz, cache_dir=explicit_cache)
+        assert stage_data.declarations
+
+        # A content-addressed cache archive (<cache>/<sha256>/<file>.usdz) hashes once and skips duplicate copies.
+        veh_sha = snap_mod._sha256_file(veh_usdz)
+        cached_usdz = explicit_cache / veh_sha / "quad.usdz"
+        cached_usdz.parent.mkdir(parents=True, exist_ok=True)
+        cached_usdz.write_bytes(veh_usdz.read_bytes())
+        hash_calls = 0
+        real_hash = snap_mod._sha256_file
+
+        def _count_hash(path: Path) -> str:
+            nonlocal hash_calls
+            hash_calls += 1
+            return real_hash(path)
+
+        monkeypatch.setattr(snap_mod, "_sha256_file", _count_hash)
+        snap = snap_mod.snapshot_usdz(cached_usdz, cache_dir=explicit_cache)
+        assert snap == cached_usdz.resolve()
+        assert hash_calls == 1
+        monkeypatch.setattr(snap_mod, "_sha256_file", real_hash)
+
+        init = _state([[0, 0, 10]])
+        cmds = np.full((3, 4), 0.4, dtype=np.float32)
+        res = nx.rollout_open_loop(veh_usdz, init, cmds, scene=scene_usdz, device="cpu", cache_dir=explicit_cache)
+        assert res.position.shape == (1, 4, 3)
+
+        # Scene .usdz missing PhysicsScene triggers world.missing_origin() strictly within explicit_cache.
+        with pytest.raises(ValueError, match="PhysicsScene"):
+            build_from_launch(
+                LaunchConfig(vehicle=str(veh_usdz), scene=str(no_origin_usdz), runtime={"device": "cpu"}),
+                cache_dir=explicit_cache,
+                components=sv.components(),
+                extra_components=[sv.Controller()],
+                run_dir=tmp_path / "run_no_origin",
+            )
+    finally:
+        ro_home.chmod(0o755)
+        ro_xdg.chmod(0o755)
+
+
+def test_rollout_open_loop_rejects_duplicate_component_name_with_usd_plant(tmp_path) -> None:
+    """``rollout_open_loop(components=[...])`` is add-only and rejects ``(role, name)`` collisions with stage prims."""
+    from pxr import Sdf, Usd, UsdGeom
+
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    bat = {"name": "Battery", "capacity": 0.5, "resistance": 0.08, "initial_charge": 0.5}
+    usd = _quad_usd(tmp_path, "dup_rollout_plant.usda", batteries=[bat])
+    stage = Usd.Stage.Open(str(usd))
+    imu_prim = UsdGeom.Sphere.Define(stage, f"{quad.ROOT}/body/Imu").GetPrim()
+    imu_prim.AddAppliedSchema("NexusImuAPI")
+    imu_prim.CreateAttribute("nexus:rate", Sdf.ValueTypeNames.Float).Set(250.0)
+    stage.GetRootLayer().Save()
+
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+
+    class _NamedComp(Component):
+        def __init__(self, role: str, label: str) -> None:
+            self.role = role
+            self.name = label
+
+        def stages(self) -> list[Stage]:
+            return [Stage("noop", "host", lambda _t: None)]
+
+    with pytest.raises(ValueError, match=r"duplicate 'command' component name 'Battery'.*OpenUSD layer"):
+        _roll(usd, init, cmds, components=[_NamedComp("command", "Battery")])
+    with pytest.raises(ValueError, match=r"duplicate 'force' component name 'rotor_0'.*Registry"):
+        _roll(usd, init, cmds, components=[_NamedComp("force", "rotor_0")])
+    with pytest.raises(ValueError, match=r"duplicate 'sensor' component name 'imu'.*Registry"):
+        _roll(usd, init, cmds, components=[_NamedComp("sensor", "imu")])
+
+
+def test_rollout_open_loop_rejects_components_requiring_peers(tmp_path) -> None:
+    """``rollout_open_loop`` starts no peers and rejects components declaring ``requires`` with a pointer to ``Sim``."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "peer_req_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+
+    class _PeerBackedSensor(Component):
+        role = "sensor"
+        name = "rtx_cam"
+        requires = ("ovrtx",)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", lambda _tick: None)]
+
+    with pytest.raises(ValueError, match=r"starts no peers.*'ovrtx'.*Sim"):
+        _roll(usd, init, cmds, components=[_PeerBackedSensor()])
+
+
+def test_rollout_open_loop_calls_component_close_and_populates_seed(tmp_path) -> None:
+    """``rollout_open_loop`` invokes ``Component.close()`` on normal and error exits and sets distinct ``ctx.seed``."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "close_seed.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.5, dtype=np.float32)
+    closed: list[str] = []
+
+    class _SeedProbe(Component):
+        role = "sensor"
+
+        def __init__(self, label: str, *, fail_on_step: int | None = None, fail_close: bool = False) -> None:
+            self.name = label
+            self.bound_prim: str | None = "unset"
+            self.bound_seed: int = 0
+            self.bound_inputs: dict[str, tuple[str, ...]] = {"stale": ("x",)}
+            self._fail_on_step = fail_on_step
+            self._fail_close = fail_close
+            self._step = 0
+
+        def bind(self, ctx) -> None:
+            self.bound_prim = ctx.prim_path
+            self.bound_seed = ctx.seed
+            self.bound_inputs = dict(ctx.inputs)
+
+        def _sense(self, _tick) -> None:
+            self._step += 1
+            if self._fail_on_step is not None and self._step >= self._fail_on_step:
+                raise RuntimeError("injected close test error")
+
+        def close(self) -> None:
+            closed.append(self.name)
+            if self._fail_close:
+                raise RuntimeError("close failure")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", self._sense)]
+
+    s_a, s_b = _SeedProbe("probe_a"), _SeedProbe("probe_b", fail_close=True)
+    _roll(usd, init, cmds, components=[s_a, s_b])
+    assert s_a.bound_prim is None and s_b.bound_prim is None
+    assert s_a.bound_inputs == {} and s_b.bound_inputs == {}
+    assert s_a.bound_seed != 0 and s_b.bound_seed != 0 and s_a.bound_seed != s_b.bound_seed
+    # Raising inside one close() still lets remaining components close cleanly.
+    assert set(closed) == {"probe_a", "probe_b"}
+
+    closed.clear()
+    with pytest.raises(RuntimeError, match="injected close test error"):
+        _roll(usd, init, cmds, components=[_SeedProbe("ok_probe"), _SeedProbe("boom_probe", fail_on_step=2)])
+    assert set(closed) == {"ok_probe", "boom_probe"}
+
+
+def test_rollout_open_loop_raises_when_host_stage_returns_false(tmp_path) -> None:
+    """A host stage returning ``False`` causes ``rollout_open_loop`` to raise ``RuntimeError`` instead of truncating."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "uncommitted.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.5, dtype=np.float32)
+
+    class _DroppingSensor(Component):
+        role = "sensor"
+        name = "dropper"
+
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def _sense(self, _tick):
+            self._calls += 1
+            return False if self._calls == 3 else None
+
+        def stages(self) -> list[Stage]:
+            return [Stage("drop_sense", "host", self._sense)]
+
+    with pytest.raises(RuntimeError, match=r"did not commit.*dropper"):
+        _roll(usd, init, cmds, components=[_DroppingSensor()])
+
+
+def test_rollout_open_loop_adds_python_battery_to_battery_free_vehicle(tmp_path) -> None:
+    """Adding a Python component writing ``(N,)`` ``bus_voltage`` to a battery-free vehicle drives modular ESCs cleanly."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd_no_bat = _quad_usd(tmp_path, "no_bat_add_py.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((60, 4), 0.7, dtype=np.float32)
+
+    class _FixedBusVoltage(Component):
+        role = "command"
+        name = "py_battery"
+
+        def __init__(self, volts: float) -> None:
+            self._volts = float(volts)
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    low_v = _roll(usd_no_bat, init, cmds, components=[_FixedBusVoltage(12.0)])
+    high_v = _roll(usd_no_bat, init, cmds, components=[_FixedBusVoltage(30.0)])
+    assert float(high_v.rotor_speeds[0, -1].mean()) > float(low_v.rotor_speeds[0, -1].mean()) + 150.0
+    assert float(high_v.position[0, -1, 2]) > float(low_v.position[0, -1, 2]) + 0.15
+
+
+def test_rollout_open_loop_exposes_per_rotor_signals_when_component_requests_them(tmp_path) -> None:
+    """A Python sensor requesting ``voltage`` from ``rotor_0`` switches a battery-free quad to modular propulsion."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd_no_bat = _quad_usd(tmp_path, "rotor_sig_probe.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((6, 4), 0.5, dtype=np.float32)
+    seen_voltages: list[float] = []
+
+    class _VoltageProbe(Component):
+        role = "sensor"
+        name = "volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def _sense(self, _tick) -> None:
+            seen_voltages.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
+
+    res = _roll(usd_no_bat, init, cmds, components=[_VoltageProbe()])
+    assert res.position.shape == (1, 7, 3)
+    assert len(seen_voltages) == 6
+    assert all(v > 1.0 for v in seen_voltages)
+
+
+def test_rollout_open_loop_explicit_bus_voltage_overrides_python_battery_without_ambiguity(tmp_path) -> None:
+    """Passing explicit ``bus_voltage=`` overrides a Python battery cleanly just as it bypasses authored packs."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd_no_bat = _quad_usd(tmp_path, "bus_override_py_bat.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((25, 4), 0.65, dtype=np.float32)
+
+    class _FixedBusVoltage(Component):
+        role = "command"
+        name = "py_battery"
+
+        def __init__(self, volts: float) -> None:
+            self._volts = float(volts)
+            self._buf: wp.array | None = None
+            self._sig: Signal | None = None
+
+        def bind(self, ctx) -> None:
+            self._buf = wp.full((ctx.num_envs,), self._volts, dtype=wp.float32)
+            self._sig = Signal("bus_voltage", wp.float32, shape=(ctx.num_envs,))
+
+        def stages(self) -> list[Stage]:
+            assert self._sig is not None and self._buf is not None
+            return [Stage("py_bat", "host", lambda _t: self._sig.write(self._buf), writes=(self._sig,))]
+
+    ref = _roll(usd_no_bat, init, cmds, bus_voltage=22.0)
+    with_py = _roll(usd_no_bat, init, cmds, bus_voltage=22.0, components=[_FixedBusVoltage(10.0)])
+    np.testing.assert_allclose(with_py.rotor_speeds, ref.rotor_speeds, atol=1e-4)
+    np.testing.assert_allclose(with_py.position, ref.position, atol=1e-5)
+
+
+def test_rollout_open_loop_component_inputs_keeps_motor_wired_to_own_esc(tmp_path) -> None:
+    """An added Python sensor requesting ``rotor_1`` voltage keeps ``rotor_0``'s motor wired to ``rotor_0``'s ESC."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "cross_volt_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.tile(np.array([[0.1, 0.9, 0.5, 0.5]], dtype=np.float32), (25, 1))
+    seen_voltages: list[float] = []
+
+    class _CrossRotorVoltageProbe(Component):
+        role = "sensor"
+        name = "rotor1_volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_1",)}
+
+        def _sense(self, _tick) -> None:
+            seen_voltages.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("volt_probe", "host", self._sense, reads=(self.voltage,))]
+
+    ref = _roll(usd, init, cmds)
+    with_probe = _roll(usd, init, cmds, components=[_CrossRotorVoltageProbe()])
+    # Rotor 0's motor kept rotor 0's low ESC voltage (not hijacked to rotor 1's 0.9 throttle).
+    np.testing.assert_allclose(with_probe.rotor_speeds, ref.rotor_speeds, atol=1e-3)
+    assert float(with_probe.rotor_speeds[0, -1, 1]) > float(with_probe.rotor_speeds[0, -1, 0]) + 150.0
+    # The probe received rotor 1's high voltage (~0.9 * bus) instead of rotor 0's low voltage (~0.1 * bus).
+    assert len(seen_voltages) == 25
+    assert all(v > 10.0 for v in seen_voltages)
+
+
+def test_rollout_open_loop_connects_components_after_engine_build_and_closes_on_connect_error(tmp_path) -> None:
+    """``rollout_open_loop`` connects components after ``engine.build()`` and closes earlier ones on failure."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "connect_after_build.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.2, dtype=np.float32)
+    seen_initial: list[float] = []
+    closed_events: list[str] = []
+
+    class _WriteInConnectSensor(Component):
+        role = "sensor"
+        name = "seed_sensor"
+
+        def __init__(self) -> None:
+            self.out = Signal("seed_val", wp.float32, shape=(1,))
+
+        def connect(self, links) -> None:
+            del links
+            # engine.build() allocates Signal.buffer before connect() runs.
+            self.out.write(wp.full((1,), 7.5, dtype=wp.float32, device="cpu"))
+
+        def close(self) -> None:
+            closed_events.append("seed_sensor")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("seed", "host", lambda _t: None, writes=(self.out,))]
+
+    class _ReadSeedEstimator(Component):
+        role = "estimator"
+        name = "seed_reader"
+
+        def __init__(self) -> None:
+            self.inp = Signal("seed_val", wp.float32, shape=(1,))
+
+        def _read(self, _tick) -> None:
+            seen_initial.append(float(np.asarray(self.inp.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("read_seed", "host", self._read, reads=(self.inp,))]
+
+    _roll(usd, init, cmds, components=[_WriteInConnectSensor(), _ReadSeedEstimator()])
+    assert seen_initial and all(abs(v - 7.5) < 1e-4 for v in seen_initial)
+    assert closed_events == ["seed_sensor"]
+
+    closed_events.clear()
+
+    class _FailingConnectEstimator(Component):
+        role = "estimator"
+        name = "boom_est"
+
+        def connect(self, links) -> None:
+            del links
+            raise RuntimeError("connect boom")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("boom", "host", lambda _t: None)]
+
+    with pytest.raises(RuntimeError, match="connect boom"):
+        _roll(usd, init, cmds, components=[_WriteInConnectSensor(), _FailingConnectEstimator()])
+    assert closed_events == ["seed_sensor"]
+
+
+def test_rollout_open_loop_rejects_guidance_component_before_building_physics(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` rejects ``role='guidance'`` upfront before constructing physics."""
+    from nexus_uav._src.api import rollout as rollout_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "guidance_reject.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.2, dtype=np.float32)
+
+    class _DummyGuidance(Component):
+        role = "guidance"
+        name = "wp_guidance"
+
+        def stages(self) -> list[Stage]:
+            return [Stage("guide", "host", lambda _t: None)]
+
+    def _boom_physics(*args, **kwargs):
+        raise AssertionError("NewtonPhysics must not construct when guidance is rejected upfront")
+
+    monkeypatch.setattr(rollout_mod, "NewtonPhysics", _boom_physics)
+    with pytest.raises(ValueError, match=r"guidance.*Sim"):
+        _roll(usd, init, cmds, components=[_DummyGuidance()])
+
+
+def test_rollout_open_loop_custom_rotor_class_uses_modular_propulsion_with_or_without_probe(
+    tmp_path, monkeypatch
+) -> None:
+    """Overriding ``NexusMotorAPI`` selects modular propulsion unconditionally so probes never alter dynamics."""
+    from nexus_uav._src.core import registry as reg_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.actuators.motor import Motor
+
+    class _HighResistanceMotor(Motor):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            scaled = {**attrs, "resistance": float(attrs.get("resistance", 0.1)) * 5.0}
+            return super().from_usd(ctx, scaled)
+
+    class _VoltageProbe(Component):
+        role = "sensor"
+        name = "volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def stages(self) -> list[Stage]:
+            return [Stage("probe", "host", lambda _t: None, reads=(self.voltage,))]
+
+    usd = _quad_usd(tmp_path, "custom_motor_rollout.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((30, 4), 0.7, dtype=np.float32)
+
+    default_res = _roll(usd, init, cmds)
+    custom_no_probe = _roll(usd, init, cmds, registry=Registry({"NexusMotorAPI": _HighResistanceMotor}))
+    custom_with_probe = _roll(
+        usd,
+        init,
+        cmds,
+        registry=Registry({"NexusMotorAPI": _HighResistanceMotor}),
+        components=[_VoltageProbe()],
+    )
+
+    # Custom motor must actually run (higher resistance => noticeably slower rotor spin than default fused propulsion).
+    assert float(default_res.rotor_speeds[0, -1].mean()) > float(custom_no_probe.rotor_speeds[0, -1].mean()) + 25.0
+    # Adding a passive voltage probe must not change simulated dynamics.
+    np.testing.assert_allclose(custom_no_probe.rotor_speeds, custom_with_probe.rotor_speeds, atol=1e-4)
+    np.testing.assert_allclose(custom_no_probe.position, custom_with_probe.position, atol=1e-5)
+
+    # Process-level register() override selects modular propulsion identically too.
+    monkeypatch.setitem(reg_mod._CUSTOM_ENTRIES, "NexusMotorAPI", _HighResistanceMotor)
+    registered_res = _roll(usd, init, cmds)
+    np.testing.assert_allclose(registered_res.rotor_speeds, custom_no_probe.rotor_speeds, atol=1e-4)
+    np.testing.assert_allclose(registered_res.position, custom_no_probe.position, atol=1e-5)
+
+
+def test_rollout_open_loop_rejects_cross_wired_voltage_even_with_voltage_probe(tmp_path) -> None:
+    """Cross-wired ``nexus:inputs:voltage`` fails loudly even when a passive voltage probe triggers modular mode."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    class _VoltageProbe(Component):
+        role = "sensor"
+        name = "volt_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def stages(self) -> list[Stage]:
+            return [Stage("probe", "host", lambda _t: None, reads=(self.voltage,))]
+
+    usd = _quad_usd(
+        tmp_path,
+        "cross_wired_with_probe.usda",
+        edit=lambda s: s.GetPrimAtPath(f"{quad.ROOT}/rotor_1")
+        .CreateRelationship("nexus:inputs:voltage")
+        .SetTargets([f"{quad.ROOT}/rotor_0"]),
+    )
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+
+    with pytest.raises(ValueError, match="cross-wired nexus:inputs:voltage"):
+        _roll(usd, init, cmds, components=[_VoltageProbe()])
+
+
+def test_rollout_open_loop_sensor_receives_trace_controls_on_fused_and_modular_paths(tmp_path) -> None:
+    """A Python sensor requesting ``controls`` via ``component_inputs`` resolves ``_TraceController`` on both paths."""
+    from nexus_uav._src.api.rollout import _needs_modular_rotors
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.usd.reader import read_stage
+    from nexus_uav._src.vehicle.rotors import single_controller_rotors
+
+    class _ControlsProbe(Component):
+        role = "sensor"
+        name = "controls_probe"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+            self.seen: list[np.ndarray] = []
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"controls": ("*",)}
+
+        def _sense(self, _tick) -> None:
+            self.seen.append(np.asarray(self.controls.read(), dtype=np.float32).reshape(4).copy())
+
+        def stages(self) -> list[Stage]:
+            return [Stage("controls_probe", "host", self._sense, reads=(self.controls,))]
+
+    init = _state([[0, 0, 10]])
+    cmds = np.array(
+        [
+            [0.20, 0.30, 0.40, 0.50],
+            [0.25, 0.35, 0.45, 0.55],
+            [0.30, 0.40, 0.50, 0.60],
+            [0.35, 0.45, 0.55, 0.65],
+            [0.40, 0.50, 0.60, 0.70],
+        ],
+        dtype=np.float32,
+    )
+
+    # 1) Battery-free vehicle (fused path).
+    usd_fused = _quad_usd(tmp_path, "controls_probe_fused.usda")
+    probe_fused = _ControlsProbe()
+    declared_fused = single_controller_rotors(read_stage(usd_fused), consumer="test")
+    assert not _needs_modular_rotors([(probe_fused, "sensor", "controls_probe")], declared_fused)
+    _roll(usd_fused, init, cmds, components=[probe_fused])
+    assert len(probe_fused.seen) == len(cmds)
+    np.testing.assert_allclose(np.stack(probe_fused.seen, axis=0), cmds, atol=1e-6)
+
+    # 2) Battery-backed vehicle (modular path).
+    bat = {"name": "Battery", "capacity": 1.0, "resistance": 0.05, "initial_charge": 0.8}
+    usd_mod = _quad_usd(tmp_path, "controls_probe_mod.usda", batteries=[bat])
+    probe_mod = _ControlsProbe()
+    _roll(usd_mod, init, cmds, components=[probe_mod])
+    assert len(probe_mod.seen) == len(cmds)
+    np.testing.assert_allclose(np.stack(probe_mod.seen, axis=0), cmds, atol=1e-6)
+
+
+def test_rollout_open_loop_forwards_build_ctx_and_seedtree_to_declared_elements(tmp_path) -> None:
+    """Custom ``Registry`` element classes receive actual ``dt``, ``seed``, and ``physics`` on both paths."""
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.actuators.motor import Motor
+    from nexus_uav._src.vehicle.forces.drag import AirframeDrag
+
+    seen_motor_ctxs: list[tuple[float, int, bool, int]] = []
+    seen_drag_ctxs: list[tuple[float, int, bool, int]] = []
+
+    class _CtxMotor(Motor):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_motor_ctxs.append((ctx.dt, ctx.seed, ctx.physics is not None, ctx.num_envs))
+            return super().from_usd(ctx, attrs)
+
+    class _CtxDrag(AirframeDrag):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_drag_ctxs.append((ctx.dt, ctx.seed, ctx.physics is not None, ctx.num_envs))
+            return super().from_usd(ctx, attrs)
+
+    usd = _quad_usd(tmp_path, "ctx_drag_motor.usda", drag=((0.1, 0.1, 0.2), (0.05, 0.05, 0.1)))
+    init = _state([[0, 0, 10], [1, 0, 10]])
+    cmds = np.full((2, 3, 4), 0.4, dtype=np.float32)
+
+    # 1) Modular path via custom NexusMotorAPI.
+    _roll(usd, init, cmds, dt=0.01, registry=Registry({"NexusMotorAPI": _CtxMotor}))
+    assert len(seen_motor_ctxs) == 4
+    assert all(
+        dt == pytest.approx(0.01) and seed != 0 and has_phys and n == 2 for dt, seed, has_phys, n in seen_motor_ctxs
+    )
+    assert len({seed for _, seed, _, _ in seen_motor_ctxs}) == 4
+
+    # 2) Fused path via custom NexusDragAPI.
+    _roll(usd, init, cmds, dt=0.01, registry=Registry({"NexusDragAPI": _CtxDrag}))
+    assert len(seen_drag_ctxs) == 1
+    dt_val, seed_val, has_phys, n_envs = seen_drag_ctxs[0]
+    assert dt_val == pytest.approx(0.01) and seed_val != 0 and has_phys and n_envs == 2
+
+
+def test_rollout_open_loop_rejects_registry_element_declaring_requires_before_connect(tmp_path) -> None:
+    """``rollout_open_loop`` rejects ``requires`` on ``Registry``-resolved stage elements before calling ``connect``."""
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.actuators.motor import Motor
+
+    class _PeerRequiringMotor(Motor):
+        requires = ("telemetry",)
+
+        def connect(self, links) -> None:
+            del links
+            raise AssertionError("connect must not run when a registry element requires a peer")
+
+    usd = _quad_usd(tmp_path, "peer_req_motor.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.5, dtype=np.float32)
+
+    with pytest.raises(ValueError, match=r"starts no peers.*'telemetry'.*Sim"):
+        _roll(usd, init, cmds, registry=Registry({"NexusMotorAPI": _PeerRequiringMotor}))
+
+
+def test_rollout_open_loop_stops_immediately_when_component_sets_tick_done(tmp_path) -> None:
+    """Setting ``tick.done = True`` halts ``rollout_open_loop`` immediately without running later ticks."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    usd = _quad_usd(tmp_path, "tick_done_rollout.usda")
+    init = _state([[0, 0, 10]])
+
+    class _EarlyStopSensor(Component):
+        role = "sensor"
+        name = "early_stop"
+
+        def __init__(self, stop_at: int) -> None:
+            self._stop_at = stop_at
+            self.calls = 0
+
+        def _sense(self, tick) -> None:
+            self.calls += 1
+            if self.calls >= self._stop_at:
+                tick.done = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense", "host", self._sense)]
+
+    # Early termination on tick 3 of 10 raises RuntimeError and never runs ticks 4..10.
+    early = _EarlyStopSensor(stop_at=3)
+    with pytest.raises(RuntimeError, match=r"terminated early at step 3 of 10"):
+        _roll(usd, init, np.full((10, 4), 0.4, dtype=np.float32), components=[early])
+    assert early.calls == 3
+
+    # Setting tick.done on the final tick completes cleanly and returns the full rollout.
+    final = _EarlyStopSensor(stop_at=5)
+    res = _roll(usd, init, np.full((5, 4), 0.4, dtype=np.float32), components=[final])
+    assert final.calls == 5
+    assert res.position.shape == (1, 6, 3)
+
+
+def test_rollout_open_loop_preserves_aggregate_bus_voltage_signal_on_modular_path(tmp_path) -> None:
+    """Measured ``bus_voltage`` stays readable as ``(N, K)`` even when another probe triggers modular propulsion."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    usd = _quad_usd(tmp_path, "agg_bus_modular.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.6, dtype=np.float32)
+
+    class _BusVoltageProbe(Component):
+        role = "sensor"
+        name = "bus_probe"
+
+        def __init__(self) -> None:
+            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1, 4))
+            self.seen: list[np.ndarray] = []
+
+        def _sense(self, _tick) -> None:
+            self.seen.append(np.asarray(self.bus_voltage.read(), dtype=np.float32).reshape(4).copy())
+
+        def stages(self) -> list[Stage]:
+            return [Stage("bus_probe", "host", self._sense, reads=(self.bus_voltage,))]
+
+    class _RotorVoltageProbe(Component):
+        role = "sensor"
+        name = "rotor_probe"
+
+        def __init__(self) -> None:
+            self.voltage = Signal("voltage", wp.float32, shape=(1,))
+            self.seen: list[float] = []
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"voltage": ("rotor_0",)}
+
+        def _sense(self, _tick) -> None:
+            self.seen.append(float(np.asarray(self.voltage.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("rotor_probe", "host", self._sense, reads=(self.voltage,))]
+
+    bus_probe = _BusVoltageProbe()
+    rotor_probe = _RotorVoltageProbe()
+    _roll(usd, init, cmds, bus_voltage=22.0, components=[bus_probe, rotor_probe])
+    assert len(bus_probe.seen) == 5
+    np.testing.assert_allclose(np.stack(bus_probe.seen, axis=0), np.full((5, 4), 22.0, dtype=np.float32), atol=1e-5)
+    assert len(rotor_probe.seen) == 5 and all(v > 10.0 for v in rotor_probe.seen)
+
+
+def test_rollout_open_loop_build_context_receives_canonical_device_and_cache_dir(tmp_path, monkeypatch) -> None:
+    """``rollout_open_loop`` passes canonical ``'cpu'``/``'cuda'`` and ``cache_dir`` into ``BuildContext``."""
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    from nexus_uav import rollout_open_loop
+    from nexus_uav._src.api import rollout as rollout_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.forces.drag import AirframeDrag
+
+    seen_drag: list[tuple[str, Path | None]] = []
+    seen_probe: list[tuple[str, Path | None]] = []
+
+    class _InspectDrag(AirframeDrag):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_drag.append((ctx.device, ctx.cache_dir))
+            return super().from_usd(ctx, attrs)
+
+    class _InspectSensor(Component):
+        role = "sensor"
+        name = "ctx_probe"
+
+        def bind(self, ctx) -> None:
+            seen_probe.append((ctx.device, ctx.cache_dir))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("ctx_probe", "host", lambda _t: None)]
+
+    usd = _quad_usd(tmp_path, "ctx_dev_cache.usda", drag=((0.1, 0.1, 0.2), (0.05, 0.05, 0.1)))
+    init = _state([[0, 0, 10]])
+    cmds = np.full((2, 4), 0.4, dtype=np.float32)
+    explicit_cache = tmp_path / "custom_cache"
+
+    # 1) End-to-end CPU rollout forwards canonical device "cpu" and explicit Path cache_dir.
+    rollout_open_loop(
+        usd,
+        init,
+        cmds,
+        dt=0.01,
+        device="cpu",
+        cache_dir=explicit_cache,
+        registry=Registry({"NexusDragAPI": _InspectDrag}),
+        components=[_InspectSensor()],
+    )
+    assert seen_drag == [("cpu", explicit_cache)]
+    assert seen_probe == [("cpu", explicit_cache)]
+
+    # 2) CUDA-resolved launch keeps Warp's selector ("cuda:0") on ScopedDevice while passing canonical "cuda" to BuildContext.
+    captured_scoped: list[str] = []
+    captured_ctx: list[tuple[str, Path | None]] = []
+    real_resolve = rollout_mod.resolve_scenario
+
+    def _cuda_resolve(*args, **kwargs):
+        veh, res, cfg = real_resolve(*args, **kwargs)
+        res.tested_config.runtime = res.tested_config.runtime.model_copy(update={"device": "cuda"})
+        return veh, res, cfg
+
+    class _StubPhysics:
+        model = object()
+
+        def __init__(self, **_kw):
+            pass
+
+        def set_base_index(self, _idx: int) -> None:
+            pass
+
+    class _StopSentinel(RuntimeError):
+        pass
+
+    def _capture_scoped(dev: str):
+        captured_scoped.append(dev)
+        return nullcontext()
+
+    def _capture_build(*args, **kwargs):
+        ctx = kwargs["rollout_ctx"]
+        captured_ctx.append((ctx.device, ctx.cache_dir))
+        raise _StopSentinel("captured")
+
+    monkeypatch.setattr(rollout_mod, "resolve_scenario", _cuda_resolve)
+    monkeypatch.setattr(rollout_mod.wp, "ScopedDevice", _capture_scoped)
+    monkeypatch.setattr(rollout_mod, "NewtonPhysics", _StubPhysics)
+    monkeypatch.setattr(rollout_mod, "base_body_index", lambda _m, _sd: 0)
+    monkeypatch.setattr(rollout_mod, "_build_rollout_elements", _capture_build)
+
+    with pytest.raises(_StopSentinel, match="captured"):
+        rollout_open_loop(usd, init, cmds, dt=0.01, device="cpu", cache_dir=explicit_cache)
+    assert captured_scoped == ["cuda:0"]
+    assert captured_ctx == [("cuda", explicit_cache)]
+
+
+def test_rollout_open_loop_skips_duplicate_bus_voltage_link_for_explicitly_wired_actuator(tmp_path) -> None:
+    """An added actuator declaring ``component_inputs() = {'bus_voltage': ('trace',)}`` gets one bus link, not two."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+
+    class _WiredBusActuator(Component):
+        role = "actuator"
+        name = "bus_monitor_actuator"
+
+        def __init__(self) -> None:
+            self.bus_voltage = Signal("bus_voltage", wp.float32, shape=(1, 4))
+            self.seen: list[np.ndarray] = []
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"bus_voltage": ("trace",)}
+
+        def _act(self, _tick) -> None:
+            self.seen.append(np.asarray(self.bus_voltage.read(), dtype=np.float32).reshape(4).copy())
+
+        def stages(self) -> list[Stage]:
+            return [Stage("bus_monitor", "host", self._act, reads=(self.bus_voltage,))]
+
+    usd = _quad_usd(tmp_path, "wired_bus_act.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((4, 4), 0.5, dtype=np.float32)
+    monitor = _WiredBusActuator()
+
+    res = _roll(usd, init, cmds, bus_voltage=22.0, components=[monitor])
+    assert res.position.shape == (1, 5, 3)
+    assert len(monitor.seen) == 4
+    np.testing.assert_allclose(np.stack(monitor.seen, axis=0), np.full((4, 4), 22.0, dtype=np.float32), atol=1e-5)
+
+
+def test_rollout_open_loop_rejects_unordered_layers_collection(tmp_path) -> None:
+    """``rollout_open_loop(layers=...)`` rejects unordered collections such as sets and dicts."""
+    from nexus_uav import rollout_open_loop
+
+    usd = _quad_usd(tmp_path, "unordered_layers.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((2, 4), 0.4, dtype=np.float32)
+
+    for bad_layers in ({"a", "b"}, frozenset({"a"}), {"a": 1}):
+        with pytest.raises(TypeError, match="ordered sequence of layer names or paths"):
+            rollout_open_loop(usd, init, cmds, layers=bad_layers, device="cpu")  # type: ignore[arg-type]
+
+
+def test_rollout_open_loop_fused_propulsion_runs_in_forces_allowing_actuator_named_propulsion(tmp_path) -> None:
+    """Fused ``RotorPropulsion`` sits in ``forces`` so an added ``actuator`` named ``propulsion`` runs before it."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    order: list[str] = []
+
+    class _ActuatorNamedPropulsion(Component):
+        role = "actuator"
+        name = "propulsion"
+
+        def _act(self, _tick) -> None:
+            order.append("actuator")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act_prop", "host", self._act)]
+
+    class _ForceProbe(Component):
+        role = "force"
+        name = "force_probe"
+
+        def _force(self, _tick) -> None:
+            order.append("force")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("force_probe", "host", self._force)]
+
+    usd = _quad_usd(tmp_path, "fused_force_role.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.7, dtype=np.float32)
+
+    base = _roll(usd, init, cmds, bus_voltage=22.0)
+    with_extra = _roll(
+        usd,
+        init,
+        cmds,
+        bus_voltage=22.0,
+        components=[_ActuatorNamedPropulsion(), _ForceProbe()],
+    )
+    assert order == ["actuator", "force", "actuator", "force", "actuator", "force"]
+    np.testing.assert_allclose(with_extra.position, base.position, atol=1e-6)
+    np.testing.assert_allclose(with_extra.rotor_speeds, base.rotor_speeds, atol=1e-6)
+
+
+def test_rollout_open_loop_raises_before_step_1_when_run_start_sets_tick_done(tmp_path) -> None:
+    """Setting ``tick.done = True`` during ``run_start()`` halts ``rollout_open_loop`` before running any physics step."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    force_steps = 0
+
+    class _StartStopEstimator(Component):
+        role = "estimator"
+        name = "start_stopper"
+
+        def _estimate(self, tick) -> None:
+            tick.done = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("stop_at_start", "host", self._estimate)]
+
+    class _StepCounterForce(Component):
+        role = "force"
+        name = "step_counter"
+
+        def _count(self, _tick) -> None:
+            nonlocal force_steps
+            force_steps += 1
+
+        def stages(self) -> list[Stage]:
+            return [Stage("count_step", "host", self._count)]
+
+    usd = _quad_usd(tmp_path, "start_done.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((1, 4), 0.5, dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match="terminated at start before step 1"):
+        _roll(usd, init, cmds, components=[_StartStopEstimator(), _StepCounterForce()])
+    assert force_steps == 0
+
+
+def test_rollout_open_loop_registered_drag_reading_rotor_current_selects_modular_propulsion(tmp_path) -> None:
+    """A ``Registry``-registered ``NexusDragAPI`` reading ``rotor_0`` current selects modular propulsion cleanly."""
+    import warp as wp
+
+    from nexus_uav import rollout_open_loop
+    from nexus_uav._src.core.interfaces import Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.vehicle.forces.drag import AirframeDrag
+
+    from_usd_calls = 0
+    seen_currents: list[float] = []
+
+    class _RotorCurrentDrag(AirframeDrag):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.current = Signal("current", wp.float32, shape=(self.num_envs,))
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            nonlocal from_usd_calls
+            from_usd_calls += 1
+            return super().from_usd(ctx, attrs)
+
+        def component_inputs(self) -> dict[str, tuple[str, ...]]:
+            return {"current": ("rotor_0",)}
+
+        def _record_current(self, _tick) -> None:
+            seen_currents.append(float(np.asarray(self.current.read()).reshape(-1)[0]))
+
+        def stages(self) -> list[Stage]:
+            return [
+                *super().stages(),
+                Stage("record_rotor_current", "host", self._record_current, reads=(self.current,)),
+            ]
+
+    usd = _quad_usd(tmp_path, "drag_reads_current.usda", drag=((0.1, 0.1, 0.2), (0.05, 0.05, 0.1)))
+    init = _state([[0, 0, 10]])
+    cmds = np.full((5, 4), 0.7, dtype=np.float32)
+
+    rollout_open_loop(
+        usd,
+        init,
+        cmds,
+        dt=0.004,
+        device="cpu",
+        registry=Registry({"NexusDragAPI": _RotorCurrentDrag}),
+    )
+    assert from_usd_calls == 1
+    assert len(seen_currents) == 5
+    assert any(c > 0.0 for c in seen_currents)

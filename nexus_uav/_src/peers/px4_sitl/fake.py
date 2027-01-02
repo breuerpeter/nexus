@@ -9,7 +9,8 @@ hands it, it opens its end and answers a ``HEARTBEAT`` with its own, as PX4's MA
 that device does. It proves nothing about PX4 itself, and it answers no other link: a run against it
 has no offboard link, and its port map lists none.
 
-A test sends the PX4 SITL peer to this class with a row of its own registry, `NexusPx4SitlAPI`.
+A test passes ``Px4Fake()`` directly via ``Sim(..., preset="sitl", peers=[Px4Fake()])`` or
+``Sim(..., components=[Px4MavlinkController()], peers=[Px4Fake()])`` with no registry overrides.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import socket
 import threading
 import tty
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 from nexus_uav._src.core.errors import MissingExtraError
 
@@ -35,6 +36,8 @@ except ImportError as exc:
     raise MissingExtraError("MAVLink support requires the px4 extra; install nexus-uav[px4]") from exc
 
 from nexus_uav._src.core.ports import PortMap
+from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import COUNT as _INSTANCE_COUNT
 
 from . import HIL_PORT, bind_serial_slots, checkout, has_declared_battery, parse_params
 from .instance import hil_free, payload_free
@@ -64,6 +67,9 @@ class Px4Fake:
     check_pin = staticmethod(checkout.check)
     clock = "stepped"
     static_ports = True
+    vehicle_metadata_kwargs: ClassVar[Mapping[str, str]] = {"px4_airframe": "airframe", "px4_params": "params"}
+    preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"backend", "ptrace", "serial", "clean"})
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset({"airframe", "params", "serial_slots", "backend", "ptrace"})
 
     @staticmethod
     def instance_free(instance: int) -> bool:
@@ -72,34 +78,73 @@ class Px4Fake:
 
     @classmethod
     def from_usd(cls, ctx, attrs):
-        """Construct the fake PX4 peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the fake PX4 peer from its :class:`~nexus_uav.BuildContext` and attributes."""
+        check_peer_attrs(cls, attrs)
+        has_bat = ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
         extra: dict[str, object] = {
             "pin": ctx.pin,
             "instance": ctx.run_instance,
             "log_dir": ctx.run_dir,
             "cache_dir": ctx.cache_dir,
             "clean": ctx.clean,
-            "has_battery": has_declared_battery(ctx.stage),
+            "has_battery": has_bat,
         }
         if ctx.serial:
             extra["serial"] = dict(ctx.serial)
-        return cls(**attrs, **extra)
+        merged = {**attrs, **extra}
+        return cls(**merged)
+
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def bind_run(self, ctx: Any) -> Px4Fake:
+        """Bind a Python-constructed :class:`Px4Fake` to the run's instance, serial links, and vehicle metadata."""
+        bound_instance = ctx.run_instance
+        if (
+            isinstance(bound_instance, bool)
+            or not isinstance(bound_instance, int)
+            or not 0 <= bound_instance < _INSTANCE_COUNT
+        ):
+            raise ValueError(
+                f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {bound_instance!r}"
+            )
+        self.instance = bound_instance
+        self.has_battery = (
+            ctx.has_battery if getattr(ctx, "has_battery", None) is not None else has_declared_battery(ctx.stage)
+        )
+        raw_params = self._init_params or tuple(ctx.vehicle_metadata.get("px4_params") or ())
+        self.params = parse_params(raw_params)
+        raw_serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
+        self.serial_slots = bind_serial_slots(raw_serial, self._init_serial_slots)
+        self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
+        return self
 
     def __init__(
         self,
         *,
-        instance: int,
+        instance: int | None = None,
         serial: Mapping[str, str] = (),
         serial_slots: Sequence[str] = (),
         params: Sequence[str] = (),
         has_battery: bool = False,
         **run: Any,
     ) -> None:
-        self.instance = instance
+        if instance is not None and (
+            isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < _INSTANCE_COUNT
+        ):
+            raise ValueError(f"px4_sitl instance must be an integer in 0..{_INSTANCE_COUNT - 1}, got {instance!r}")
+        if not isinstance(has_battery, bool):
+            raise ValueError(f"has_battery must be a bool, got {has_battery!r}")
+        self._explicit_instance: int | None = instance
+        self.instance = 0 if instance is None else instance
+        self._init_serial = dict(serial)
+        self._init_serial_slots = tuple(serial_slots)
+        self._init_params = tuple(params)
         self.serial_slots = bind_serial_slots(serial, serial_slots)
         self.serial = {binding.name: binding.path for binding in self.serial_slots.values()}
         self.params = parse_params(params)
-        self.has_battery = bool(has_battery)
+        self.has_battery = has_battery
         self.received: collections.Counter[str] = collections.Counter()
         """How many of each MAVLink message the fake received, by type."""
         self.last: dict[str, object] = {}
@@ -111,6 +156,20 @@ class Px4Fake:
     def ports(self) -> PortMap:
         """No offboard link: the fake answers the HIL link alone, so a lookup of the offboard link says why."""
         return PortMap(missing={"offboard": "this run flies the fake PX4, which answers only the HIL link"})
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive fake PX4 settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "params": dict(self.params),
+            "has_battery": self.has_battery,
+        }
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        if self.serial_slots:
+            out["serial_slots"] = {
+                str(slot): {"name": b.name, "forward": bool(b.forward)} for slot, b in self.serial_slots.items()
+            }
+        return out
 
     def reserved_ports(self) -> dict[str, dict[str, object]]:
         """Return the internal HIL Transmission Control Protocol (TCP) port reserved for this instance."""

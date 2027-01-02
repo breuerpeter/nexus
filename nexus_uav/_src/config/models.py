@@ -10,64 +10,37 @@ import math
 import numbers
 import os
 import pathlib
-from collections.abc import Callable, Hashable
-from typing import Literal
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from typing import Any, Literal
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from nexus_uav._src.core.plugins import AuthConfig
+from nexus_uav._src.core.yaml_loader import load_yaml_unique
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate authored mapping keys while preserving ``<<`` merges."""
-
-    def __init__(self, stream) -> None:
-        super().__init__(stream)
-        self._checked_mappings: dict[int, yaml.MappingNode] = {}
-
-    def _check_mapping_keys(self, node: yaml.MappingNode, deep: bool = False) -> None:
-        node_id = id(node)
-        if node_id in self._checked_mappings:
-            return
-        self._checked_mappings[node_id] = node
-        seen: set[object] = set()
-        seen_merge = False
-        for key_node, value_node in node.value:
-            if key_node.tag == "tag:yaml.org,2002:merge":
-                if seen_merge:
-                    raise yaml.constructor.ConstructorError(
-                        "while constructing a mapping",
-                        node.start_mark,
-                        "found duplicate key '<<'",
-                        key_node.start_mark,
-                    )
-                seen_merge = True
-                if isinstance(value_node, yaml.MappingNode):
-                    self._check_mapping_keys(value_node, deep=deep)
-                elif isinstance(value_node, yaml.SequenceNode):
-                    for subnode in value_node.value:
-                        if isinstance(subnode, yaml.MappingNode):
-                            self._check_mapping_keys(subnode, deep=deep)
-                continue
-            key = self.construct_object(key_node, deep=deep)
-            if not isinstance(key, Hashable):
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found unhashable key",
-                    key_node.start_mark,
-                )
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {key!r}",
-                    key_node.start_mark,
-                )
-            seen.add(key)
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        self._check_mapping_keys(node, deep=deep)
-        return super().construct_mapping(node, deep=deep)
+def _file_uri_to_path(url: str) -> pathlib.Path | None:
+    """Convert a local ``file://`` URI to a resolved filesystem path, or ``None`` for other schemes."""
+    if not url.lower().startswith("file:"):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost") or not parsed.path:
+        return None
+    return pathlib.Path(urllib.request.url2pathname(parsed.path)).resolve()
 
 
 class _Base(BaseModel):
@@ -80,18 +53,78 @@ class _Base(BaseModel):
 class AssetRef(_Base):
     """A content-addressed asset resolved to a verified local path: ``{url, sha256, filename}``.
 
-    The catalog declares the compact ``{name, sha256}`` form; a load-time validator expands it to
-    this, deriving the ``.usdz`` URL + cache filename from the shared hosting scheme. The sha *is*
-    the version pin: the resolver verifies it on fetch.
+    The catalog declares the compact ``{name, sha256}`` form, a full ``{url, sha256}``, or a local
+    ``{path}`` entry. Load-time validation normalizes each form here, deriving hosted URLs or computing
+    runtime sha256 digests for local files and any local Universal Scene Description (USD) dependencies.
+    Auth callbacks and resolved local paths stay strictly private so untrusted YAML can't inject them.
     """
 
     url: str
     sha256: str
     filename: str | None = None
-    credentials: Callable[[], dict[str, str]] | None = Field(default=None, exclude=True, repr=False)
-    """The ``s3_credentials`` of the package whose catalog lists the asset, or ``None``: an ``s3://`` fetch
-    calls it for the keyword arguments of its boto3 session. Never part of a dump or the receipt.
+    dependencies: dict[str, str] = Field(default_factory=dict)
+    _credentials: Callable[[], dict[str, str]] | None = PrivateAttr(default=None)
+    _auth: AuthConfig = PrivateAttr(default=None)
+    _local_path: pathlib.Path | None = PrivateAttr(default=None)
+
+    @property
+    def credentials(self) -> Callable[[], dict[str, str]] | None:
+        """Optional ``s3://`` credentials provider bound from the asset's trusted installed plugin."""
+        return self._credentials
+
+    @credentials.setter
+    def credentials(self, value: Callable[[], dict[str, str]] | None) -> None:
+        self._credentials = value
+
+    @property
+    def auth(self) -> AuthConfig:
+        """Optional scheme-keyed auth provider bound from the asset's trusted installed plugin."""
+        return self._auth
+
+    @auth.setter
+    def auth(self, value: AuthConfig) -> None:
+        self._auth = value
+
+    @property
+    def local_path(self) -> pathlib.Path | None:
+        """Resolved on-disk path for a catalog ``path:`` entry, used in place for relative sibling refs."""
+        return self._local_path
+
+    @local_path.setter
+    def local_path(self, value: pathlib.Path | None) -> None:
+        self._local_path = value
+
+    @model_validator(mode="after")
+    def _recover_local_path_for_dependencies(self) -> AssetRef:
+        if self._local_path is None and self.dependencies:
+            uri_path = _file_uri_to_path(self.url)
+            if uri_path is not None:
+                self._local_path = uri_path
+        return self
+
+
+class LayerRef(AssetRef):
+    """A resolved Universal Scene Description (USD) layer or mountable physical payload reference.
+
+    With ``mount=None`` (the default), the layer stacks as a standard OpenUSD sublayer. With ``mount``
+    set to a mount prim name or path on the vehicle, the layer mounts via OpenUSD ``AddReference`` under
+    that mount prim, allowing reusable payloads across vehicles with distinct root prims.
     """
+
+    mount: str | None = None
+    prim: str | None = None
+
+    @model_validator(mode="after")
+    def _check_mount_and_prim(self) -> LayerRef:
+        if self.mount is not None:
+            if not self.mount.strip() or self.mount != self.mount.strip() or "\n" in self.mount or "\r" in self.mount:
+                raise ValueError(f"layer mount must be a non-empty single-line prim name or path, got {self.mount!r}")
+        if self.prim is not None:
+            if self.mount is None:
+                raise ValueError("layer `prim` requires `mount` to be set")
+            if not self.prim.startswith("/") or "\n" in self.prim or "\r" in self.prim:
+                raise ValueError(f"layer prim must be an absolute USD prim path starting with '/', got {self.prim!r}")
+        return self
 
 
 class Runtime(_Base):
@@ -118,6 +151,19 @@ class Runtime(_Base):
     # Per-tick timeout in seconds waiting for a lockstep controller's reply; None waits indefinitely
     # while an autopilot pauses at a debugger breakpoint, until stopped or a peer exits.
     exchange_timeout: float | None = 2.0
+
+    @field_validator("dt", mode="before")
+    @classmethod
+    def _check_dt(cls, value: object) -> float:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not math.isfinite(value)
+            or value <= 0
+            or round(float(value) * 1_000_000_000) <= 0
+        ):
+            raise ValueError(f"dt must be a finite positive timestep (>= 1 ns), got {value!r}")
+        return float(value)
 
     @field_validator("exchange_timeout", mode="before")
     @classmethod
@@ -171,20 +217,28 @@ class LaunchConfig(_Base):
 
     ``None`` until set; a launch that still names none fails to resolve.
     """
-    layer: str | None = None
-    """Path to an override layer, a local Universal Scene Description (USD) file the run composes over
-    the vehicle and the scene, the ``--layer`` value.
+    preset: str | None = None
+    """Optional named run preset from the merged catalog's ``presets`` map (``--preset <name>``).
 
-    Its opinions win over theirs: it changes a declared value, selects a variant, or drops a
-    declaration, or moves the scene's geodetic origin on its ``PhysicsScene`` prim. The receipt records
-    its sha256 beside the vehicle's. ``None`` flies the vehicle and the scene as their files declare them.
+    Bundles controllers, peers, layers, and runtime parameters orthogonally to the physical vehicle;
+    explicit launch fields always override preset values.
     """
-    peers: dict[str, str | None] = Field(default_factory=dict)
-    """Per-run peer selection keyed by peer name, overriding environment variables and pin files.
+    layer: str | None = None
+    """Single override layer: a catalog layer name or local USD file path composed over the vehicle and scene.
 
-    A string value overrides that peer's pin reference for this run, such as a local checkout path or
-    a pinned commit. ``None`` disables launching that declared peer so an externally started process
-    stands behind it, with no temporary Universal Scene Description (USD) layer required.
+    Mutually exclusive with ``layers``; pass ``layers`` when composing more than one override layer.
+    """
+    layers: list[str] = Field(default_factory=list)
+    """Ordered override layers or mountable payloads (catalog layer names or local USD paths), strongest first.
+
+    Mutually exclusive with ``layer``.
+    """
+    peers: dict[str, str | bool | None] = Field(default_factory=dict)
+    """Per-run peer selection keyed by peer name, overriding environment variables and catalog pins.
+
+    ``True`` launches the named peer with its default pin. A string value launches that peer and
+    overrides its pin for this run, such as a local checkout path or a pinned commit. ``None``
+    disables launching a preset peer so an externally started process stands behind it.
     """
     runtime: Runtime = Field(default_factory=Runtime)
     """Solver, device, timestep, and seed settings for the run.
@@ -196,10 +250,61 @@ class LaunchConfig(_Base):
 
     Defaults to an ``Output`` with no recording and no viewer.
     """
+    _peer_pin_sources: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @field_serializer("runtime", "output", when_used="always")
+    def _serialize_override_section(self, value: Runtime | Output, info: SerializationInfo) -> dict[str, Any]:
+        """Serialize only explicitly set override fields so preset merging survives serialization round trips."""
+        return value.model_dump(
+            mode=info.mode,
+            exclude_unset=True,
+            exclude_none=info.exclude_none,
+            exclude_defaults=info.exclude_defaults,
+        )
+
+    @property
+    def peer_pin_sources(self) -> dict[str, str]:
+        """Optional provenance labels for explicit ``peers`` overrides (such as replay flight-log commits)."""
+        return dict(self._peer_pin_sources)
+
+    def set_peer_pin_source(self, peer: str, source: str) -> None:
+        """Record an explicit provenance label for ``peers[peer]`` (for example a log-selected replay commit)."""
+        self._peer_pin_sources[peer] = source
+
+    @field_validator("preset")
+    @classmethod
+    def _check_preset(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip() or "\n" in value or "\r" in value:
+            raise ValueError(f"preset name must be a non-empty single-line string, got {value!r}")
+        return value.strip()
+
+    @field_validator("layers")
+    @classmethod
+    def _check_layers(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip() or "\n" in item or "\r" in item:
+                raise ValueError(f"layer entry must be a non-empty single-line string, got {item!r}")
+            cleaned.append(item.strip())
+        return cleaned
+
+    @model_validator(mode="after")
+    def _check_layer_exclusive(self) -> LaunchConfig:
+        if self.layer is not None and self.layers:
+            raise ValueError("pass `layer` or `layers`, not both")
+        return self
+
+    def effective_layers(self) -> list[str]:
+        """Return all launch override layers, strongest first, normalizing ``layer`` and ``layers``."""
+        if self.layer is not None:
+            return [self.layer]
+        return list(self.layers)
 
     # --- front-doors: dict / YAML / programmatic all build the one model ---
     @classmethod
-    def from_dict(cls, data: dict | None) -> LaunchConfig:
+    def from_dict(cls, data: dict[str, Any] | None) -> LaunchConfig:
         """Build and validate a config from a plain dict.
 
         Args:
@@ -229,15 +334,14 @@ class LaunchConfig(_Base):
             yaml.YAMLError: If the YAML document fails to parse or repeats a mapping key.
             pydantic.ValidationError: If the parsed document fails validation.
         """
-        return cls.from_dict(yaml.load(pathlib.Path(path).read_text(), Loader=_UniqueKeyLoader))
+        return cls.from_dict(load_yaml_unique(pathlib.Path(path).read_text()))
 
     def set_vehicle(self, vehicle: str) -> LaunchConfig:
         """Set the vehicle to fly in place: a catalog ``name`` handle or a local ``.usd`` path.
 
         ``resolve()`` reads a value with a path separator or a ``.usd`` suffix as a file and every other
-        value as a catalog name, so this setter takes
-        a ``--vehicle`` command-line value unchanged. ``Sim`` and the command-line tool both select
-        through it, so the two behave identically.
+        value as a catalog name, so this setter takes a ``--vehicle`` command-line value unchanged.
+        ``Sim`` and the command-line tool both select through it, so the two behave identically.
 
         Args:
             vehicle: The catalog name or the local ``.usd`` path.
@@ -260,10 +364,36 @@ class LaunchConfig(_Base):
         self.scene = scene
         return self
 
+    def set_preset(self, preset: str) -> LaunchConfig:
+        """Set the named run preset in place.
+
+        Args:
+            preset: The preset name to key into the catalog's ``presets``.
+
+        Returns:
+            ``self``, so calls chain.
+        """
+        self.preset = preset
+        return self
+
+    def add_layer(self, layer: str) -> LaunchConfig:
+        """Append an override layer or mountable payload name or path in place.
+
+        Args:
+            layer: Named layer from the catalog or local USD path.
+
+        Returns:
+            ``self``, so calls chain.
+        """
+        current = self.effective_layers()
+        self.layer = None
+        self.layers = [*current, layer]
+        return self
+
     @field_validator("peers")
     @classmethod
-    def _check_peers(cls, value: dict[str, str | None]) -> dict[str, str | None]:
-        cleaned: dict[str, str | None] = {}
+    def _check_peers(cls, value: dict[str, str | bool | None]) -> dict[str, str | bool | None]:
+        cleaned: dict[str, str | bool | None] = {}
         for raw_name, raw_ref in value.items():
             if not isinstance(raw_name, str) or "\n" in raw_name or "\r" in raw_name:
                 raise ValueError(f"peer name must be a non-empty single-line string, got {raw_name!r}")
@@ -274,21 +404,28 @@ class LaunchConfig(_Base):
                 raise ValueError(f"duplicate peer entry after stripping whitespace: {name!r}")
             if raw_ref is None:
                 cleaned[name] = None
+            elif raw_ref is True:
+                cleaned[name] = True
             else:
                 if not isinstance(raw_ref, str) or "\n" in raw_ref or "\r" in raw_ref:
-                    raise ValueError(f"peer {name!r} ref must be a non-empty single line, got {raw_ref!r}")
+                    raise ValueError(
+                        f"peer {name!r} ref must be a non-empty single line, True, or None, got {raw_ref!r}"
+                    )
                 ref = raw_ref.strip()
                 if not ref:
-                    raise ValueError(f"peer {name!r} ref must be a non-empty single line, got {raw_ref!r}")
+                    raise ValueError(
+                        f"peer {name!r} ref must be a non-empty single line, True, or None, got {raw_ref!r}"
+                    )
                 cleaned[name] = ref
         return cleaned
 
-    def set_peer(self, name: str, ref: str | None) -> LaunchConfig:
-        """Override or turn off peer ``name`` for this run in place.
+    def set_peer(self, name: str, ref: str | bool | None = True) -> LaunchConfig:
+        """Enable, override, or turn off peer ``name`` for this run in place.
 
         Args:
-            name: The peer's folder name, such as ``px4_sitl``.
-            ref: A pin reference override, or ``None`` to skip launching the declared peer.
+            name: The peer's canonical name, such as ``px4_sitl``.
+            ref: ``True`` to launch with its default pin, a pin reference override string, or
+                ``None`` to skip launching a preset peer.
 
         Returns:
             ``self``, so calls chain.

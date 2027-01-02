@@ -128,16 +128,19 @@ def test_a_registry_handed_to_the_builder_replaces_the_default_and_leaves_it_unt
     from nexus_uav._src.build.components import resolve_components
     from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.usd import schema_names
-    from nexus_uav._src.usd.reader import roles
     from nexus_uav._src.vehicle.sensors import ImuSensor
 
     class StandIn:
         """A stand-in component class."""
 
+        role = "sensor"
+
     imu_prim = "/Vehicle/body/Imu"
     (stand_in,) = [
         spec
-        for spec in resolve_components(FIXTURE, Registry(dict.fromkeys(filter(roles, schema_names()), StandIn)))
+        for spec in resolve_components(
+            FIXTURE, Registry(dict.fromkeys((s for s in schema_names() if s != "NexusSceneAPI"), StandIn))
+        )
         if spec.prim == imu_prim
     ]
     (imu,) = [spec for spec in resolve_components(FIXTURE) if spec.prim == imu_prim]
@@ -193,12 +196,11 @@ print(">", "nexus_stand_in.heavy" in sys.modules)
     assert _python(code, cwd=tmp_path, pythonpath=STAND_IN) == ["False", "True"]
 
 
-def test_a_package_with_an_entry_in_nexus_registry_and_a_plugin_at_its_root_is_registered_at_import(tmp_path):
-    """The name of the registry says what it does: `import nexus_uav` registers a package with an entry in the
-    `nexus.registry` entry-point group and a `plugInfo.json` at its root, its schema with OpenUSD and its entry
-    in the default registry.
+def test_a_package_with_an_entry_in_nexus_plugins_and_a_schema_plugin_is_registered_at_import(tmp_path):
+    """`import nexus_uav` registers a package with an entry in the `nexus.plugins` entry-point group
+    and a `plugInfo.json` at its root, its schema with OpenUSD and its component in the default registry.
 
-    Given a stand-in distribution with one `nexus.registry` entry and a `plugInfo.json` at its root, when a fresh
+    Given a stand-in distribution with one `nexus.plugins` entry and a `plugInfo.json` at its root, when a fresh
     interpreter imports `nexus_uav`, then OpenUSD knows its schema and the default registry resolves the entry to
     its class.
     """
@@ -206,12 +208,6 @@ def test_a_package_with_an_entry_in_nexus_registry_and_a_plugin_at_its_root_is_r
 
     project = tmp_path / "project"
     shutil.copytree(STAND_IN, project, ignore=shutil.ignore_patterns("__pycache__"))
-    pyproject = project / "pyproject.toml"
-    pyproject.write_text(
-        pyproject.read_text().replace(
-            '[project.entry-points."nexus.registry"]', '[project.entry-points."nexus.registry"]'
-        )
-    )
     site = tmp_path / "site"
     subprocess.run(
         ["uv", "pip", "install", "--python", sys.executable, "--no-deps", "--target", str(site), str(project)],

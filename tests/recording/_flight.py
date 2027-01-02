@@ -439,7 +439,7 @@ def _slow_first_write_after(stopping: dict) -> None:
 def _fly(tmp: str, mode: str) -> None:
     import warp as wp
 
-    import nexus_uav as nx
+    from tests.conftest import sim_from_loop
 
     stopping: dict = {}
     if mode == "slow-write":
@@ -447,7 +447,7 @@ def _fly(tmp: str, mode: str) -> None:
     with wp.ScopedDevice("cpu"):
         orch, _ = build(tmp, staging=8 if mode == "staged" else None)
         try:
-            with nx.Sim._from_loop(orch) as sim:
+            with sim_from_loop(orch) as sim:
                 try:
                     n = 0
                     while sim.step():

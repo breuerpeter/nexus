@@ -481,7 +481,6 @@ attrs = (
 vehicle = sv.vehicle(
     tmp,
     sv.prim("Lidar", "NexusLidarAPI", attrs, kind="OmniLidar", translate=(0.0, 0.0, 1.0)),
-    px4=True,
 )
 class _Sink:
     def __init__(self): self.frames = []; self.sensors = ()
@@ -491,8 +490,8 @@ class _Sink:
     def on_stop(self, *, stats=None, sim_time=None): pass
     def artifacts(self): return {}
 sink = _Sink()
-reg = Registry({"NexusPx4SitlAPI": Px4Fake, "NexusLidarAPI": WarpLidarSensor})
-with Sim(vehicle, scene=sv.SCENE, device="cpu", log=False, sink=sink, registry=reg, run_dir=tmp / "run", max_steps=40) as sim:
+reg = Registry({"NexusLidarAPI": WarpLidarSensor})
+with Sim(vehicle, scene=sv.SCENE, device="cpu", log=False, sink=sink, preset="sitl", peers=[Px4Fake()], registry=reg, run_dir=tmp / "run", max_steps=40) as sim:
     sim.run()
     cloud = sim.read("vehicle/sensors/lidar/lidar")
     lidar = next(c for c in sim._orch.sensors if isinstance(c, WarpLidarSensor))
@@ -1010,3 +1009,126 @@ def test_warp_lidar_rolling_sweep_matches_analytic_rotating_wall() -> None:
     assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_hits] - r_rev1[rev1_hits]))) < 1e-4
     assert float(np.max(np.abs(rev1.scan.ranges_m[rev1_both] - r_rev1_static[rev1_both]))) > 1.0
     _assert_world_points_on_wall(rev1, rev1_hits, rev1_ts)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_enclosing_body_prefers_exact_ancestor_over_cloned_child_body() -> None:
+    """Exact ancestors across the full prim hierarchy take precedence over cloned child body labels."""
+    from pxr import Gf, Usd, UsdGeom
+
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+    from nexus_uav._src.vehicle.sensors._warp_bvh import match_enclosing_bodies_with_path
+    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
+
+    mb = newton.ModelBuilder()
+    mb.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/quad_1/body/Pod")
+    mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/quad/body")
+    model = mb.finalize()
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/quad")
+    UsdGeom.Xform.Define(stage, "/quad/body")
+    pod = UsdGeom.Xform.Define(stage, "/quad/body/Pod")
+    pod.AddTranslateOp().Set(Gf.Vec3d(0.3, 0.0, 0.2))
+    lidar_prim = UsdGeom.Xform.Define(stage, "/quad/body/Pod/Lidar")
+    lidar_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.1, 0.0))
+    cam_prim = UsdGeom.Camera.Define(stage, "/quad/body/Pod/Cam")
+    cam_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.1, 0.0))
+
+    bodies = [str(label) for label in model.body_label]
+    assert resolve_enclosing_body("/quad/body/Pod/Lidar", bodies) == ("/quad/body", [1])
+    body_path, body_arr, _worlds = match_enclosing_bodies_with_path(model, "/quad/body/Pod/Cam", num_envs=1)
+    assert body_path == "/quad/body"
+    assert body_arr.tolist() == [1]
+
+    lidar = WarpLidarSensor(model, "/quad/body/Pod/Lidar", stage=stage, channels=4, azimuth_steps=16)
+    assert lidar.body == 1
+    np.testing.assert_allclose(np.array(lidar._mount_xform.p), [0.3, 0.1, 0.2], atol=1e-6)
+
+    cam = WarpCameraSensor(model, "/quad/body/Pod/Cam", stage=stage, width=16, height=12)
+    assert cam.body == 1
+    np.testing.assert_allclose(np.array(cam._mount_xform.p), [0.3, 0.1, 0.2], atol=1e-6)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_enclosing_body_prefers_prefixed_clone_over_root_replaced_child_and_preserves_mount_transform() -> None:
+    """Prefixed clone matches on a higher ancestor beat root-replaced suffix matches on a lower ancestor."""
+    from pxr import Gf, Usd, UsdGeom
+
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+    from nexus_uav._src.vehicle.sensors._warp_bvh import match_enclosing_bodies_with_path
+    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
+
+    mb = newton.ModelBuilder()
+    mb.add_body(xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), label="/World/env_0/Other/body/Pod")
+    mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/World/env_0/quad/body")
+    model = mb.finalize()
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/quad")
+    UsdGeom.Xform.Define(stage, "/quad/body")
+    pod = UsdGeom.Xform.Define(stage, "/quad/body/Pod")
+    pod.AddTranslateOp().Set(Gf.Vec3d(0.3, 0.0, 0.2))
+    mount = UsdGeom.Xform.Define(stage, "/quad/body/Pod/Mount")
+    mount.AddTranslateOp().Set(Gf.Vec3d(0.1, -0.2, 0.05))
+    cam_prim = UsdGeom.Camera.Define(stage, "/quad/body/Pod/Mount/Camera")
+    cam_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.1, 0.0))
+
+    bodies = [str(label) for label in model.body_label]
+    assert resolve_enclosing_body("/quad/body/Pod/Mount/Camera", bodies) == ("/quad/body", [1])
+    body_path, body_arr, _worlds = match_enclosing_bodies_with_path(model, "/quad/body/Pod/Mount/Camera", num_envs=1)
+    assert body_path == "/quad/body"
+    assert body_arr.tolist() == [1]
+
+    cam = WarpCameraSensor(model, "/quad/body/Pod/Mount/Camera", stage=stage, width=16, height=12)
+    assert cam.body == 1
+    np.testing.assert_allclose(np.array(cam._mount_xform.p), [0.4, -0.1, 0.25], atol=1e-6)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+@pytest.mark.parametrize(
+    "distractor_label",
+    ["/World/env_0/Robot/quad_motor", "/World/env_0/Robot/quad_1", "/World/env_0/Robot/quad"],
+)
+def test_enclosing_body_prefers_root_replaced_body_over_unrelated_quad_child(distractor_label: str) -> None:
+    """Mounted sensors bind to ``/World/env_0/Robot/body`` instead of an unrelated ``quad_*`` descendant."""
+    from pxr import Gf, Usd, UsdGeom
+
+    from nexus_uav._src.usd.reader import resolve_enclosing_body
+    from nexus_uav._src.vehicle.sensors._warp_bvh import match_enclosing_bodies_with_path
+    from nexus_uav._src.vehicle.sensors.warp_camera import WarpCameraSensor
+
+    mb = newton.ModelBuilder()
+    mb.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), label="/World/env_0/Robot/body")
+    mb.add_body(xform=wp.transform(wp.vec3(0.2, 0.2, 1.0), wp.quat_identity()), label=distractor_label)
+    model = mb.finalize()
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/quad")
+    UsdGeom.Xform.Define(stage, "/quad/body")
+    pod = UsdGeom.Xform.Define(stage, "/quad/body/Pod")
+    pod.AddTranslateOp().Set(Gf.Vec3d(0.25, -0.15, 0.1))
+    lidar_prim = UsdGeom.Xform.Define(stage, "/quad/body/Pod/Lidar")
+    lidar_prim.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.0, 0.05))
+    cam_prim = UsdGeom.Camera.Define(stage, "/quad/body/Pod/Camera")
+    cam_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.05, 0.1))
+
+    bodies = [str(label) for label in model.body_label]
+    assert resolve_enclosing_body("/quad/body/Pod/Camera", bodies) == ("/quad/body", [0])
+    body_path, body_arr, _worlds = match_enclosing_bodies_with_path(model, "/quad/body/Pod/Lidar", num_envs=1)
+    assert body_path == "/quad/body"
+    assert body_arr.tolist() == [0]
+
+    lidar = WarpLidarSensor(model, "/quad/body/Pod/Lidar", stage=stage, channels=4, azimuth_steps=16)
+    assert lidar.body == 0
+    np.testing.assert_allclose(np.array(lidar._mount_xform.p), [0.3, -0.15, 0.15], atol=1e-6)
+
+    cam = WarpCameraSensor(model, "/quad/body/Pod/Camera", stage=stage, width=16, height=12)
+    assert cam.body == 0
+    np.testing.assert_allclose(np.array(cam._mount_xform.p), [0.25, -0.1, 0.2], atol=1e-6)

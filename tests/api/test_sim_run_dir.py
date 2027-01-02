@@ -25,11 +25,19 @@ def home(tmp_path, monkeypatch) -> Path:
     return folder
 
 
-def _fly(vehicle: str, registry: nx.Registry | None = None, **kw) -> dict:
+def _fly(vehicle: str, *, peers=None, **kw) -> dict:
     """Run `vehicle` in the fixture scene on the CPU device with recording on, through its start, and return
     its artifacts.
     """
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", log=True, registry=registry or sv.components(), **kw) as sim:
+    with nx.Sim(
+        vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        log=True,
+        components=[sv.Controller()],
+        peers=peers,
+        **kw,
+    ) as sim:
         sim.start(timeout=5.0)
     return sim.artifacts()
 
@@ -101,26 +109,24 @@ def test_a_run_dir_that_holds_a_file_fails_the_run_before_any_peer_starts_and_ke
     d = tmp_path / "run"
     d.mkdir()
     (d / "old.txt").write_text("an earlier run's\n")
-    peer = sv.radio()
-    registry = sv.components(StandInPeerAPI=peer)
+    peer_cls = sv.radio()
     try:
-        _fly(sv.vehicle(tmp_path, root=sv.companion()), registry, run_dir=d)
+        _fly(sv.vehicle(tmp_path), peers=[peer_cls()], run_dir=d)
         named = False
     except Exception as exc:
         named = str(d) in str(exc)
 
-    assert (named, peer.events, sorted(p.name for p in d.iterdir())) == (True, [], ["old.txt"])
+    assert (named, peer_cls.events, sorted(p.name for p in d.iterdir())) == (True, [], ["old.txt"])
 
 
 def test_each_peer_of_a_run_with_run_dir_writes_its_files_in_that_folder(home, tmp_path):
     """Each peer of a run with `run_dir` writes its files in that folder.
 
     Given a stand-in peer that writes a file into the run's folder the build gives it, when
-    `Sim(..., run_dir=d, registry=...)` runs and closes, then the file is in `d`.
+    `Sim(..., run_dir=d, peers=[...])` runs and closes, then the file is in `d`.
     """
     d = tmp_path / "run"
-    registry = sv.components(StandInPeerAPI=_writing_peer())
-    _fly(sv.vehicle(tmp_path, root=sv.companion()), registry, run_dir=d)
+    _fly(sv.vehicle(tmp_path), peers=[_writing_peer()()], run_dir=d)
 
     assert (d / "radio.log").is_file()
 

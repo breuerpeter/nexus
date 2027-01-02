@@ -1,4 +1,4 @@
-"""Contract tests for the public ``nexus_uav.sdk`` surface and ``nexus.sinks`` discovery.
+"""Contract tests for the public ``nexus_uav.sdk`` surface and ``nexus.plugins`` sink discovery.
 
 This test module imports only ``nexus_uav`` and ``nexus_uav.sdk`` (zero ``nexus_uav._src`` imports) to prove an
 external package can build and fly a custom peer end to end against the public surface alone.
@@ -20,25 +20,32 @@ import nexus_uav.sdk as sdk
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _FORBIDDEN_IMPORTS = ("docker", "boto3", "newton", "warp", "pymavlink", "rerun", "ovrtx", "torch")
 _EXPECTED_SDK_EXPORTS = [
+    "Attr",
     "ContainerPeer",
     "InstanceClaim",
     "LinkFaultRelay",
+    "NO_DEFAULT",
+    "NexusPlugin",
     "Peer",
     "PeerPin",
     "ProcessPeer",
     "RecordingSink",
+    "Rel",
     "RunError",
+    "Schema",
     "SerialLink",
     "TestedConfig",
     "cache_root",
     "claim_instance",
     "ensure_image",
     "fetch_artifact",
+    "generate_schema_files",
     "list_sinks",
     "port_free",
     "register_sink",
     "resolve_pin",
     "resolve_sink",
+    "validate_schema_dir",
 ]
 
 
@@ -74,7 +81,7 @@ def test_sdk_api_reference_documents_every_export():
 
 
 def test_sink_discovery_resolves_rerun_and_supports_custom_registration(monkeypatch):
-    """``nexus.sinks`` resolves the shipped ``rerun`` sink lazily and validates custom script registrations."""
+    """``nexus.plugins`` resolves the shipped ``rerun`` sink lazily and validates custom script registrations."""
     assert "rerun" in sdk.list_sinks()
     rerun_cls = sdk.resolve_sink("rerun")
     assert rerun_cls.__name__ == "RerunRecordingSink"
@@ -145,34 +152,14 @@ def test_external_process_peer_runs_end_to_end_using_only_public_sdk(tmp_path, m
     fixture_scene = _REPO_ROOT / "tests" / "usd" / "fixture_scene.usda"
     marker = tmp_path / "peer-ready.flag"
 
-    vehicle_layer = tmp_path / "external_peer_vehicle.usda"
-    vehicle_layer.write_text(
-        "#usda 1.0\n"
-        "(\n"
-        f"    subLayers = [@{fixture_vehicle}@]\n"
-        ")\n\n"
-        'over "vehicle"\n'
-        "{\n"
-        '    def Scope "Worker" (\n'
-        '        prepend apiSchemas = ["StandInPeerAPI"]\n'
-        "    )\n"
-        "    {\n"
-        '        string nexus:greeting = "hello-sdk"\n'
-        "    }\n"
-        "}\n"
-    )
-
     class _ZeroController(nx.Component):
         """Zero-command controller built strictly on public ``nexus_uav`` types."""
 
+        role = "controller"
         name = "zero"
 
         def __init__(self) -> None:
             self.controls = nx.Signal("controls", wp.float32, shape=(1, 16))
-
-        @classmethod
-        def from_usd(cls, ctx: nx.BuildContext, attrs: dict):
-            return cls()
 
         def stages(self) -> list[nx.Stage]:
             return [nx.Stage("act", "host", lambda tick: None, writes=(self.controls,))]
@@ -183,7 +170,7 @@ def test_external_process_peer_runs_end_to_end_using_only_public_sdk(tmp_path, m
         name = "worker"
         clock = "free"
 
-        def __init__(self, *, greeting: str = "", instance: int, log_dir: Path, **run) -> None:
+        def __init__(self, *, greeting: str = "", instance: int = 0, log_dir: Path | None = None, **run) -> None:
             super().__init__(instance=instance, log_dir=log_dir)
             self.greeting = greeting
             self.ready_poll_interval = 0.02
@@ -200,15 +187,15 @@ def test_external_process_peer_runs_end_to_end_using_only_public_sdk(tmp_path, m
         def ready(self) -> bool:
             return marker.exists()
 
-    registry = nx.Registry({"NexusPx4API_1": _ZeroController, "StandInPeerAPI": _ExternalWorkerPeer})
     run_dir = tmp_path / "run"
 
     with nx.Sim(
-        str(vehicle_layer),
+        str(fixture_vehicle),
         scene=str(fixture_scene),
         device="cpu",
         rtf=1.0,
-        registry=registry,
+        components=[_ZeroController()],
+        peers=[_ExternalWorkerPeer(greeting="hello-sdk")],
         run_dir=run_dir,
     ) as sim:
         sim.start(timeout=5.0)

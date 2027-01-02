@@ -18,53 +18,48 @@ implementations. That's how one role's contract came to exist in two files befor
 
 ## Who declares a part
 
-A vehicle **declares** a component in its Universal Scene Description (USD) when the component is a
-property of the machine: every [role](concepts.md#role) but the guidance. The
-[estimator](concepts.md#role) is one of them. The guidance and the controller read its estimate in
-place of the physics state. Until the example controllers fly as variants of the vehicle, each
-example's assembly constructs it. What a scene contributes
-is the scene's. The guidance is a property of the [run](concepts.md#run), not of either, so it stays
-an **argument**: a flight constructs it and hands it to [`Sim`](concepts.md#sim). It holds no controller: it
-writes the setpoint, a [signal](concepts.md#signal) the controller reads. PX4 takes none, because its own
-navigator is its guidance, and no estimator, because its own estimator runs in its peer. The [render stage](concepts.md#render-stage) follows from the vehicle: the build
-makes it for a sensor whose class requires it. The clock, the [physics](concepts.md#physics), and the
-[Recorder](concepts.md#recorder) stay **fixed**: one
-implementation each, configured by settings rather than swapped, so none gets a resolver or a
-published Protocol. Recording output uses the published
-[`RecordingSink`](concepts.md#recording-sink) protocol, with `RerunRecordingSink` as the built-in
-backend. Fixed is about publishing no resolver, not
-about which directory the implementation sits in: `_src/physics/` imports `newton`, which
-`.importlinter` keeps out of `core/`, and only the render stage imports `ovnewton`, `ovrtx` and `ovstage`.
+A vehicle's Universal Scene Description (USD) follows **Pure Plant USD**. It authors only physical
+hardware on the vehicle: rigid bodies, joints, sensors, batteries, electronic speed controllers,
+motors, torque motors, propellers, aerodynamic drag, and onboard hardware gimbal controllers. No flight
+controller, estimator, guidance, or external peer lives in USD.
 
-A declared component with no geometry, the controller, the estimator and the guidance, sits on a prim of its own
-under the vehicle's root prim. That prim is a `Scope`, OpenUSD's grouping prim with no transform, as
-an asset keeps its materials under a `Looks` scope. By convention its name is its role, such as
-`/astro_max/Controller` and `/astro_max/Estimator`: the build finds a component by its schema, not
-by its path. A declared peer sits on a `Scope` of its own too, `/astro_max/Px4Sitl` for PX4's, so a
-run's override layer drops it by deactivating its scope. PX4's schemas, `NexusPx4API_1` and
-`NexusPx4SitlAPI`, apply to a `Scope` alone. A sensor
-sits on its mount prim, a geometry prim under the body it rides, which Newton loads as a site.
+Flight-stack software, including controllers, estimators, and guidance components, belongs to the
+**run**, not the physical airframe. Runs attach them through named catalog presets such as `--preset sitl`
+or `Sim(preset="sitl")`, or directly in Python via `Sim(components=[...])`. PX4 takes no loop-side
+guidance or estimator because its own navigator and estimator run inside PX4 Software In The Loop (SITL).
+What a scene contributes is the scene's. The [render stage](concepts.md#render-stage) follows from the
+vehicle: the build creates it when an active sensor class requires `ovrtx`. The clock, the
+[physics](concepts.md#physics), and the [Recorder](concepts.md#recorder) stay **fixed**: one
+implementation each, configured by settings rather than swapped, so none gets a resolver or a published
+Protocol. Recording output uses the published [`RecordingSink`](concepts.md#recording-sink) protocol, with
+`RerunRecordingSink` as the built-in backend. Fixed is about publishing no resolver, not about which
+directory the implementation sits in: `_src/physics/` imports `newton`, which `.importlinter` keeps out of
+`core/`, and only the render stage imports `ovnewton`, `ovrtx` and `ovstage`.
+
+Physical hardware schemas attach to the prim they belong to. A sensor sits on its mount geometry prim
+under the rigid body it rides, which Newton loads as a site. Propulsion elements sit on rotor rigid
+bodies, torque motors sit on joint prims, and an onboard hardware gimbal controller,
+`NexusGimbalControllerAPI`, sits on a `Scope` under the vehicle's root prim.
 
 ## How a peer enters a run
 
-A [peer](concepts.md#peer) enters a run in one of two ways, and one question separates them: does
-the peer have a counterpart on the real vehicle?
+A [peer](concepts.md#peer) never starts implicitly from USD. Every peer enters a run in one of two ways:
 
-- A **declared peer** stands in for a part of the vehicle, so the vehicle's USD declares it with a
-  [schema](concepts.md#schema). PX4 Software In The Loop (SITL) stands in for the flight controller, and
-  `NexusPx4SitlAPI` on its own scope declares it, with the airframe PX4 boots. The run starts it, and
-  a run's override layer deactivates that scope to attach to a process started elsewhere.
-- A **required peer** is part of the model that replaces a real component, so the component's class
-  requires it, and no asset names it. Its `requires` tuple states the peer's name, and the build
-  starts the peer once for all the components that require it. A camera's schema says what the camera is: its
-  resolution and its rate. How its model computes an image belongs to the class. No shipped class requires a
-  peer. The class the [component registry](concepts.md#component-registry) maps a camera's schema to requires
-  `ovrtx`, the name of the [render stage](concepts.md#render-stage). The build makes that stage the same way,
-  once per run, in the loop's process.
+- An **explicit peer** enters through a caller's run configuration: a catalog preset such as
+  `--preset sitl` or `Sim(preset="sitl")`, a command-line flag such as `--peer px4_sitl`, or a Python peer
+  instance such as `Sim(peers=[Px4Fake()])` or `Sim(peers=[OusterUdpPeer(lidar="Lidar")])`. Presets and
+  peer arguments compose orthogonally over any Pure Plant vehicle. Passing `--no-peer <name>` or
+  `peers={"px4_sitl": None}` skips a preset peer cleanly so a run attaches to an external autopilot or
+  omits an optional service.
+- A **required peer or service** is part of the simulation model behind a physical component, so the
+  component's class declares it in `requires` and no asset or caller names it. The build creates it once
+  for all components that require it. A camera's USD schema states only its physical optics and rate. The
+  default camera class requires `ovrtx`, the in-process [render stage](concepts.md#render-stage). Swapping
+  the renderer takes one registry entry, `Registry({"ovrtx": RenderStageFake})`, without editing the
+  vehicle.
 
-The split is a design choice. A renderer schema on the vehicle would put a renderer into the description
-of a vehicle, and a second renderer would then need a layer on every run to drop it. With a class that
-requires its renderer, another renderer is another class for the same camera schema, one registry entry.
+The split keeps physical assets clean and prevents surprise child processes or containers from starting
+quietly when loading a `.usdz` file.
 
 ## Who owns an address
 
@@ -100,7 +95,7 @@ The project's name takes three forms, each for one kind of thing:
 |---|---|---|
 | `nexus-uav` | The distribution on PyPI | `uv pip install nexus-uav` |
 | `nexus_uav` | The Python import package and its folder: every name Python resolves | `import nexus_uav as nx`, `nexus_uav/_src/` |
-| `nexus` | The project, and every name outside Python's import system | the `nexus` command, the `nexus:` USD attributes, the `nexus.registry` and `nexus.catalog` entry-point groups, the `nexus` logger, the `nexus.peer` Docker label, `nexus.catalog.yaml`, `~/.cache/nexus` |
+| `nexus` | The project, and every name outside Python's import system | the `nexus` command, the `nexus:` USD attributes, the `nexus.plugins` entry-point group, the `nexus` logger, the `nexus.peer` Docker label, `nexus.catalog.yaml`, `~/.cache/nexus` |
 
 The reinforcement learning project follows the same split: `nexus-rl` is its folder and project, and
 `nexus_rl` is its import package.

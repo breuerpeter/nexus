@@ -37,21 +37,38 @@ trajectories in `RolloutResult`.
 
 ### Catalog
 
-The list of named vehicles and scenes a run resolves by name, the class `Catalog`. Each entry pins
-a content-addressed USD file by its `url` and `sha256`, or names a base entry and the
-[layers](#layer) over it. A run loads its catalogs in order: the one
-bundled in the wheel, `nexus_uav/_src/config/catalog.yaml`, then the catalog of each installed
-package that adds one, then a project's `nexus.catalog.yaml` or the file `--catalog` names. Each
-extends the ones before it. [Your own assets](../guide/your-own-assets.md) says how a run finds them.
+The list of named vehicles, reusable layers, scenes, run presets, and peer pins a run resolves by name,
+the class `Catalog`. Each entry pins a content-addressed Universal Scene Description (USD) file by
+`url` and `sha256`, references a local file via relative `path:`, or names a base entry and the
+[layers](#layer) over it. A run loads its catalogs with uniform precedence: the bundled
+`nexus_uav/_src/config/catalog.yaml`, then installed plugins via `nexus.plugins`, then a project's
+`nexus.catalog.yaml` or `--catalog`. Each tier extends the ones below it, and collisions between
+installed plugins fail loudly. [Your own assets](../guide/your-own-assets.md) says how a run finds them.
 
 ### Layer
 
-A small USD file a run stacks over a vehicle or a scene, as a USD sublayer. It adds a prim, such as a
-payload camera with its API schema or a companion's scope, or overrides a declared value. A catalog
-vehicle entry names its base entry and its layers, the first listed strongest. Each layer is a
-content-addressed asset, as the vehicle's file is, and a base can itself be a composed entry. A
-launch's override layer, `--layer`, composes over them all. The receipt records the file at the
-bottom, each layer, and the override layer.
+A USD file a run composes over a vehicle or a scene. Layers without `mount` stack as OpenUSD sublayer
+overlays for airframe-specific overrides. Reusable physical payloads set `mount` to a named vehicle mount
+prim and compose via OpenUSD `AddReference` links, mounting cleanly across vehicles with distinct root
+prims. Reusable layers live in the catalog's `layers:` map, and repeatable `--layer` flags or
+`Sim(layers=...)` compose over vehicle and preset layers, strongest first. The receipt records the
+base file, vehicle layers, and launch layers with each sha256.
+
+### Plugin
+
+A downstream package discovered through the single `nexus.plugins` entry-point group, returning a typed
+`NexusPlugin` manifest. One manifest registers any combination of a catalog file, peer pins, components,
+peers, recording sinks, run presets, and scheme-keyed asset auth callbacks. String `"module:Symbol"`
+targets stay lazy until a run needs them. Installed plugins override bundled defaults while staying below
+project catalogs, and collisions between installed plugins fail loudly.
+
+### Run preset
+
+A named bundle of controllers, peers, layers, runtime settings, and output flags declared under `presets:`
+in a catalog or on `NexusPlugin.presets`, represented by `PresetSpec`. A run selects one with
+`--preset <name>` or `Sim(preset=...)`, composing software stacks orthogonally onto any physical vehicle.
+Explicit command-line flags and `Sim(...)` keyword arguments always override preset fields, while peer
+pins from a preset keep the precedence tier of the catalog source that declared the preset.
 
 ### Builder
 
@@ -144,26 +161,25 @@ Newton's `NewtonMimicAPI` names the joint it follows the same way, with `newton:
 ### Component
 
 A class in the loop's process that fills one role in the tick, a subclass of `Component`, the one
-contract every role fills. A component states its per-tick work as stages, each declaring the signals
-it reads and writes. It can state the rest of the contract. `connect` and `close` open and release
-what it needs for the run. `set_logger` takes the `ScopedLogger` view a recording sink can hand it,
-or `None`. `attached` reads
-false until the peer it waits on dials in. `requires` names the peers its class needs, `artifacts`
-the files it leaves for a reader, and `name` its instance name. The loop, the builder and `Sim` read
-those members from every component, whatever its role, and find none by name. The builder builds a
-component from the schema the vehicle's USD applies.
+contract every role fills. A component declares its tick-ring `role` on the class and states its
+per-tick work as stages, each declaring the signals it reads and writes. It can also override `bind(ctx)`
+to inspect the finalized Newton model, stage, rotors, or active peers before signal wiring. Other hooks
+include `connect` and `close` for run resources, `set_logger` for a `ScopedLogger` view, `attached` for
+peer lockstep readiness, `requires` for required services, `artifacts` for output files, and `name` for
+its instance label. Physical hardware components build from USD schemas through `from_usd(ctx, attrs)`,
+while software components enter directly through `Sim(components=[...])`, presets, or the command-line
+tool.
 
 ### Role
 
-What a component does in the tick. The role fixes where the component's stages run in the ring and
-who declares it. The contract is the same for every role. The vehicle's USD declares every role. A
-vehicle declares one or more components of a role, and at least one controller: a drone that carries a
-flight controller and a gimbal controller declares two. The components of a role run in the order of
-their prims. Where two components write one signal, as two controllers each write `controls`, each
-reader names its writer with a connection on its prim. The
-schema of a declared component states its role: it includes a role schema, such as
-`NexusSensorRoleAPI`, as a built-in. The builder places the component by that role, never by the
-methods of its class. The [schema reference](../reference/schemas.md) lists the role of each schema.
+What a component does in the tick. The role fixes where the component's stages run in the ring. The
+contract is the same for every role. Every `Component` subclass declares its `role` in Python as a class
+attribute: `"sensor"`, `"estimator"`, `"guidance"`, `"controller"`, `"command"`, `"actuator"`, or
+`"force"`. A run can hold one or more components of each role: a drone that carries a flight controller
+and an onboard gimbal controller holds two controllers. Where two components write one signal, each
+explicit reader names its writer with `nexus:inputs:<signal>` in USD or `inputs=` in Python. Open rotor
+ESCs bind automatically to the run's attached flight controller. The builder places every component by its
+Python `role`, never by USD marker schemas or duck-typed methods.
 
 | Role | What it does |
 |---|---|
@@ -209,29 +225,29 @@ clients over a real protocol. Most peers run outside the loop's process as a con
 machine, or a bare process, such as PX4 Software In The Loop (SITL). Pure-Python in-process peers,
 such as `SerialBridge`, fill the same contract with no external binary or `pin.ref`. Each peer lives
 in one folder under `nexus_uav/_src/peers/` and ships a fake that speaks its links.
-[Conventions](conventions.md#how-a-peer-enters-a-run) says how a peer enters a run. Each peer states
+[Conventions](conventions.md#how-a-peer-enters-a-run) says how a peer enters a run: explicitly via
+`--preset`, `--peer`, or `Sim(peers=[...])`, or as a required service via `Component.requires`, never
+implicitly from USD. Each peer states
 how it keeps time in its `clock`, one of three ways. `stepped`: a component steps it each tick, as PX4
 SITL runs on the sim time the lockstep link carries. `on_request`: it answers a request or forwards
 traffic on demand with no wall-clock timer of its own. `free`: it runs on its own wall clock,
 as a companion computer under an emulator does. Sim time and a free-running peer's clock agree only
-while the run paces at a real-time factor of 1. So a run that declares one fails at any other factor
-before any peer starts, and warns once when its live factor falls below 0.95.
+while the run paces at a real-time factor of 1. So a run that launches a free-running peer fails at any
+other factor before any peer starts, and warns once when its live factor falls below 0.95.
 
 ### Link
 
 The defined protocol between a component and a peer, or between two peers. The PX4 controller and
-PX4 SITL share the Hardware In The Loop (HIL) link. The offboard link leaves the run for a script. A serial link joins two peers as a serial
-line joins a companion computer to the flight controller. The line is wiring on the vehicle, so the
-declared peer's prim declares it, as a component's prim declares its inputs. The relationship
-`nexus:serial:<line>` targets the prim of the peer at the other end. The run makes each link, two
-pseudo-terminals joined, before any peer starts, and hands each of the two peers the path of its end.
-The declaring peer gets it by the line's name, the other by the declaring prim's name. PX4 SITL
-starts a MAVLink instance on each of its ends. A peer's prim also declares a link from a component's
-output to the peer, as a camera's USB cable plugs into a companion computer. The peer's schema
-declares the input as a relationship `nexus:inputs:<signal>`. The vehicle targets one or more prims
-whose components write it. The run makes the link's loop end: one host stage per wired peer, in the
-`link` role after every writer of the tick. That stage hands the peer each writer's value through
-its `take`.
+PX4 SITL share the Hardware In The Loop (HIL) link. The offboard link leaves the run for a script. A
+serial link joins two peers as a serial line joins a companion computer or radio bridge to the flight
+controller. The caller peer states its serial target in Python or preset configuration, such as
+`SerialBridge(target="px4_sitl")` or `Companion(autopilot="px4_sitl")`. The run creates each link,
+two pseudo-terminals joined, before any peer starts, and hands each peer the path of its end. PX4 SITL
+starts a MAVLink instance on each of its ends, matching explicit `serial_slots` when two or more serial
+peers connect. A peer also binds to physical sensor outputs by sensor name, such as
+`OusterUdpPeer(lidar="Lidar", imu="Imu")` or `Companion(cameras=("FpvCam",))`. The builder resolves those
+named physical sensors and adds one host stage per wired peer in the `link` role after every writer of
+the tick. That stage hands each writer's value to the peer through `take(signal, writer, value)`.
 
 ### Render stage
 
@@ -280,10 +296,10 @@ the model, and an override layer composed over the scene moves the origin.
 ### Registry
 
 The map from each name a run resolves to its class, `Registry`, a component's schema and a peer's
-alike. The own rows of a registry answer first, and the install answers the rest: the `nexus.registry`
-entry-point group of each installed package, which `register` adds to for a class a script defines. A
-test hands the run a registry of its own, with its stand-ins and its fakes as rows, through
-`Sim(registry=...)`.
+alike. The own rows of a registry answer first, and the install answers the rest. Bundled framework
+entries sit below every installed `NexusPlugin` in the `nexus.plugins` entry-point group, and `register`
+adds a class a script defines. A test hands the run a registry of its own, with its stand-ins and its
+fakes as rows, through `Sim(registry=...)`.
 
 ## Recording
 
@@ -296,9 +312,9 @@ flushes. The built-in `RerunRecordingSink` writes the Recorder's histories and s
 Rerun `.rrd` file or a live viewer, and hands each component a `ScopedLogger` view for live
 overlays, [Logging](../reference/api/logging.md#entity-paths). Pass a custom sink through
 `Sim(..., sink=...)`, or omit `log`, `view`, and `sink` for a headless run that never imports Rerun.
-External packages advertise recording sinks through the `nexus.sinks` entry-point group, which ships
-with `rerun`, and scripts override or add sinks in process via `register_sink`, discovered lazily
-through `list_sinks` and `resolve_sink` in `nexus_uav.sdk`.
+External packages advertise recording sinks on `NexusPlugin.sinks` under the `nexus.plugins`
+entry-point group, which ships with `rerun`, and scripts register sinks in process via
+`register_sink`, discovered lazily through `list_sinks` and `resolve_sink` in `nexus_uav.sdk`.
 
 ### Recorder
 

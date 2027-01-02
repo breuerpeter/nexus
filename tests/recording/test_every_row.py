@@ -16,7 +16,7 @@ pytest.importorskip("rerun")
 pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
-import nexus_uav as nx
+from tests.conftest import sim_from_loop
 from tests.recording import _flight
 from tests.recording._flight import DT, POSE, POSITION, rows, times
 from tests.usd import sensor_vehicle as sv
@@ -28,7 +28,7 @@ TICKS = 50
 
 def _fly(orch, ticks: int) -> None:
     """Step the run ``ticks`` ticks through ``Sim``, then close it."""
-    with nx.Sim._from_loop(orch) as sim:
+    with sim_from_loop(orch) as sim:
         for _ in range(ticks):
             assert sim.step()
 
@@ -42,7 +42,7 @@ def test_a_history_holds_every_row_of_a_run_with_no_step_cap(tmp_path):
     `t` equal to `k * dt` for `k` in 0..50, and the newest row is the last.
     """
     orch, _ = _flight.build(tmp_path, staging=8)
-    with nx.Sim._from_loop(orch) as sim:
+    with sim_from_loop(orch) as sim:
         for _ in range(TICKS):
             assert sim.step()
         history = sim[f"vehicle/body/{sim.base_body}"].history()

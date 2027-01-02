@@ -3,10 +3,11 @@
 Most peers run outside the loop's process as a container, a virtual machine, or a bare process. Pure-Python
 in-process peers, such as :mod:`.serial_bridge`, fill the same contract with no external binary or ``pin.ref``.
 A component, a class in the loop's process, speaks to a peer over a link, so a run can hold the
-component with no peer: an autopilot started elsewhere, or a real one on a bench. The vehicle's
-Universal Scene Description (USD) file declares its peers, and the build starts each one it
-declares through this contract, and the run stops it. A run's override layer drops a declaration to
-attach to a process started elsewhere, and the build makes the component the same way for both.
+component with no peer: an autopilot started elsewhere, or a real one on a bench. A launch selects
+its peers explicitly through ``--preset``, ``--peer``, or ``Sim(peers=[...])`` (and turns a preset
+peer off with ``--no-peer`` or ``peers={name: None}``); the build starts each active peer through
+this contract, and the run stops it. The build makes the component the same way whether a managed
+peer starts or an external process dials in.
 
 The contract is narrow on purpose: start, stop, and whether it's alive. No restart policy, and two-pass
 startup applies only when a peer opts into ``set_peer_ports``. The loop checks every started
@@ -39,7 +40,7 @@ peer, :mod:`.app_container`, and the pure-Python Ouster User Datagram Protocol (
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -94,15 +95,22 @@ class Peer(Protocol):
     agree only while the run paces at a real-time factor of 1, so the build fails a run that declares one
     at any other factor, before any peer starts, and the loop warns when the live factor falls below 0.95.
 
-    Optional ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
-    schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Setting
+    Optional ``check_launch_trust(pin, attrs)`` checks whether a resolved peer pin has explicit trust
+    for host execution during build preflight, before any run folder creation, instance claim, or
+    peer startup (so ``clean=True`` never wipes another peer's store before aborting). Optional
+    ``instance_free_for(attrs)`` returns an instance-availability predicate honoring authored
+    schema attributes such as a custom port, falling back to optional ``instance_free(instance)``. Optional
+    ``requested_instance()`` returns an explicit run instance index (or ``None`` for automatic allocation) so
+    Python peer instances such as ``Px4Sitl(instance=3)`` claim that exact instance before startup. Setting
+    ``uses_instance = False`` marks an instance-independent service (such as the in-process render stage)
+    so it doesn't claim a numbered run instance on its own. Setting
     ``static_ports = True`` marks ``ports()`` safe to call before ``start()``, and optional
     ``reserved_ports()`` declares internal or fake-mirrored listener ports so the builder rejects duplicate
-    names or overlapping endpoints across declared peers, required peers, and components before any peer
-    starts. Optional ``set_peer_ports(ports)`` opts a declared peer into second-pass startup: pass-one
+    names or overlapping endpoints across configured peers, required peers, and components before any peer
+    starts. Optional ``set_peer_ports(ports)`` opts a configured peer into second-pass startup: pass-one
     peers start at build, components connect, graph capture and pass-one ``warm_up(state)`` hooks finish,
     waiting components connect, and fault proxies bind. Unless the run received a stop request, pass-two
-    peers then start sequentially in USD declaration order before waiting components attach: each receives
+    peers then start sequentially in preset, command-line, and ``Sim(peers=[...])`` order before waiting components attach: each receives
     a frozen snapshot of live post-proxy and non-suppressed reserved ports from components, pass-one peers,
     and earlier pass-two peers via ``set_peer_ports(ports)``, runs ``start()``, and gets fault proxies for
     any new faultable ports it publishes. Pass-two peers can't override or suppress any port key owned by
@@ -113,28 +121,37 @@ class Peer(Protocol):
     :class:`~nexus_uav.BuildContext` carrying ``pin``, ``run_instance``, ``run_dir``, ``files``,
     ``vehicle_file``, ``scene_file``, ``scene_start``, ``cache_dir``, ``clean``, ``serial``, and
     ``inputs`` / ``input_names``, alongside the snake-case schema attributes in ``attrs``.
-    :class:`~nexus_uav.ContainerPeer` implements :meth:`from_usd` by forwarding those fields as
-    keyword arguments to ``__init__``.
+    Optional ``vehicle_metadata_kwargs`` maps catalog vehicle metadata keys to fallback ``attrs``
+    keyword names used whenever the Universal Scene Description (USD) declaration or preset leaves
+    that keyword unset or empty. Optional ``preset_forbidden_kwargs`` lists keyword names that run
+    presets can't supply for this peer, such as host-isolation or debugging controls. Optional
+    ``allowed_attrs`` lists the configuration keyword names accepted by :meth:`from_usd`, letting the
+    builder and :func:`check_peer_attrs` reject misspelled or unsupported preset keywords before
+    startup. :meth:`receipt_config` returns explicit non-sensitive configuration fields for
+    ``TestedConfig`` receipts when a caller passes a peer instance directly to ``Sim(peers=[...])`` (returning
+    ``{}`` by default; omit secrets and environment values such as ``env``). :class:`~nexus_uav.ContainerPeer`
+    implements :meth:`from_usd` by forwarding those fields
+    as keyword arguments to ``__init__``.
 
-    A peer's schema can declare a serial line, a relationship ``nexus:serial:<line>`` whose target is the prim of
-    the peer at the line's other end, as a companion computer's line to the flight controller. The run owns the
-    link, :mod:`.serial`: it makes one per line before any peer starts and hands each of the two peers the path of
-    its end in ``ctx.serial``, the declaring peer by the line's name and the other by the declaring prim's
-    name. A peer with an end reads ``ctx.serial`` (or ``serial`` on :class:`~nexus_uav.ContainerPeer`) and opens
-    the path it names.
+    A peer can declare serial lines to sibling peers through ``default_serial_links(attrs)`` (for presets and
+    ``--peer``) or ``peer_serial_links()`` (for ``Sim(peers=[...])`` instances), such as a companion computer's
+    ``autopilot`` line to ``px4_sitl``. The run owns the link, :mod:`.serial`: it makes one per line before any
+    peer starts and hands each of the two peers the path of its end in ``ctx.serial``, the declaring peer by the
+    line's name and the target peer by the declaring peer's label. A peer with an end reads ``ctx.serial`` (or
+    ``serial`` on :class:`~nexus_uav.ContainerPeer`) and opens the path it names.
 
-    A peer's schema can declare an input, a relationship ``nexus:inputs:<signal>`` whose targets are the prims
-    whose components write that signal, one or more, as a camera's USB cable plugs into a companion computer. The
-    loop end of that link is the run's: once per tick, after the writers, it hands the peer each writer's value
-    through ``take(signal, writer, value)``, with the writer's instance name, which a peer with an input states.
-    The build hands such a peer ``ctx.inputs`` and ``ctx.input_names`` (forwarded as ``inputs`` on
-    :class:`~nexus_uav.ContainerPeer`), mapping each input's signal to the instance names of its
-    writers in the order the relationship targets them, so the peer knows each writer before it starts and before
-    any writer writes, as a companion computer knows which camera plugs into which port.
-    The peer decides what it makes of a value and how it carries it. The loop hands a host value once, on the
-    write that produced it, so a frame reaches the peer at the camera's rate, and a device value every tick,
-    since a kernel writes it every tick. A ``take`` that raises fails the run, and
-    the error names the peer.
+    A peer can declare sensor inputs through ``default_sensor_inputs(attrs)`` (for presets and ``--peer``) or
+    ``peer_sensor_inputs()`` (for ``Sim(peers=[...])`` instances), mapping each signal name to target sensor
+    names or prim paths, such as a companion computer streaming ``FpvCam``. The loop end of that link is the
+    run's: once per tick, after the writers, it hands the peer each writer's value through
+    ``take(signal, writer, value)``, with the writer's instance name, which a peer with an input states. The
+    build hands such a peer ``ctx.inputs`` and ``ctx.input_names`` (forwarded as ``inputs`` on
+    :class:`~nexus_uav.ContainerPeer`), mapping each input's signal to the instance names of its writers in the
+    requested order, so the peer knows each writer before it starts and before any writer writes, as a companion
+    computer knows which camera plugs into which port. The peer decides what it makes of a value and how it
+    carries it. The loop hands a host value once, on the write that produced it, so a frame reaches the peer at
+    the camera's rate, and a device value every tick, since a kernel writes it every tick. A ``take`` that
+    raises fails the run, and the error names the peer.
     """
 
     clock: ClassVar[Literal["stepped", "on_request", "free"]]
@@ -145,5 +162,40 @@ class Peer(Protocol):
     def stop(self) -> None: ...
     def alive(self) -> bool: ...
 
+    def receipt_config(self) -> Mapping[str, Any]:
+        """Return explicit non-sensitive configuration fields for ``TestedConfig`` receipts."""
+        return {}
 
-__all__ = ["CLOCKS", "LABEL", "Peer"]
+
+def peer_allowed_attrs(cls: type) -> frozenset[str] | None:
+    """Return ``cls``'s declared ``allowed_attrs`` unless a subclass changed ``name`` without redeclaring it."""
+    cls_name = getattr(cls, "name", "")
+    for base in cls.__mro__:
+        if "allowed_attrs" in base.__dict__:
+            allowed = base.__dict__["allowed_attrs"]
+            if allowed is None:
+                return None
+            base_name = getattr(base, "name", "")
+            if base is not cls and cls_name != base_name:
+                return None
+            return frozenset(allowed)
+    return None
+
+
+def check_peer_attrs(cls: type, attrs: Mapping[str, Any], allowed: Collection[str] | None = None) -> None:
+    """Reject unsupported configuration keyword arguments in ``attrs`` for peer ``cls``."""
+    effective = peer_allowed_attrs(cls) if allowed is None else frozenset(allowed)
+    if effective is None:
+        return
+    unknown = sorted(set(attrs) - effective)
+    if not unknown:
+        return
+    peer_label = getattr(cls, "name", "") or cls.__name__
+    bad = ", ".join(repr(k) for k in unknown)
+    if effective:
+        supported = ", ".join(repr(k) for k in sorted(effective))
+        raise ValueError(f"unsupported keyword(s) for peer {peer_label!r}: {bad}; supported keywords: {supported}")
+    raise ValueError(f"peer {peer_label!r} accepts no configuration keywords, got {bad}")
+
+
+__all__ = ["CLOCKS", "LABEL", "Peer", "check_peer_attrs", "peer_allowed_attrs"]

@@ -1,7 +1,7 @@
-"""The loop end of a declared peer's inputs: the link the vehicle wires from each writer's output to the peer.
+"""The loop end of a peer's inputs: the link the run wires from each writer's output to the peer.
 
-A peer's schema declares each input as a relationship ``nexus:inputs:<signal>``, and the vehicle targets the prims
-whose components write that signal, one or more, as each camera on the drone plugs into the companion computer.
+A peer names each input signal and the vehicle's physical sensor prims that write it, such as cameras on a
+drone feeding a companion computer or a lidar feeding an Ouster User Datagram Protocol (UDP) peer.
 The builder makes one :class:`PeerInputs` per wired peer, a component in the ``link`` role, whose one host stage
 runs after every writer of the tick: it reads each input as a list, one value per targeted writer, and hands each
 to the peer's ``take`` with the writer's name. ``take`` is the peer's end of the link, and the peer decides what
@@ -16,20 +16,23 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import GenericAlias
+from typing import ClassVar
 
 from .errors import RunError
-from .interfaces import Component, Stage
+from .interfaces import Component, Role, Stage
 from .signals import HostBuffer, Signal
 
 
 class PeerInputs(Component):
-    """The link's loop end for one declared peer: a component named for the peer, in the ``link`` role.
+    """The link's loop end for one peer: a component named for the peer, in the ``link`` role.
 
     Args:
         peer: The peer, whose ``take(signal, writer, value)`` takes each value and whose ``name`` names the stage.
-        inputs: Each wired input's name to the outputs its targeted writers declare, in the vehicle's order, from
+        inputs: Each wired input's name to the outputs its targeted writers declare, in order, from
             which the stage declares a list of their type and shape.
     """
+
+    role: ClassVar[Role | None] = "link"
 
     def __init__(self, peer, inputs: Mapping[str, Sequence[Signal]]):
         self.peer = peer

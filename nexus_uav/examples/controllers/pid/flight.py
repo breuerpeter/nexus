@@ -7,8 +7,7 @@ the bit-exact Newton CPU physics, the bit-reproducible CI gate real PX4 can't gi
 **design-optimization controller**: its gains are the differentiable parameters
 ``design_opt/gain_tuning.py`` tunes on the articulated plant this flight flies, and this flight deploys
 the gains it converges to. This flight is the smallest end-to-end demo of
-an example's shape: assemble the loop, the example-owned :mod:`assembly`, host it via
-``Sim._from_loop``, fly its mission through the guidance it holds.
+a Python-first controller run: construct ``Sim`` with the custom components and guidance, and fly.
 
 **The shape.** A zero-arg, self-contained script. On CUDA the whole tick captures into one CUDA
 graph, controller + rotor chain + physics + sensors; on CPU it runs
@@ -22,11 +21,11 @@ from __future__ import annotations
 import numpy as np
 
 import nexus_uav as nx
-from nexus_uav._src.build.launch import resolve_scenario
-from nexus_uav._src.config import LaunchConfig
 from nexus_uav._src.guidance import MissionGuidance
+from nexus_uav._src.vehicle.estimators import GroundTruthEstimator
 from nexus_uav.examples._lib import dump_run
-from nexus_uav.examples.controllers.pid.assembly import build_pid_loop
+from nexus_uav.examples._lib.observation import WarpObservationSensor
+from nexus_uav.examples.controllers.pid.controller import PidController
 
 # Everything this demo is, in one place: zero args by design, the configuration IS the example.
 VEHICLE = "astro_max_base"
@@ -44,20 +43,18 @@ WAYPOINTS = [(3.0, 0.0, 2.0), (3.0, 3.0, 2.5), (0.0, 3.0, 2.0), (0.0, 0.0, 2.0)]
 
 
 def main() -> None:
-    launch = LaunchConfig().set_vehicle(VEHICLE).set_scene(SCENE)
-    launch.runtime.device = "cuda"  # prefer CUDA; resolve_device falls back to CPU when there is none
-    vehicle_usd, _resolved, cfg = resolve_scenario(launch)
-    orch = build_pid_loop(
-        cfg,
-        vehicle_usd=vehicle_usd,
-        goal_w=WAYPOINTS[0],
-        gains=GAINS,
-        moment_scale=MOMENT_SCALE,
-        max_steps=MAX_STEPS,
-        rerun=True,  # the .rrd is the demo's artifact
-    )
+    controller = PidController(gains=GAINS, goal_w=WAYPOINTS[0], moment_scale=MOMENT_SCALE)
+    obs = WarpObservationSensor(goal_w=WAYPOINTS[0], setpoint=controller.setpoint)
     guidance = MissionGuidance(reached_m=0.3, final_hold_s=2.0)
-    with nx.Sim._from_loop(orch, guidance=guidance) as sim:
+    with nx.Sim(
+        VEHICLE,
+        scene=SCENE,
+        device="cuda",
+        spawn={"pos": (0.0, 0.0, 2.0), "attitude": "native"},
+        components=[GroundTruthEstimator(), guidance, obs, controller],
+        max_steps=MAX_STEPS,
+        log=True,
+    ) as sim:
         guidance.set_mission(WAYPOINTS)  # the guidance sequences these, advances on arrival, ends the run
         sim.run()
 

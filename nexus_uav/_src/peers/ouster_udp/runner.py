@@ -20,7 +20,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
 
@@ -28,7 +28,9 @@ from nexus_uav._src.core import logger
 from nexus_uav._src.core.locks import PushPortClaim, is_push_port_claimed, try_claim_push_port
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import check_instance, port_free
+from nexus_uav._src.usd.reader import ancestor_paths, relative_mount_transform, resolve_enclosing_body
 
 from .protocol import (
     COLUMNS_PER_PACKET,
@@ -99,16 +101,16 @@ def _check_inputs(inputs: Mapping[str, tuple[str, ...]] | None, *, require_lidar
     lidar_writers = resolved.get(_SIGNAL_LIDAR, ())
     if require_lidar and len(lidar_writers) != 1:
         msg = (
-            "NexusOusterUdpAPI wires no lidar input; author one nexus:inputs:lidar relationship"
+            "ouster_udp has no bound lidar input; declare a NexusLidarAPI sensor on the vehicle or pass lidar=<name>"
             if not lidar_writers
-            else f"NexusOusterUdpAPI supports one wired lidar input, got {len(lidar_writers)}"
+            else f"ouster_udp supports one bound lidar input, got {len(lidar_writers)}"
         )
         raise ValueError(msg)
     if not require_lidar and len(lidar_writers) > 1:
-        raise ValueError(f"NexusOusterUdpAPI supports one wired lidar input, got {len(lidar_writers)}")
+        raise ValueError(f"ouster_udp supports one bound lidar input, got {len(lidar_writers)}")
     imu_writers = resolved.get(_SIGNAL_IMU, ())
     if len(imu_writers) > 1:
-        raise ValueError(f"NexusOusterUdpAPI supports at most one wired imu input, got {len(imu_writers)}")
+        raise ValueError(f"ouster_udp supports at most one bound imu input, got {len(imu_writers)}")
     return resolved
 
 
@@ -151,6 +153,20 @@ def _authored_attr(prim: Any, name: str) -> Any:
     if not attr or not attr.HasAuthoredValueOpinion():
         return None
     return attr.Get()
+
+
+def _read_lidar_identity_from_stage(stage: Any, prim_path: str) -> tuple[str | None, str | None]:
+    """Read optional hardware identity (``nexus:prodLine``, ``nexus:prodSn``) from a ``NexusLidarAPI`` prim."""
+    if stage is None or not prim_path:
+        return None, None
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        return None, None
+    raw_line = _authored_attr(prim, "nexus:prodLine")
+    raw_sn = _authored_attr(prim, "nexus:prodSn")
+    prod_line = raw_line.strip() if isinstance(raw_line, str) and raw_line.strip() else None
+    prod_sn = raw_sn.strip() if isinstance(raw_sn, str) and raw_sn.strip() else None
+    return prod_line, prod_sn
 
 
 def _read_lidar_intrinsics_from_stage(stage: Any, prim_path: str) -> dict[str, Any]:
@@ -206,7 +222,7 @@ def _read_lidar_intrinsics_from_stage(stage: Any, prim_path: str) -> dict[str, A
         if cols < COLUMNS_PER_PACKET or cols % COLUMNS_PER_PACKET != 0:
             raise ValueError(
                 f"{prim_path}: OmniLidar columns per revolution ({cols}) must be evenly divisible by "
-                f"{COLUMNS_PER_PACKET} for NexusOusterUdpAPI"
+                f"{COLUMNS_PER_PACKET} for OusterUdpPeer"
             )
         out["columns_per_frame"] = cols
 
@@ -217,51 +233,118 @@ def _read_lidar_intrinsics_from_stage(stage: Any, prim_path: str) -> dict[str, A
         rate_val = float(rate_hz)
         if not (math.isfinite(rate_val) and rate_val > 0.0):
             raise ValueError(
-                f"{prim_path}: NexusOusterUdpAPI requires a positive finite nexus:rate (got {rate_hz!r}); "
+                f"{prim_path}: OusterUdpPeer requires a positive finite nexus:rate (got {rate_hz!r}); "
                 "author an explicit scan rate in hertz instead of 0"
             )
         out["fps"] = max(1, round(rate_val))
     return out
 
 
-def _read_imu_mount_from_stage(stage: Any, lidar_prim_path: str, imu_prim_path: str) -> tuple[np.ndarray, list[float]]:
-    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from rigid lidar and IMU mounts on the same body.
+def _enclosing_rigid_body_on_stage(stage: Any, prim_path: str) -> str | None:
+    """Return the nearest ancestor prim path with an enabled ``UsdPhysics.RigidBodyAPI``, or ``None``."""
+    from pxr import UsdPhysics
 
-    Raw ``ImuSample`` vectors sit in the IMU prim's local axes. Multiplying by ``imu_rot_body``
-    rotates them into parent body FRD axes before :func:`pack_imu_packet` packs them in body FLU
-    axes. The returned 4x4 row-major ``imu_to_sensor_transform`` maps that packed body FLU frame
-    into the lidar prim's actual local frame ``L`` (``R = R_lidar^T @ diag(1, -1, -1)`` and
-    ``t = R_lidar^T @ (t_imu - t_lidar)`` in millimeters), staying self-consistent for identity,
-    180-degree X, and arbitrary rigid lidar mounts alike.
+    usd_physics = cast(Any, UsdPhysics)
+    for ancestor_path in ancestor_paths(prim_path):
+        ancestor = stage.GetPrimAtPath(ancestor_path)
+        if ancestor and ancestor.IsValid() and ancestor.HasAPI(usd_physics.RigidBodyAPI):
+            enabled = usd_physics.RigidBodyAPI(ancestor).GetRigidBodyEnabledAttr().Get()
+            if enabled is not False:
+                return ancestor_path
+    return None
+
+
+def _check_seed(seed: int | None) -> int | None:
+    """Check an optional integer seed, rejecting booleans and non-integer values."""
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    return int(seed)
+
+
+def _plain_receipt_value(value: Any) -> Any:
+    """Convert numpy scalars, arrays, and nested containers into plain JSON-serializable Python values."""
+    if isinstance(value, np.ndarray):
+        return [_plain_receipt_value(v) for v in value.tolist()]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Mapping):
+        return {str(k): _plain_receipt_value(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
+    if isinstance(value, list | tuple):
+        return [_plain_receipt_value(v) for v in value]
+    return value
+
+
+def _read_imu_mount_from_stage(
+    stage: Any,
+    lidar_prim_path: str,
+    imu_prim_path: str,
+    *,
+    model: Any = None,
+) -> tuple[np.ndarray | None, list[float] | None]:
+    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from USD lidar and IMU mounts.
+
+    When both prims live on ``stage``, verifies they sit on one shared enclosing rigid body, checks rigid
+    mount transforms, and returns ``(imu_rot_body, imu_to_sensor_transform_mm)``. When only ``imu_prim``
+    lives on ``stage`` (for example, a Python lidar paired with a USD IMU), returns ``(imu_rot_body, None)``
+    so callers preserve the USD IMU's mount rotation while requiring explicit ``imu_to_sensor_transform``.
+    When ``imu_prim`` isn't on ``stage``, returns ``(None, None)``.
     """
-    from pxr import UsdGeom
-
     lidar_prim = stage.GetPrimAtPath(lidar_prim_path)
     imu_prim = stage.GetPrimAtPath(imu_prim_path)
-    if not lidar_prim or not imu_prim:
-        return np.eye(3, dtype=np.float64), list(np.eye(4, dtype=np.float64).reshape(-1))
-    if str(lidar_prim.GetParent().GetPath()) != str(imu_prim.GetParent().GetPath()):
+    has_lidar = bool(lidar_prim and lidar_prim.IsValid())
+    has_imu = bool(imu_prim and imu_prim.IsValid())
+    if not has_imu:
+        return None, None
+
+    def _rigid_rot_trans(prim_path: str, body_path: str, label: str) -> tuple[np.ndarray, np.ndarray]:
+        xform = relative_mount_transform(stage, prim_path, body_path)
+        t = xform.ExtractTranslation()
+        # Transpose the row-vector 3x3 linear block for column-vector rotation while keeping scale/shear visible.
+        rot = np.array(xform, dtype=np.float64)[:3, :3].T
+        if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or float(np.linalg.det(rot)) < 0.0:
+            raise ValueError(
+                f"OusterUdpPeer requires rigid {label} mount transforms ({prim_path}); "
+                "scaling, shearing, and reflection are not supported"
+            )
+        return rot, np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64)
+
+    bodies_attr = getattr(model, "body_label", None) if model is not None else None
+    if not has_lidar:
+        if bodies_attr is not None:
+            bodies = [str(label) for label in bodies_attr]
+            world_count = max(int(getattr(model, "world_count", 1)), 1)
+            imu_body, _ = resolve_enclosing_body(imu_prim_path, bodies, world_count=world_count)
+        else:
+            imu_body = _enclosing_rigid_body_on_stage(stage, imu_prim_path)
+            if imu_body is None:
+                imu_body = str(imu_prim.GetParent().GetPath())
+        if imu_body is None:
+            raise ValueError(f"OusterUdpPeer can't resolve enclosing rigid body for wired imu prim ({imu_prim_path})")
+        r_imu, _ = _rigid_rot_trans(imu_prim_path, imu_body, "imu")
+        return r_imu, None
+
+    if bodies_attr is not None:
+        bodies = [str(label) for label in bodies_attr]
+        world_count = max(int(getattr(model, "world_count", 1)), 1)
+        lidar_body, _ = resolve_enclosing_body(lidar_prim_path, bodies, world_count=world_count)
+        imu_body, _ = resolve_enclosing_body(imu_prim_path, bodies, world_count=world_count)
+    else:
+        lidar_body = _enclosing_rigid_body_on_stage(stage, lidar_prim_path)
+        imu_body = _enclosing_rigid_body_on_stage(stage, imu_prim_path)
+        if lidar_body is None and imu_body is None:
+            lidar_body = str(lidar_prim.GetParent().GetPath())
+            imu_body = str(imu_prim.GetParent().GetPath())
+
+    if lidar_body is None or imu_body is None or lidar_body != imu_body:
         raise ValueError(
-            f"NexusOusterUdpAPI requires wired lidar ({lidar_prim_path}) and imu ({imu_prim_path}) "
+            f"OusterUdpPeer requires wired lidar ({lidar_prim_path}) and imu ({imu_prim_path}) "
             "prims to sit on the same parent rigid body"
         )
 
-    def _rot_trans(prim: Any) -> tuple[np.ndarray, np.ndarray]:
-        xform = cast(Any, UsdGeom).Xformable(prim).GetLocalTransformation()
-        t = xform.ExtractTranslation()
-        rm = xform.ExtractRotationMatrix()
-        # Gf.Matrix3d uses row-vector convention; transpose for column-vector rotation.
-        rot = np.array([[float(rm[j][i]) for j in range(3)] for i in range(3)], dtype=np.float64)
-        return rot, np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64)
-
-    r_lidar, t_lidar = _rot_trans(lidar_prim)
-    r_imu, t_imu = _rot_trans(imu_prim)
-    for label, path, rot in (("lidar", lidar_prim_path, r_lidar), ("imu", imu_prim_path, r_imu)):
-        if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or float(np.linalg.det(rot)) < 0.0:
-            raise ValueError(
-                f"NexusOusterUdpAPI requires rigid {label} mount transforms ({path}); "
-                "scaling, shearing, and reflection are not supported"
-            )
+    r_lidar, t_lidar = _rigid_rot_trans(lidar_prim_path, lidar_body, "lidar")
+    r_imu, t_imu = _rigid_rot_trans(imu_prim_path, lidar_body, "imu")
 
     mat = np.eye(4, dtype=np.float64)
     mat[:3, :3] = r_lidar.T @ _FRD_TO_FLU
@@ -565,6 +648,20 @@ class OusterUdpPeer:
     name = NAME
     clock = "on_request"
     static_ports = True
+    allowed_attrs: ClassVar[frozenset[str]] = frozenset(
+        {
+            "udp_dest",
+            "lidar_port",
+            "imu_port",
+            "http_port",
+            "tcp_port",
+            "prod_line",
+            "prod_sn",
+            "bind_host",
+            "lidar",
+            "imu",
+        }
+    )
     instance_free = _InstanceFreeDescriptor()
 
     @classmethod
@@ -578,21 +675,64 @@ class OusterUdpPeer:
         imu_port = _check_instance_port(
             attrs.get("imu_port", DEFAULT_IMU_PORT), 0, name="imu_port", stride=UDP_PORT_STRIDE
         )
+        bind_host = validate_udp_dest(attrs.get("bind_host", DEFAULT_BIND_HOST))
         udp_dest = validate_udp_dest(attrs.get("udp_dest", DEFAULT_UDP_DEST))
-        return _make_instance_probe(http_port, tcp_port, lidar_port, imu_port, udp_dest=udp_dest)
+        return _make_instance_probe(
+            http_port,
+            tcp_port,
+            lidar_port,
+            imu_port,
+            bind_host=bind_host,
+            udp_dest=udp_dest,
+        )
+
+    @classmethod
+    def default_sensor_inputs(cls, attrs: Mapping[str, Any] | None = None) -> dict[str, tuple[str, ...]]:
+        """Return requested sensor inputs for a preset or command-line Ouster UDP peer."""
+        cfg = dict(attrs or {})
+        lidar = cfg.get("lidar")
+        imu = cfg.get("imu")
+        out: dict[str, tuple[str, ...]] = {_SIGNAL_LIDAR: (str(lidar),) if lidar else ("*",)}
+        if imu:
+            out[_SIGNAL_IMU] = (str(imu),)
+        return out
+
+    def peer_sensor_inputs(self) -> dict[str, tuple[str, ...]]:
+        """Return requested lidar (explicit or sole) and optional IMU sensor targets."""
+        out: dict[str, tuple[str, ...]] = {_SIGNAL_LIDAR: (self.lidar,) if self.lidar else ("*",)}
+        if self.imu:
+            out[_SIGNAL_IMU] = (self.imu,)
+        return out
 
     @classmethod
     def from_usd(cls, ctx: Any, attrs: Mapping[str, Any]) -> OusterUdpPeer:
-        """Construct the Ouster UDP peer from its :class:`~nexus_uav.BuildContext` and schema attributes."""
+        """Construct the Ouster UDP peer from its :class:`~nexus_uav.BuildContext` and run attributes."""
+        check_peer_attrs(cls, attrs)
         _check_inputs(ctx.inputs, require_lidar=True)
         lidar_prim = ctx.inputs[_SIGNAL_LIDAR][0]
         intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
+        merged: dict[str, Any] = dict(attrs)
+        if merged.get("prod_line") is None and stage_line is not None:
+            merged["prod_line"] = stage_line
+        if merged.get("prod_sn") is None and stage_sn is not None:
+            merged["prod_sn"] = stage_sn
         imu_rot: np.ndarray | None = None
         imu_xform: list[float] | None = None
-        if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
-            imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0])
-        return cls(
-            **attrs,
+        if imu_targets := ctx.inputs.get(_SIGNAL_IMU, ()):
+            if ctx.stage is not None:
+                imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
+            if imu_rot is None:
+                raise ValueError(
+                    f"OusterUdpPeer IMU input {imu_targets[0]!r} has no USD mount geometry on the stage; "
+                    "pass explicit imu_mount_rotation=... to OusterUdpPeer"
+                )
+            if imu_xform is None:
+                raise ValueError(
+                    f"OusterUdpPeer lidar/IMU relative mount geometry for {lidar_prim!r} and {imu_targets[0]!r} "
+                    "is unavailable on the stage; pass explicit imu_to_sensor_transform=... to OusterUdpPeer"
+                )
+        merged.update(
             instance=ctx.run_instance,
             log_dir=ctx.run_dir,
             inputs=ctx.input_names,
@@ -601,6 +741,94 @@ class OusterUdpPeer:
             imu_mount_rotation=imu_rot,
             imu_to_sensor_transform=imu_xform,
         )
+        peer = cls(**merged)
+        peer._init_initial_intrinsics = None
+        peer._init_imu_mount_rotation = None
+        peer._init_imu_to_sensor_transform = None
+        peer._explicit_seed = None
+        return peer
+
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def bind_run(self, ctx: Any) -> OusterUdpPeer:
+        """Bind a Python-constructed :class:`OusterUdpPeer` to the vehicle's lidar/IMU prims and run instance."""
+        init_state = (
+            self._explicit_prod_line,
+            self._explicit_prod_sn,
+            self._explicit_instance,
+            self._explicit_seed,
+            self._init_initial_intrinsics,
+            self._init_imu_mount_rotation,
+            self._init_imu_to_sensor_transform,
+        )
+        explicit_line, explicit_sn = self._explicit_prod_line, self._explicit_prod_sn
+        _check_inputs(ctx.inputs, require_lidar=True)
+        lidar_prim = ctx.inputs[_SIGNAL_LIDAR][0]
+        stage_intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        intrinsics = (
+            {**stage_intrinsics, **self._init_initial_intrinsics}
+            if self._init_initial_intrinsics is not None
+            else stage_intrinsics
+        )
+        stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
+        prod_line = explicit_line if explicit_line is not None else (stage_line or DEFAULT_PROD_LINE)
+        prod_sn = explicit_sn if explicit_sn is not None else (stage_sn or DEFAULT_PROD_SN)
+        stage_imu_rot: np.ndarray | None = None
+        stage_imu_xform: list[float] | None = None
+        imu_targets = ctx.inputs.get(_SIGNAL_IMU, ())
+        if imu_targets and ctx.stage is not None:
+            stage_imu_rot, stage_imu_xform = _read_imu_mount_from_stage(
+                ctx.stage, lidar_prim, imu_targets[0], model=ctx.model
+            )
+        imu_rot = self._init_imu_mount_rotation if self._init_imu_mount_rotation is not None else stage_imu_rot
+        imu_xform = (
+            list(self._init_imu_to_sensor_transform)
+            if self._init_imu_to_sensor_transform is not None
+            else stage_imu_xform
+        )
+        if imu_targets:
+            if imu_rot is None:
+                raise ValueError(
+                    f"OusterUdpPeer IMU input {imu_targets[0]!r} has no USD mount geometry on the stage; "
+                    "pass explicit imu_mount_rotation=... to OusterUdpPeer"
+                )
+            if imu_xform is None:
+                raise ValueError(
+                    f"OusterUdpPeer lidar/IMU relative mount geometry for {lidar_prim!r} and {imu_targets[0]!r} "
+                    "is unavailable on the stage; pass explicit imu_to_sensor_transform=... to OusterUdpPeer"
+                )
+        eff_seed = self._explicit_seed if self._explicit_seed is not None else int(ctx.seed)
+        self.__init__(
+            udp_dest=self._initial_udp_dest,
+            lidar_port=self.base_lidar_port,
+            imu_port=self.base_imu_port,
+            http_port=self.base_http_port,
+            tcp_port=self.base_tcp_port,
+            prod_line=prod_line,
+            prod_sn=prod_sn,
+            lidar=self.lidar,
+            imu=self.imu,
+            bind_host=self.bind_host,
+            instance=int(ctx.run_instance),
+            log_dir=ctx.run_dir,
+            inputs=ctx.input_names,
+            seed=eff_seed,
+            initial_intrinsics=intrinsics,
+            imu_mount_rotation=imu_rot,
+            imu_to_sensor_transform=imu_xform,
+        )
+        (
+            self._explicit_prod_line,
+            self._explicit_prod_sn,
+            self._explicit_instance,
+            self._explicit_seed,
+            self._init_initial_intrinsics,
+            self._init_imu_mount_rotation,
+            self._init_imu_to_sensor_transform,
+        ) = init_state
+        return self
 
     def __init__(
         self,
@@ -610,13 +838,15 @@ class OusterUdpPeer:
         imu_port: int = DEFAULT_IMU_PORT,
         http_port: int = DEFAULT_HTTP_PORT,
         tcp_port: int = DEFAULT_TCP_PORT,
-        prod_line: str = DEFAULT_PROD_LINE,
-        prod_sn: str = DEFAULT_PROD_SN,
+        prod_line: str | None = None,
+        prod_sn: str | None = None,
+        lidar: str | None = None,
+        imu: str | None = None,
         bind_host: str = DEFAULT_BIND_HOST,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
-        seed: int = 0,
+        seed: int | None = None,
         initial_intrinsics: Mapping[str, Any] | None = None,
         imu_mount_rotation: np.ndarray | None = None,
         imu_to_sensor_transform: list[float] | None = None,
@@ -624,15 +854,39 @@ class OusterUdpPeer:
         **run: Any,
     ) -> None:
         del pin, run
+        self._explicit_instance = check_instance(instance, owner="ouster_udp")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
+        self._explicit_seed = _check_seed(seed)
+        eff_seed = 0 if self._explicit_seed is None else self._explicit_seed
+        self.lidar: str | None = None if lidar is None else (str(lidar).strip() or None)
+        self.imu: str | None = None if imu is None else (str(imu).strip() or None)
+        self._explicit_prod_line = prod_line
+        self._explicit_prod_sn = prod_sn
+        self._init_initial_intrinsics: dict[str, Any] | None = (
+            dict(initial_intrinsics) if initial_intrinsics is not None else None
+        )
+        self._init_imu_mount_rotation: np.ndarray | None = (
+            np.asarray(imu_mount_rotation, dtype=np.float64).reshape(3, 3).copy()
+            if imu_mount_rotation is not None
+            else None
+        )
+        self._init_imu_to_sensor_transform: list[float] | None = (
+            list(imu_to_sensor_transform) if imu_to_sensor_transform is not None else None
+        )
+        self._initial_udp_dest = udp_dest
+        eff_prod_line = DEFAULT_PROD_LINE if prod_line is None else prod_line
+        eff_prod_sn = DEFAULT_PROD_SN if prod_sn is None else prod_sn
         self.base_lidar_port = validate_port(lidar_port, name="lidar_port")
         self.base_imu_port = validate_port(imu_port, name="imu_port")
         self.base_http_port = validate_port(http_port, name="http_port")
         self.base_tcp_port = validate_port(tcp_port, name="tcp_port", allow_zero=True)
-        eff_lidar = _check_instance_port(self.base_lidar_port, instance, name="lidar_port", stride=UDP_PORT_STRIDE)
-        eff_imu = _check_instance_port(self.base_imu_port, instance, name="imu_port", stride=UDP_PORT_STRIDE)
-        eff_http = _check_instance_port(self.base_http_port, instance, name="http_port")
-        eff_tcp = _check_instance_port(self.base_tcp_port, instance, name="tcp_port", allow_zero=True)
-        self.instance = instance
+        eff_lidar = _check_instance_port(
+            self.base_lidar_port, resolved_instance, name="lidar_port", stride=UDP_PORT_STRIDE
+        )
+        eff_imu = _check_instance_port(self.base_imu_port, resolved_instance, name="imu_port", stride=UDP_PORT_STRIDE)
+        eff_http = _check_instance_port(self.base_http_port, resolved_instance, name="http_port")
+        eff_tcp = _check_instance_port(self.base_tcp_port, resolved_instance, name="tcp_port", allow_zero=True)
+        self.instance = resolved_instance
         if eff_lidar == eff_imu:
             raise ValueError(f"lidar_port and imu_port must differ, both resolved to {eff_lidar}")
         if eff_tcp > 0 and eff_tcp == eff_http:
@@ -641,8 +895,8 @@ class OusterUdpPeer:
         self.bind_host = validate_udp_dest(bind_host)
         self.http_port = eff_http
         self.tcp_port = eff_tcp
-        self.prod_line = prod_line.strip() if isinstance(prod_line, str) else ""
-        self.prod_sn = prod_sn.strip() if isinstance(prod_sn, str) else ""
+        self.prod_line = eff_prod_line.strip() if isinstance(eff_prod_line, str) else ""
+        self.prod_sn = eff_prod_sn.strip() if isinstance(eff_prod_sn, str) else ""
         parse_prod_sn(self.prod_sn)
         self.inputs = _check_inputs(inputs, require_lidar=inputs is not None)
         self._has_imu = inputs is None or bool(self.inputs.get(_SIGNAL_IMU))
@@ -656,12 +910,12 @@ class OusterUdpPeer:
         checked_dest = validate_udp_dest(udp_dest)
         self._lidar_sender = _UdpFaultSender(
             (checked_dest, eff_lidar),
-            seed=int(seed),
+            seed=eff_seed,
             name=f"ouster-lidar-{self.instance}",
         )
         self._imu_sender = _UdpFaultSender(
             (checked_dest, eff_imu),
-            seed=int(seed) ^ _IMU_SEED_MASK,
+            seed=eff_seed ^ _IMU_SEED_MASK,
             name=f"ouster-imu-{self.instance}",
         )
 
@@ -810,6 +1064,34 @@ class OusterUdpPeer:
         """Thread-safe configuration and metadata state backing the HTTP and TCP servers."""
         return self._state
 
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive Ouster UDP streaming settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "udp_dest": self.udp_dest,
+            "lidar_port": self.base_lidar_port,
+            "imu_port": self.base_imu_port,
+            "http_port": self.base_http_port,
+            "tcp_port": self.base_tcp_port,
+            "prod_line": self.prod_line,
+            "prod_sn": self.prod_sn,
+            "bind_host": self.bind_host,
+        }
+        if self.lidar is not None:
+            out["lidar"] = self.lidar
+        if self.imu is not None:
+            out["imu"] = self.imu
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        if self._explicit_seed is not None:
+            out["seed"] = self._explicit_seed
+        if self._init_initial_intrinsics is not None:
+            out["initial_intrinsics"] = _plain_receipt_value(self._init_initial_intrinsics)
+        if self._init_imu_mount_rotation is not None:
+            out["imu_mount_rotation"] = [[float(v) for v in row] for row in self._init_imu_mount_rotation.tolist()]
+        if self._init_imu_to_sensor_transform is not None:
+            out["imu_to_sensor_transform"] = [float(v) for v in self._init_imu_to_sensor_transform]
+        return out
+
     def ports(self) -> PortMap:
         """Return published endpoints for HTTP metadata, lidar UDP, wired IMU UDP, and optional TCP."""
         dest, lidar_p, imu_p = self._state.transport()
@@ -836,7 +1118,7 @@ class OusterUdpPeer:
                 "direction": "push",
             }
         else:
-            missing["ouster_imu"] = "this NexusOusterUdpAPI prim wires no nexus:inputs:imu relationship"
+            missing["ouster_imu"] = "this OusterUdpPeer binds no imu sensor"
         if self.tcp_port > 0:
             out["ouster_tcp"] = {
                 "protocol": "tcp",

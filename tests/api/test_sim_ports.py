@@ -14,14 +14,14 @@ import hashlib
 import pytest
 
 import nexus_uav._src.build.launch as launch_mod
-from nexus_uav._src.api.sim import Sim
 from nexus_uav._src.config import Catalog, LaunchConfig
 from nexus_uav._src.core.interfaces import Component, Stage
 from nexus_uav._src.core.loop import Loop
-from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.schema import PoseTwist, SimTime
 from nexus_uav._src.core.signals import Signal
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+from nexus_uav.px4 import Px4MavlinkController
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 
 # --- the stand-in core components, as tests/core builds the loop -----------------------------------
@@ -103,19 +103,7 @@ def assembly(monkeypatch, tmp_path):
 
 # --- a catalog vehicle that declares PX4 and its SITL peer ----------------------------------------
 
-_DECLARED = (
-    '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\n'
-    'def Xform "vehicle"\n{\n'
-    '    def Scope "Controller" (\n        prepend apiSchemas = ["NexusPx4API_1"]\n    )\n    {\n    }\n'
-    '    def Scope "Px4Sitl" (\n        prepend apiSchemas = ["NexusPx4SitlAPI"]\n    )\n'
-    '    {\n        string nexus:airframe = "astro_max"\n    }\n}\n'
-)
-
-# A layer that drops the PX4 SITL peer's declaration from the controller's scope, so the run attaches to an
-# autopilot started elsewhere.
-_DROP_PX4_SITL = (
-    '#usda 1.0\n\nover "vehicle"\n{\n    over "Px4Sitl" (\n        active = false\n    )\n    {\n    }\n}\n'
-)
+_PURE_PLANT = '#usda 1.0\n(\n    defaultPrim = "vehicle"\n)\n\ndef Xform "vehicle"\n{\n}\n'
 
 
 class _Px4OnInstance2:
@@ -134,9 +122,8 @@ class _Px4OnInstance2:
     def instance_free(instance):
         return instance >= 2
 
-    @classmethod
-    def from_usd(cls, ctx, attrs):
-        return cls(**attrs)
+    def bind_run(self, ctx):
+        pass
 
     def __init__(self, **run):
         pass
@@ -151,38 +138,40 @@ class _Px4OnInstance2:
         return True
 
 
-def _run(tmp_path, *, layer: str | None = None, peers: dict | None = None) -> Loop:
-    """Build a run of a catalog vehicle that declares PX4 and its SITL peer, over `layer` when the caller
-    passes one, with the PX4 SITL peer sent to the class `peers` names.
-    """
+def _run(tmp_path, *, peer_instances=(), preset: str | None = None) -> Loop:
+    """Build a run of a Pure Plant catalog vehicle with ``Px4MavlinkController`` and explicit peers."""
     blob = tmp_path / "vehicle.usda"
-    blob.write_text(_DECLARED)
+    blob.write_text(_PURE_PLANT)
     sha = hashlib.sha256(blob.read_bytes()).hexdigest()
     catalog = Catalog.from_dict(
         {
             "vehicles": {"astro": {"usd": {"url": blob.as_uri(), "sha256": sha, "filename": blob.name}}},
             "scenes": {"empty": {"usd": sv.SCENE_REF}},
+            "presets": {"sitl": {"controllers": ["px4"], "peers": {"px4_sitl": {}}}},
         }
     )
     spec = {"vehicle": "astro", "scene": "empty"}
-    if layer is not None:
-        path = tmp_path / "override.usda"
-        path.write_text(layer)
-        spec["layer"] = str(path)
+    if preset is not None:
+        spec["preset"] = preset
     launch = LaunchConfig.from_dict(spec)
-    registry = Registry({sv.PEER_ROWS[name]: cls for name, cls in peers.items()}) if peers else None
+    extras = () if preset is not None else (Px4MavlinkController(),)
     return launch_mod.build_from_launch(
-        launch, catalog=catalog, cache_dir=tmp_path / "cache", preroll_timeout=1.0, components=registry
+        launch,
+        catalog=catalog,
+        cache_dir=tmp_path / "cache",
+        preroll_timeout=1.0,
+        extra_components=extras,
+        peer_instances=peer_instances,
     )
 
 
 def test_the_runs_port_map_names_the_offboard_link_from_the_px4_instance_the_run_claims(assembly, tmp_path):
     """The run's port map names the offboard link from the PX4 instance the run claims.
 
-    Given a `Sim` over a PX4 vehicle whose run claims instance 2, when a script reads the run's port
+    Given a `Sim` over a Pure Plant vehicle whose run claims instance 2, when a script reads the run's port
     map, then the offboard link's entry names UDP port 14542 and MAVLink system id 3.
     """
-    with Sim._from_loop(_run(tmp_path, peers={"px4_sitl": _Px4OnInstance2})) as sim:
+    with sim_from_loop(_run(tmp_path, preset="sitl", peer_instances=[_Px4OnInstance2()])) as sim:
         link = sim.ports["offboard"]
 
     assert (link["protocol"], link["port"], link["system_id"]) == ("udp", 14542, 3)
@@ -191,10 +180,10 @@ def test_the_runs_port_map_names_the_offboard_link_from_the_px4_instance_the_run
 def test_a_run_attached_to_a_px4_started_elsewhere_lists_instance_0s_offboard_link(assembly, tmp_path):
     """A run attached to a PX4 started elsewhere lists instance 0's offboard link.
 
-    Given a `Sim` over a PX4 vehicle whose override layer drops the peer declaration, when a script
+    Given a `Sim` with ``Px4MavlinkController`` and no managed ``px4_sitl`` peer, when a script
     reads the run's port map, then the offboard link's entry names UDP port 14540 and system id 1.
     """
-    with Sim._from_loop(_run(tmp_path, layer=_DROP_PX4_SITL)) as sim:
+    with sim_from_loop(_run(tmp_path)) as sim:
         link = sim.ports["offboard"]
 
     assert (link["protocol"], link["port"], link["system_id"]) == ("udp", 14540, 1)
@@ -207,6 +196,6 @@ def test_on_a_fake_px4_run_the_offboard_lookup_fails_at_once_and_names_the_fake(
     Given a `Sim` over the fake PX4, when a script reads the offboard link from the run's port map,
     then it raises before any step, with a message that names the fake PX4.
     """
-    with Sim._from_loop(_run(tmp_path, peers={"px4_sitl": Px4Fake})) as sim:
+    with sim_from_loop(_run(tmp_path, preset="sitl", peer_instances=[Px4Fake()])) as sim:
         with pytest.raises(LookupError, match="fake PX4"):
             sim.ports["offboard"]

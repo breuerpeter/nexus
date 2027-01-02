@@ -1,7 +1,7 @@
 # A word the framework retired, for a concept it renamed or removed. docs/design/concepts.md defines
 # each term the code uses, and a change that retires a word adds it here in the same pull request. A
 # word that keeps a live sense is matched only in the phrases of its retired one: "plugin" stays for
-# the schema plugin, "registry" for the component registry, "observation" for a controller's input,
+# the schema plugin and the `NexusPlugin` extension manifest, "registry" for the component registry, "observation" for a controller's input,
 # "builder" for the run's builder, and "operator" for the ground operator, the person and the apps
 # that fly the aircraft. "channel" stays for an actuator channel, PX4's 16 controls, and goes for
 # what the Recorder keeps: a history. "seam" went with the per-role contracts: a role and the one
@@ -13,11 +13,15 @@
 # catalog, one of the catalogs it loads in order, never a layer. "logger" stays for the stdlib framework
 # logger `nx.logger` and `ScopedLogger`, while the retired Rerun factory `build_logger` is flagged below.
 # "Open-loop rollout" (`rollout_open_loop`) was added beside `Sim` without retiring any existing term.
-# `nexus.sinks` discovery and `nexus_uav.sdk` were added beside `RecordingSink` without retiring any existing term.
+# `NexusPlugin` (`nexus.plugins`) replaced the five legacy discovery hooks (`nexus.catalog`,
+# `nexus.registry`, `nexus.sinks`, `s3_credentials`, and `nexus.<peer>.ref` pin files), while
+# `nexus_uav.sdk`, `LayerSpec`, and `PresetSpec` ("run preset") live beside `RecordingSink`.
 # Optional `warm_up(state)` on peers and required links was added to the start lifecycle without retiring any existing term.
 # Optional `--control-port` loopback HTTP control endpoint for `nexus run` was added beside `sim.ports` without retiring any existing term.
 # In-process peers (`clock = "on_request"`) were added beside out-of-process peers without retiring any existing term.
 # `Signal(..., record=False)` and companion `Signal(..., time_signal=...)` pairing were added without retiring any existing term.
+# Pure Plant USD retired USD-declared peers ("declared peer") and empty USD role schemas ("role schema"):
+# every peer enters explicitly via presets, `--peer`, or `Sim(peers=[...])`, and `Component.role` lives in Python.
 extends: existence
 message: "'%s' is a retired word: docs/design/concepts.md names the one to use."
 link: https://breuerpeter.github.io/nexus/design/concepts/
@@ -65,3 +69,10 @@ tokens:
   - 'needs_instance'
   - 'needs_model'
   - 'run_keywords'
+  - 'nexus\.registry'
+  - 'nexus\.sinks'
+  - 's3_credentials'
+  - 'nexus\.<peer>\.ref'
+  - 'nexus\.px4_sitl\.ref'
+  - 'declared peers?'
+  - 'role schemas?'

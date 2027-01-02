@@ -12,8 +12,8 @@ import pytest
 pytest.importorskip("newton")
 pytest.importorskip("pxr")
 
-import nexus_uav as nx
 from nexus_uav._src.core.interfaces import Component, Stage
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 from tests.usd.sensor_vehicle import HostController
 
@@ -39,6 +39,7 @@ class _WaitingSensor(_Lifecycle):
     the tick's sim time, and its artifact is its peer's log.
     """
 
+    role = "sensor"
     instances: ClassVar[list] = []
 
     @classmethod
@@ -91,9 +92,13 @@ def test_the_loop_and_sim_read_the_contracts_members_from_every_component_that_s
     """
     _WaitingSensor.instances.clear()
     _AttachedController.instances.clear()
-    registry = sv.components(NexusImuAPI=_WaitingSensor, NexusPx4API_1=_AttachedController)
-    loop = sv.build(sv.vehicle(tmp_path, sv.prim("Imu", "NexusImuAPI")), components=registry)
-    with nx.Sim._from_loop(loop) as sim:
+    registry = sv.components(NexusImuAPI=_WaitingSensor)
+    loop = sv.build(
+        sv.vehicle(tmp_path, sv.prim("Imu", "NexusImuAPI")),
+        components=registry,
+        controller=_AttachedController(),
+    )
+    with sim_from_loop(loop) as sim:
         sim.start(timeout=5.0)
         artifacts = sim.artifacts()
     (sensor,), (controller,) = _WaitingSensor.instances, _AttachedController.instances

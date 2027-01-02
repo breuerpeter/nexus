@@ -31,6 +31,7 @@ from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.vehicle.controllers.gimbal import GimbalController
 from nexus_uav._src.vehicle.controllers.gimbal_device import PORT
+from tests.conftest import sim_from_loop
 from tests.usd import sensor_vehicle as sv
 from tests.vehicle import quad
 
@@ -107,11 +108,13 @@ def _fly(tmp_path, commands, ticks: int = FLIGHT, *, device: str = "cpu", write=
     """
     path = quad.declare_gimbal(quad.author(tmp_path / "quad.usda", camera=True, diagonal=True))
     controller = _reachable()
-    registry = Registry({"NexusPx4API_1": _commanding(commands), "NexusGimbalControllerAPI": controller})
+    registry = Registry({"NexusGimbalControllerAPI": controller})
     try:
         with wp.ScopedDevice("cpu" if device == "cpu" else "cuda:0"):
-            loop = sv.build(path, components=registry, device=device, fall_from=(0.0, 0.0, 2.0))
-            with Sim._from_loop(loop) as sim:
+            loop = sv.build(
+                path, controller=_commanding(commands)(), components=registry, device=device, fall_from=(0.0, 0.0, 2.0)
+            )
+            with sim_from_loop(loop) as sim:
                 for tick in range(ticks):
                     if write is not None and tick == write[0]:
                         controller.made[0].write(*write[1])
@@ -214,7 +217,7 @@ def test_a_declaration_that_is_no_camera_behind_three_revolute_joints_fails_the_
 
     error = None
     try:
-        sv.steps(sv.build(path, components=Registry({"NexusPx4API_1": autopilot}), fall_from=(0.0, 0.0, 2.0)), 1)
+        sv.steps(sv.build(path, controller=autopilot(), fall_from=(0.0, 0.0, 2.0)), 1)
     except Exception as exc:
         error = exc
 
@@ -293,10 +296,11 @@ def _run(tmp_path, *, instance: int = 0, autopilot=None):
     straight under `autopilot`, a stand-in at full command by default.
     """
     path = quad.declare_gimbal(quad.author(tmp_path / f"quad_{instance}.usda", camera=True, diagonal=True))
-    registry = Registry({"NexusPx4API_1": autopilot or _commanding(FULL), "NexusGimbalControllerAPI": _at(instance)})
+    ctrl_cls = autopilot or _commanding(FULL)
+    registry = Registry({"NexusGimbalControllerAPI": _at(instance)})
     with wp.ScopedDevice("cpu"):
-        loop = sv.build(path, components=registry, device="cpu", fall_from=(0.0, 0.0, 2.0))
-        with Sim._from_loop(loop) as sim:
+        loop = sv.build(path, controller=ctrl_cls(), components=registry, device="cpu", fall_from=(0.0, 0.0, 2.0))
+        with sim_from_loop(loop) as sim:
             yield sim
 
 
@@ -437,7 +441,7 @@ def test_a_port_another_process_holds_fails_the_run_at_its_start_and_the_error_n
     assert (type(error), "UDP 13280" in str(error), autopilot.ticks) == (RunError, True, 0), error
 
 
-def _plan(path, registry: Registry, caplog) -> str:
+def _plan(path, controller_cls, caplog) -> str:
     """The stage plan the run of the vehicle at `path` logs at its start, or, for a run that fails to build, a plan
     of one host stage that holds the error.
     """
@@ -445,7 +449,7 @@ def _plan(path, registry: Registry, caplog) -> str:
     try:
         with (
             caplog.at_level(logging.INFO, logger="nexus"),
-            Sim(str(path), scene=sv.SCENE, device="cpu", max_steps=2, registry=registry) as sim,
+            Sim(str(path), scene=sv.SCENE, device="cpu", max_steps=2, components=[controller_cls()]) as sim,
         ):
             sim.run()
     except ValueError as exc:
@@ -458,11 +462,11 @@ def test_the_devices_end_is_one_host_stage_beside_the_first_controllers_and_the_
 ):
     """The device's end is one host stage beside the first controller's, and the tick gains no graph segment.
 
-    Given the fixture with a host-stage first controller declared before the gimbal's, with and without the
-    gimbal's controller, when each run starts, then the plan with it holds one host stage more, right after the
-    first controller's, and the same count of graph segments. The law, `gimbal_law`, runs inside a graph.
+    Given the fixture with a host-stage first controller, with and without the gimbal's controller, when each
+    run starts, then the plan with it holds one host stage more, next to the first controller's, and the
+    same count of graph segments. The law, `gimbal_law`, runs inside a graph.
     """
-    registry = Registry({"NexusPx4API_1": _commanding(FULL)})
+    ctrl_cls = _commanding(FULL)
     drawn = [quad.author(tmp_path / name, camera=True, diagonal=True) for name in ("with.usda", "without.usda")]
     with_law = quad.declare_gimbal(drawn[0])
     without = quad.declare_gimbal(drawn[1], controller=False)
@@ -472,10 +476,14 @@ def test_the_devices_end_is_one_host_stage_beside_the_first_controllers_and_the_
         parts = [part.rstrip(")") for part in plan.removeprefix("stage plan: ").split(") ")]
         return [part if part.startswith("host(") else part.split("(")[0] for part in parts]
 
-    plans = _plan(with_law, registry, caplog), _plan(without, registry, caplog)
+    plans = _plan(with_law, ctrl_cls, caplog), _plan(without, ctrl_cls, caplog)
 
     with_device, plain = segments(plans[0]), segments(plans[1])
     added = [i for i, segment in enumerate(with_device) if segment.startswith("host(") and segment not in plain]
-    beside = [with_device[i - 1].startswith("host(") for i in added]
+    beside = [
+        (i > 0 and with_device[i - 1].startswith("host("))
+        or (i + 1 < len(with_device) and with_device[i + 1].startswith("host("))
+        for i in added
+    ]
     rest = [segment for i, segment in enumerate(with_device) if i not in added]
     assert ("gimbal_law" in plans[0], len(added), beside, rest) == (True, 1, [True], plain), plans[0]

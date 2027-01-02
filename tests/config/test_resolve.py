@@ -432,7 +432,7 @@ def test_a_base_may_itself_be_a_composed_entry(tmp_path):
 
 BUNDLED_ASTRO_BASE = (
     "https://d2msnygk1eldx3.cloudfront.net/public/assets/usd/vehicles/"
-    "astro_max_base-bee2591ccbf52c8395802b1cbbe7f8d97db2865f8ac6a9a7e0f75cffaa3b0540.usdz"
+    "astro_max_base-5b02095101c68559147d72ce1d5301c0d480bdf1fbc00193d6bd6003092fe5e8.usdz"
 )
 
 PROJECT_OVER_BUNDLED = """\
@@ -547,3 +547,716 @@ def test_receipt_skips_uninstalled_stack_distributions(monkeypatch):
     rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
 
     assert list(rl.tested_config.packages) == ["newton", "nexus-uav", "warp-lang"]
+
+
+def test_local_path_layers_and_sibling_usd_references_work_in_place_with_runtime_sha(tmp_path, monkeypatch):
+    """Plain-text local ``path:`` layers resolve in place so relative sibling USD references stay valid,
+    and their runtime sha256 values land in ``TestedConfig``.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    proj = tmp_path / "proj"
+    (proj / "layers").mkdir(parents=True)
+    # A sibling USD file referenced by relative path from the plain-text overlay.
+    (proj / "layers" / "cal_values.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalData"\n)\ndef Scope "CalData"\n{\n    custom float gain = 1.75\n}\n'
+    )
+    (proj / "layers" / "cal_overlay.usda").write_text(
+        '#usda 1.0\n\nover "veh"\n{\n    def Scope "Cal" (\n        prepend references = @./cal_values.usda@\n    ) {}\n}\n'
+    )
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  local_veh:\n"
+        "    usd: { path: veh.usda }\n"
+        "    px4_airframe: quad_local\n"
+        "layers:\n"
+        "  calibration:\n"
+        "    path: layers/cal_overlay.usda\n"
+        "scenes:\n"
+        "  local_scene:\n"
+        "    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    launch = LaunchConfig(vehicle="local_veh", scene="local_scene", layers=["calibration"])
+    rl = resolve(launch, fetch=True, cache_dir=tmp_path / "cache")
+
+    stage = Usd.Stage.Open(rl.vehicle_usd_path)
+    assert stage.GetAttributeAtPath("/veh/Cal.gain").Get() == pytest.approx(1.75)
+    expected_cal_sha = hashlib.sha256((proj / "layers" / "cal_overlay.usda").read_bytes()).hexdigest()
+    assert [layer.sha256 for layer in rl.tested_config.layers] == [expected_cal_sha]
+    assert rl.tested_config.vehicle_metadata == {"px4_airframe": "quad_local"}
+
+
+def test_repeatable_layers_and_payload_reference_mounts_compose_orthogonally_with_scene(tmp_path, monkeypatch):
+    """Repeatable ``--layer`` / ``Sim(layers=...)`` stacks strongest-first; mounted payloads attach to
+    distinct vehicles' mount prims without affecting the scene, while sublayers apply to both.
+    """
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    proj = tmp_path / "proj"
+    (proj / "layers").mkdir(parents=True)
+    (proj / "veh_a.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "alpha"\n)\ndef Xform "alpha"\n{\n    def Xform "body"\n    {\n'
+        '        custom int probe = 0\n        def Xform "PayloadMount" {}\n    }\n}\n'
+    )
+    (proj / "veh_b.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "beta"\n)\ndef Xform "beta"\n{\n    def Scope "Geom"\n    {\n'
+        '        def Xform "PayloadMount" {}\n    }\n}\n'
+    )
+    (proj / "layers" / "pod.usda").write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Pod"\n)\ndef Xform "Pod"\n{\n    custom int pod_ver = 1\n}\n'
+    )
+    (proj / "layers" / "sub_strong.usda").write_text(
+        '#usda 1.0\n\nover "alpha"\n{\n    over "body"\n    {\n        custom int probe = 10\n    }\n}\n\n'
+        'over "World"\n{\n    custom int scene_tag = 42\n}\n'
+    )
+    (proj / "layers" / "sub_weak.usda").write_text(
+        '#usda 1.0\n\nover "alpha"\n{\n    over "body"\n    {\n        custom int probe = 5\n    }\n}\n'
+    )
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  alpha:\n"
+        "    usd: { path: veh_a.usda }\n"
+        "  beta:\n"
+        "    usd: { path: veh_b.usda }\n"
+        "layers:\n"
+        "  pod:\n"
+        "    path: layers/pod.usda\n"
+        "    mount: PayloadMount\n"
+        "  strong:\n"
+        "    path: layers/sub_strong.usda\n"
+        "  weak:\n"
+        "    path: layers/sub_weak.usda\n"
+        "scenes:\n"
+        "  flat:\n"
+        "    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # First listed launch layer is strongest (`strong` beats `weak`); `pod` mounts onto vehicle only.
+    rl_a = resolve(
+        LaunchConfig(vehicle="alpha", scene="flat", layers=["strong", "weak", "pod"]),
+        fetch=True,
+        cache_dir=tmp_path / "cache",
+    )
+    stage_a = Usd.Stage.Open(rl_a.vehicle_usd_path)
+    scene_a = Usd.Stage.Open(rl_a.scene_usd_path)
+    assert stage_a.GetAttributeAtPath("/alpha/body.probe").Get() == 10
+    assert stage_a.GetAttributeAtPath("/alpha/body/PayloadMount/Pod.pod_ver").Get() == 1
+    assert scene_a.GetAttributeAtPath("/World.scene_tag").Get() == 42
+
+    # Same `pod` layer mounts cleanly onto `beta` despite its distinct root prim hierarchy.
+    rl_b = resolve(
+        LaunchConfig(vehicle="beta", scene="flat", layers=["pod"]),
+        fetch=True,
+        cache_dir=tmp_path / "cache",
+    )
+    stage_b = Usd.Stage.Open(rl_b.vehicle_usd_path)
+    assert stage_b.GetAttributeAtPath("/beta/Geom/PayloadMount/Pod.pod_ver").Get() == 1
+
+    # LaunchConfig rejects passing both singular `layer` and plural `layers`.
+    with pytest.raises(ValueError, match="not both"):
+        LaunchConfig(vehicle="alpha", scene="flat", layer="strong", layers=["weak"])
+
+
+def test_preset_resolution_and_cli_sim_override_precedence(tmp_path, monkeypatch):
+    """Named ``presets:`` merge runtime, output, peers, and layers with strict ``preset < command-line or Sim`` precedence."""
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "preset_layer.usda").write_text(_probe_layer(3))
+    (proj / "cli_layer.usda").write_text(_probe_layer(9))
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n"
+        "  v:\n"
+        "    usd: { path: veh.usda }\n"
+        "layers:\n"
+        "  preset_l:\n"
+        "    path: preset_layer.usda\n"
+        "  cli_l:\n"
+        "    path: cli_layer.usda\n"
+        "scenes:\n"
+        "  s:\n"
+        "    usd: { path: scene.usda }\n"
+        "presets:\n"
+        "  bench:\n"
+        "    description: Bench test\n"
+        "    layers: [preset_l]\n"
+        "    peers:\n"
+        "      px4_sitl: { ref: example/px4@1111111 }\n"
+        "    runtime:\n"
+        "      device: cpu\n"
+        "      rtf: 1.0\n"
+        "      max_steps: 250\n"
+        "      seed: 7\n"
+        "    output:\n"
+        "      view: true\n"
+    )
+    monkeypatch.chdir(proj)
+
+    # Preset alone applies all bundled settings.
+    rl_preset = resolve(LaunchConfig(vehicle="v", scene="s", preset="bench"), fetch=False)
+    assert rl_preset.tested_config.preset == "bench"
+    assert rl_preset.tested_config.runtime.device == "cpu"
+    assert rl_preset.tested_config.runtime.rtf == 1.0
+    assert rl_preset.tested_config.runtime.max_steps == 250
+    assert rl_preset.tested_config.runtime.seed == 7
+    assert rl_preset.effective_output.view is True
+    assert rl_preset.effective_peers == {}
+    assert rl_preset.preset_peer_pins == {"px4_sitl": "example/px4@1111111"}
+    assert [layer.filename for layer in rl_preset.tested_config.layers] == ["preset_layer.usda"]
+
+    # Command-line flags parsed through sim_argparser + Sim.from_args override only explicitly passed fields.
+    parser = sim_argparser()
+    args = parser.parse_args(
+        [
+            "--vehicle",
+            "v",
+            "--scene",
+            "s",
+            "--preset",
+            "bench",
+            "--rtf",
+            "0.0",
+            "--log",
+            "--layer",
+            "cli_l",
+            "--peer",
+            "px4_sitl=example/px4@2222222",
+        ]
+    )
+    sim = Sim.from_args(args)
+    rl_cli = resolve(sim._launch, fetch=False)
+    assert rl_cli.tested_config.runtime.rtf == 0.0  # overridden by command-line flag
+    assert rl_cli.tested_config.runtime.max_steps == 250  # inherited from preset
+    assert rl_cli.tested_config.runtime.seed == 7  # inherited from preset
+    assert rl_cli.effective_output.log is True and rl_cli.effective_output.view is False  # --log overrides preset view
+    assert rl_cli.effective_peers == {"px4_sitl": "example/px4@2222222"}
+    assert [layer.filename for layer in rl_cli.tested_config.layers] == ["cli_layer.usda", "preset_layer.usda"]
+
+    # Sim(...) kwargs also preserve preset defaults when omitted and override when explicit.
+    sim_py = Sim("v", scene="s", preset="bench", max_steps=10, layers=["cli_l"])
+    rl_py = resolve(sim_py._launch, fetch=False)
+    assert rl_py.tested_config.runtime.max_steps == 10
+    assert rl_py.tested_config.runtime.rtf == 1.0
+    assert rl_py.effective_output.view is True
+
+    # Unknown preset fails cleanly listing known presets.
+    with pytest.raises(Exception, match=r"unknown preset 'nope'.*bench"):
+        resolve(LaunchConfig(vehicle="v", scene="s", preset="nope"), fetch=False)
+
+
+def test_cli_preset_only_invocation_applies_preset_defaults_without_extra_flags(tmp_path, monkeypatch):
+    """``nexus run --vehicle quad --scene empty --preset px4_interactive`` applies preset ``rtf`` and ``view``."""
+    import importlib
+
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    cli = importlib.import_module("nexus_uav._src.cli.main")
+    monkeypatch.chdir(tmp_path)
+
+    parser, _ = cli._build_parser()
+    cli_args = parser.parse_args(["run", "--vehicle", "quad", "--scene", "empty", "--preset", "px4_interactive"])
+    assert cli_args._explicit_args == set()
+    cli_rl = resolve(Sim.from_args(cli_args)._launch, fetch=False)
+    assert cli_rl.tested_config.runtime.rtf == 1.0
+    assert cli_rl.effective_output.view is True
+
+    sim_args = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "px4_interactive"])
+    assert sim_args._explicit_args == set()
+    sim_rl = resolve(Sim.from_args(sim_args)._launch, fetch=False)
+    assert sim_rl.tested_config.runtime.rtf == 1.0
+    assert sim_rl.effective_output.view is True
+
+
+def test_sim_from_args_layer_override_replaces_parsed_layer_without_conflict():
+    """``Sim.from_args(args, layer=...)`` and ``Sim.from_args(args, layers=...)`` cleanly replace parsed layers."""
+    import argparse
+
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    parsed = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--layer", "first.usda"])
+    sim_single = Sim.from_args(parsed, layer="second.usda")
+    assert sim_single._launch.effective_layers() == ["second.usda"]
+
+    ns = argparse.Namespace(vehicle="quad", scene="empty", layer="first.usda")
+    sim_multi = Sim.from_args(ns, layers=["a.usda", "b.usda"])
+    assert sim_multi._launch.effective_layers() == ["a.usda", "b.usda"]
+
+
+def test_preset_exchange_timeout_null_merges_via_runtime_validation(tmp_path, monkeypatch):
+    """A preset with ``exchange_timeout: null`` merges to ``None`` through full ``Runtime`` validation."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n  debugger:\n    runtime:\n      exchange_timeout: null\n      rtf: 1.0\n"
+    )
+    monkeypatch.chdir(proj)
+    rl = resolve(LaunchConfig(vehicle="quad", scene="empty", preset="debugger"), fetch=False)
+    assert rl.tested_config.runtime.exchange_timeout is None
+    assert rl.tested_config.runtime.rtf == 1.0
+
+
+def test_editing_sibling_usd_dependency_changes_recorded_receipt_digest(tmp_path, monkeypatch):
+    """Editing a sibling ``.usda`` referenced by a local ``path:`` layer changes ``TestedConfig`` dependency hashes."""
+    pytest.importorskip("pxr")
+
+    proj = tmp_path / "proj"
+    (proj / "layers").mkdir(parents=True)
+    sibling = proj / "layers" / "cal_values.usda"
+    sibling.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalData"\n)\ndef Scope "CalData"\n{\n    custom float gain = 1.0\n}\n'
+    )
+    (proj / "layers" / "cal_overlay.usda").write_text(
+        '#usda 1.0\n\nover "veh"\n{\n    def Scope "Cal" (\n        prepend references = @./cal_values.usda@\n    ) {}\n}\n'
+    )
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "nexus.catalog.yaml").write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  cal:\n    path: layers/cal_overlay.usda\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    first = resolve(LaunchConfig(vehicle="v", scene="s", layers=["cal"]), fetch=True, cache_dir=tmp_path / "cache")
+    first_dep = first.tested_config.layers[0].dependencies["cal_values.usda"]
+    assert first_dep == hashlib.sha256(sibling.read_bytes()).hexdigest()
+
+    # Sibling-only edit (cal_overlay.usda bytes stay the same): receipt dependency hash changes.
+    sibling.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "CalData"\n)\ndef Scope "CalData"\n{\n    custom float gain = 2.5\n}\n'
+    )
+    second = resolve(LaunchConfig(vehicle="v", scene="s", layers=["cal"]), fetch=True, cache_dir=tmp_path / "cache")
+    second_dep = second.tested_config.layers[0].dependencies["cal_values.usda"]
+    assert second_dep == hashlib.sha256(sibling.read_bytes()).hexdigest()
+    assert second_dep != first_dep
+    assert second.tested_config.to_json() != first.tested_config.to_json()
+
+
+def test_catalog_source_rejects_legacy_package_kind():
+    """``CatalogSource`` rejects legacy ``kind: 'package'`` without compatibility coercion."""
+    from pydantic import ValidationError
+
+    from nexus_uav._src.config.catalog import CatalogSource
+
+    with pytest.raises(ValidationError):
+        CatalogSource.model_validate({"kind": "package", "name": "acme"})
+
+    reg = _reg({"url": "https://x/astro.usdz", "sha256": "deadbeef"})
+    rl = resolve(LaunchConfig().set_vehicle("black").set_scene("empty"), reg, fetch=False)
+    raw = json.loads(rl.tested_config.to_json())
+    raw["catalogs"] = [{"kind": "package", "name": "legacy-drones", "path": "/tmp/nexus.catalog.yaml"}]
+    with pytest.raises(ValidationError):
+        TestedConfig.model_validate_json(json.dumps(raw))
+
+
+def test_sim_from_args_preserves_set_defaults_and_post_parse_mutations_over_preset(tmp_path, monkeypatch):
+    """``parser.set_defaults(...)`` and post-parse ``args`` mutations override preset values in ``Sim.from_args``."""
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "nexus.catalog.yaml").write_text(
+        "presets:\n"
+        "  interactive:\n"
+        "    runtime: { rtf: 1.0, max_steps: 200, clean: true, exchange_timeout: 5.0 }\n"
+        "    output: { view: true }\n"
+    )
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
+
+    # 1. parser.set_defaults overrides preset values, even when matching the stock default (rtf=0.0, clean=False).
+    parser = sim_argparser()
+    parser.set_defaults(rtf=0.0, clean=False)
+    args = parser.parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "interactive"])
+    sim_defaults = Sim.from_args(args)
+    rl_defaults = resolve(sim_defaults._launch, fetch=False)
+    assert rl_defaults.tested_config.runtime.rtf == 0.0
+    assert rl_defaults.tested_config.runtime.clean is False
+    # Untouched preset fields still apply.
+    assert rl_defaults.tested_config.runtime.max_steps == 200
+    assert rl_defaults.effective_output.view is True
+
+    # 2. Post-parse namespace mutations override preset values while untouched preset fields still apply.
+    args_mut = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "interactive"])
+    args_mut.max_steps = 500
+    args_mut.rtf = 2.5
+    args_mut.exchange_timeout = None
+    sim_mut = Sim.from_args(args_mut)
+    rl_mut = resolve(sim_mut._launch, fetch=False)
+    assert rl_mut.tested_config.runtime.max_steps == 500
+    assert rl_mut.tested_config.runtime.rtf == 2.5
+    assert rl_mut.tested_config.runtime.exchange_timeout is None
+    assert rl_mut.tested_config.runtime.clean is True
+    assert rl_mut.effective_output.view is True
+
+    # 3. Post-parse assignments equal to stock defaults (clean=False, view=False, rtf=0.0) still override presets.
+    args_eq = sim_argparser().parse_args(["--vehicle", "quad", "--scene", "empty", "--preset", "interactive"])
+    args_eq.clean = False
+    args_eq.view = False
+    args_eq.rtf = 0.0
+    sim_eq = Sim.from_args(args_eq)
+    rl_eq = resolve(sim_eq._launch, fetch=False)
+    assert rl_eq.tested_config.runtime.clean is False
+    assert rl_eq.effective_output.view is False
+    assert rl_eq.tested_config.runtime.rtf == 0.0
+    assert rl_eq.tested_config.runtime.max_steps == 200
+
+
+def test_materialize_detects_newly_created_local_usd_dependency_when_initial_map_was_empty(tmp_path):
+    """Creating an earlier-missing local USD dependency after ``load_catalog`` fails ``_materialize_asset``."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.config.catalog import load_catalog
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    overlay = proj / "overlay.usda"
+    overlay.write_text(
+        '#usda 1.0\n\nover "veh"\n{\n    def Scope "Cal" (prepend references = @./calibration.usda@) {}\n}\n'
+    )
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  cal:\n    path: overlay.usda\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+
+    loaded = load_catalog(cat_path)
+    assert loaded.layers["cal"].usd.dependencies == {}
+
+    # Create the missing referenced file on disk before materializing the loaded catalog.
+    (proj / "calibration.usda").write_text('#usda 1.0\n(\n    defaultPrim = "Cal"\n)\ndef Scope "Cal" {}\n')
+    with pytest.raises(ValueError, match="asset dependency hash mismatch"):
+        resolve(
+            LaunchConfig(vehicle="v", scene="s", layers=["cal"]), catalog=loaded, fetch=True, cache_dir=tmp_path / "c"
+        )
+
+
+def test_resolve_deduplicates_identical_ordinary_sublayers_keeping_strongest_occurrence(tmp_path):
+    """Repeating an ordinary sublayer across launch, preset, and vehicle keeps the strongest occurrence cleanly."""
+    pytest.importorskip("pxr")
+    from pxr import Sdf, Usd
+
+    from nexus_uav._src.config.catalog import load_catalog
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    (proj / "cal.usda").write_text(_probe_layer(10))
+    (proj / "strong_veh.usda").write_text(_probe_layer(2))
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "layers:\n"
+        "  cal:\n    path: cal.usda\n"
+        "  strong_veh:\n    path: strong_veh.usda\n"
+        "vehicles:\n"
+        "  base_v:\n    usd: { path: veh.usda }\n"
+        "  v:\n    base: base_v\n    layers: [strong_veh, cal]\n"
+        "scenes:\n"
+        "  s:\n    usd: { path: scene.usda }\n"
+        "presets:\n"
+        "  with_cal:\n    layers: [cal]\n"
+    )
+
+    loaded = load_catalog(cat_path)
+    resolved = resolve(
+        LaunchConfig(vehicle="v", scene="s", preset="with_cal", layers=["cal"]),
+        catalog=loaded,
+        fetch=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert resolved.vehicle_usd_path is not None
+    root_layer = Sdf.Layer.FindOrOpen(resolved.vehicle_usd_path)
+    sublayers = list(root_layer.subLayerPaths)
+    assert len(sublayers) == len(set(sublayers))
+    # Launch/preset occurrence of 'cal' stays strongest over 'strong_veh', so probe resolves to 10.
+    stage = Usd.Stage.Open(resolved.vehicle_usd_path)
+    assert stage.GetAttributeAtPath("/veh/body.probe").Get() == 10
+
+
+def test_explicit_path_layer_is_never_hijacked_by_catalog_layer_of_same_name(tmp_path, monkeypatch):
+    """Explicit ``Path`` layers and path-like strings resolve local files even when a named layer shares the basename."""
+    from pathlib import Path
+
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cat_layer = proj / "catalog_layer.usda"
+    cat_layer.write_text(_probe_layer(1))
+    local_layer = proj / "local_name"
+    local_layer.write_text(_probe_layer(2))
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n  local_name:\n    usd: { path: catalog_layer.usda }\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    local_sha = hashlib.sha256(local_layer.read_bytes()).hexdigest()
+    cat_sha = hashlib.sha256(cat_layer.read_bytes()).hexdigest()
+    assert local_sha != cat_sha
+
+    sim_plural_path = Sim("v", scene="s", layers=[Path("local_name")], catalog=str(cat_path))
+    rl_plural = resolve(sim_plural_path._launch, fetch=False)
+    assert rl_plural.tested_config.layers[0].sha256 == local_sha
+
+    sim_singular_path = Sim("v", scene="s", layer=Path("local_name"), catalog=str(cat_path))
+    rl_singular = resolve(sim_singular_path._launch, fetch=False)
+    assert rl_singular.tested_config.layers[0].sha256 == local_sha
+
+    rl_dot_slash = resolve(
+        LaunchConfig(vehicle="v", scene="s", layer="./local_name", catalog=str(cat_path)), fetch=False
+    )
+    assert rl_dot_slash.tested_config.layers[0].sha256 == local_sha
+
+    sim_catalog_name = Sim("v", scene="s", layer="local_name", catalog=str(cat_path))
+    rl_catalog = resolve(sim_catalog_name._launch, fetch=False)
+    assert rl_catalog.tested_config.layers[0].sha256 == cat_sha
+
+
+def test_repeatable_cli_layer_flags_compose_in_order_and_record_all_hashes(tmp_path, monkeypatch):
+    """Repeatable ``--layer`` flags compose strongest-first through ``Sim.from_args`` and record every sha256."""
+    pytest.importorskip("pxr")
+    from pxr import Usd
+
+    from nexus_uav._src.api.args import sim_argparser
+    from nexus_uav._src.api.sim import Sim
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "veh.usda").write_text(_BASE_USD)
+    (proj / "scene.usda").write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    first = proj / "first.usda"
+    first.write_text(
+        '#usda 1.0\nover "veh"\n{\n    over "body"\n    {\n        custom int shared = 10\n        custom int only_first = 1\n    }\n}\n'
+    )
+    second = proj / "second.usda"
+    second.write_text(
+        '#usda 1.0\nover "veh"\n{\n    over "body"\n    {\n        custom int shared = 20\n        custom int only_second = 2\n    }\n}\n'
+    )
+    cat_path = proj / "nexus.catalog.yaml"
+    cat_path.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "layers:\n"
+        "  first:\n    usd: { path: first.usda }\n"
+        "  second:\n    usd: { path: second.usda }\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+    )
+    monkeypatch.chdir(proj)
+
+    args = sim_argparser().parse_args(["--vehicle", "v", "--scene", "s", "--layer", "first", "--layer", "second"])
+    assert args.layer == ["first", "second"]
+    sim = Sim.from_args(args)
+    rl = resolve(sim._launch, cache_dir=tmp_path / "cache")
+    assert [layer.sha256 for layer in rl.tested_config.layers] == [
+        hashlib.sha256(first.read_bytes()).hexdigest(),
+        hashlib.sha256(second.read_bytes()).hexdigest(),
+    ]
+    assert rl.vehicle_usd_path is not None
+    stage = Usd.Stage.Open(rl.vehicle_usd_path, Usd.Stage.LoadAll)
+    assert stage.GetAttributeAtPath("/veh/body.shared").Get() == 10
+    assert stage.GetAttributeAtPath("/veh/body.only_first").Get() == 1
+    assert stage.GetAttributeAtPath("/veh/body.only_second").Get() == 2
+
+
+def test_scalar_layers_rejected_with_type_error_and_from_args_accepts_pathlike_layer(tmp_path, monkeypatch):
+    """Scalar ``layers=`` raises ``TypeError`` across ``Sim``, ``rollout_open_loop``, and ``px4.replay``, while ``Sim.from_args`` accepts ``Path``."""
+    import argparse
+    from pathlib import Path
+
+    import numpy as np
+
+    import nexus_uav as nx
+    from nexus_uav import px4 as px4_api
+    from nexus_uav._src.api.sim import Sim
+
+    for bad_layers in ("calibration", Path("calibration.usda"), b"calibration"):
+        with pytest.raises(TypeError, match="layers"):
+            Sim("quad", scene="empty", layers=bad_layers)  # type: ignore[arg-type]
+
+        init = nx.RolloutState(
+            position=np.zeros((1, 3), dtype=np.float32),
+            orientation=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            linear_velocity=np.zeros((1, 3), dtype=np.float32),
+            angular_velocity=np.zeros((1, 3), dtype=np.float32),
+        )
+        with pytest.raises(TypeError, match="layers"):
+            nx.rollout_open_loop("quad", init, np.zeros((2, 4), dtype=np.float32), layers=bad_layers)  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError, match="layers"):
+            px4_api.replay(tmp_path / "missing.ulg", "quad", scene="empty", layers=bad_layers)
+
+    monkeypatch.chdir(tmp_path)
+    cal = tmp_path / "calibration.usda"
+    cal.write_text("#usda 1.0\n")
+    ns = argparse.Namespace(vehicle="quad", scene="empty", layer=Path("calibration.usda"))
+    sim = Sim.from_args(ns)
+    assert sim._launch.layer == str(cal.resolve())
+    assert sim._launch.layers == []
+
+
+def test_resolve_fetch_false_returns_none_paths_when_any_requested_layer_is_remote(tmp_path):
+    """Offline ``resolve(..., fetch=False)`` returns ``None`` instead of an uncomposed base when a requested layer is remote."""
+    pytest.importorskip("pxr")
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    veh = proj / "veh.usda"
+    veh.write_text('#usda 1.0\n(\n    defaultPrim = "veh"\n)\ndef Xform "veh"\n{\n    def Xform "Mount" {}\n}\n')
+    scn = proj / "scene.usda"
+    scn.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n')
+    cal = proj / "cal.usda"
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom int cal = 1\n}\n')
+
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n"
+        "  v:\n"
+        "    usd: { path: veh.usda }\n"
+        "scenes:\n"
+        "  s:\n"
+        "    usd: { path: scene.usda }\n"
+        "layers:\n"
+        "  cal:\n"
+        "    path: cal.usda\n"
+        "  hosted_payload:\n"
+        "    url: https://example.invalid/pod.usdz\n"
+        f"    sha256: {'a' * 64}\n"
+        "    mount: /veh/Mount\n"
+        "  hosted_sublayer:\n"
+        "    url: https://example.invalid/override.usda\n"
+        f"    sha256: {'b' * 64}\n"
+    )
+
+    # Local overlay + remote mounted payload: vehicle path is None offline, scene composes the local sublayer.
+    rl_payload = resolve(
+        LaunchConfig(vehicle="v", scene="s", catalog=str(cat), layers=["cal", "hosted_payload"]),
+        fetch=False,
+        cache_dir=tmp_path / "cache1",
+    )
+    assert len(rl_payload.tested_config.layers) == 2
+    assert rl_payload.vehicle_usd_path is None
+    assert rl_payload.scene_usd_path is not None
+
+    # Local overlay + remote ordinary sublayer: both vehicle and scene paths stay None offline.
+    rl_sub = resolve(
+        LaunchConfig(vehicle="v", scene="s", catalog=str(cat), layers=["cal", "hosted_sublayer"]),
+        fetch=False,
+        cache_dir=tmp_path / "cache2",
+    )
+    assert len(rl_sub.tested_config.layers) == 2
+    assert rl_sub.vehicle_usd_path is None
+    assert rl_sub.scene_usd_path is None
+
+    # Local-only overlay still composes both paths offline.
+    rl_local = resolve(
+        LaunchConfig(vehicle="v", scene="s", catalog=str(cat), layers=["cal"]),
+        fetch=False,
+        cache_dir=tmp_path / "cache3",
+    )
+    assert rl_local.vehicle_usd_path is not None
+    assert rl_local.scene_usd_path is not None
+
+
+def test_resolve_fetch_false_verifies_local_base_vehicle_and_scene_integrity(tmp_path):
+    """Offline ``resolve(..., fetch=False)`` still checks local base vehicle, referenced dependency, and scene hashes."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.config import load_catalog
+    from nexus_uav._src.core.errors import AssetValueError
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    part = proj / "part.usda"
+    part_orig = '#usda 1.0\n(\n    defaultPrim = "Part"\n)\ndef Xform "Part"\n{\n    custom int v = 1\n}\n'
+    part.write_text(part_orig)
+    veh = proj / "veh.usda"
+    veh.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "veh"\n)\n'
+        'def Xform "veh"\n{\n'
+        '    def Xform "Part" (\n        prepend references = @./part.usda@\n    ) {}\n'
+        "}\n"
+    )
+    scn = proj / "scene.usda"
+    scn_orig = '#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n'
+    scn.write_text(scn_orig)
+    cal = proj / "cal.usda"
+    cal.write_text('#usda 1.0\nover "veh"\n{\n    custom int cal = 1\n}\n')
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text(
+        "vehicles:\n  v:\n    usd: { path: veh.usda }\n"
+        "scenes:\n  s:\n    usd: { path: scene.usda }\n"
+        "layers:\n  cal:\n    path: cal.usda\n"
+    )
+
+    loaded = load_catalog(cat)
+    launch = LaunchConfig(vehicle="v", scene="s", layers=["cal"])
+
+    # Editing a referenced dependency of the local base vehicle fails integrity checks even with fetch=False.
+    part.write_text(part_orig.replace("v = 1", "v = 2"))
+    with pytest.raises(AssetValueError, match="dependency"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache1")
+    part.write_text(part_orig)
+
+    # Editing the local base scene file fails integrity checks even with fetch=False.
+    scn.write_text(scn_orig.replace("World", "Tampered"))
+    with pytest.raises(AssetValueError, match="hash mismatch"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache2")
+
+
+def test_resolve_fetch_false_verifies_local_layers_when_bases_are_remote(tmp_path):
+    """Offline ``resolve(..., fetch=False)`` checks selected local layers and their references even with remote bases."""
+    pytest.importorskip("pxr")
+    from nexus_uav._src.config import load_catalog
+    from nexus_uav._src.core.errors import AssetValueError
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    coeff = proj / "coeff.usda"
+    coeff_orig = '#usda 1.0\n(\n    defaultPrim = "Coeff"\n)\ndef Xform "Coeff"\n{\n    custom int k = 1\n}\n'
+    coeff.write_text(coeff_orig)
+    cal = proj / "cal.usda"
+    cal_orig = (
+        '#usda 1.0\nover "quad"\n{\n    def Xform "Cal" (\n        prepend references = @./coeff.usda@\n    ) {}\n}\n'
+    )
+    cal.write_text(cal_orig)
+    cat = proj / "nexus.catalog.yaml"
+    cat.write_text("layers:\n  cal:\n    path: cal.usda\n")
+
+    loaded = load_catalog(cat)
+    launch = LaunchConfig(vehicle="quad", scene="empty", layers=["cal"])
+
+    # Unmodified local layer resolves offline with remote bundled bases unmaterialized.
+    rl_ok = resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache_ok")
+    assert rl_ok.vehicle_usd_path is None and rl_ok.scene_usd_path is None
+
+    # Editing a file referenced by the local layer fails even though both bundled bases are None offline.
+    coeff.write_text(coeff_orig.replace("k = 1", "k = 2"))
+    with pytest.raises(AssetValueError, match="dependency"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache_dep")
+    coeff.write_text(coeff_orig)
+
+    # Editing the local layer file itself also fails integrity checks offline.
+    cal.write_text(cal_orig + "// tampered\n")
+    with pytest.raises(AssetValueError, match="hash mismatch"):
+        resolve(launch, catalog=loaded, fetch=False, cache_dir=tmp_path / "cache_cal")

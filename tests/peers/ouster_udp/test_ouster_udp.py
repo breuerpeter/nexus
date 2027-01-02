@@ -883,9 +883,9 @@ def test_validation_tcp_disabled_and_fake_scan_check(tmp_path: Path, monkeypatch
         OusterUdpPeer(prod_sn="not-a-number")
     with pytest.raises(ValueError, match="udp_dest"):
         OusterUdpPeer(udp_dest="bad host name")
-    with pytest.raises(ValueError, match="nexus:inputs:lidar"):
+    with pytest.raises(ValueError, match="no bound lidar input"):
         OusterUdpPeer(inputs={})
-    with pytest.raises(ValueError, match="at most one wired imu"):
+    with pytest.raises(ValueError, match="at most one bound imu"):
         OusterUdpPeer(inputs={"lidar": ("lidar",), "imu": ("imu0", "imu1")})
 
 
@@ -910,6 +910,8 @@ def test_e2e_warp_lidar_ouster_udp_app_container_and_fault_injection(tmp_path: P
         elevs = ", ".join(f"{v:.2f}" for v in np.linspace(-15.0, 15.0, 16))
         lidar_attrs = (
             "float nexus:rate = 25.0\n"
+            'string nexus:prodLine = "OS-1-16"\n'
+            'string nexus:prodSn = "992200000123"\n'
             'token omni:sensor:Core:scanType = "ROTARY"\n'
             'token omni:sensor:Core:rotationDirection = "CW"\n'
             "uint omni:sensor:Core:numberOfChannels = 16\n"
@@ -919,44 +921,27 @@ def test_e2e_warp_lidar_ouster_udp_app_container_and_fault_injection(tmp_path: P
         )
         imu_prim = sv.prim("Imu", "NexusImuAPI", "float nexus:rate = 50.0")
         lidar_prim = sv.prim("Lidar", "NexusLidarAPI", lidar_attrs, kind="OmniLidar", translate=(0.0, 0.0, 0.2))
-        ouster_scope = sv.prim(
-            "OusterUdp",
-            "NexusOusterUdpAPI",
-            (
-                'string nexus:udpDest = "127.0.0.1"\n'
-                f"int nexus:lidarPort = {lidar_port}\n"
-                f"int nexus:imuPort = {imu_port}\n"
-                f"int nexus:httpPort = {http_port}\n"
-                f"int nexus:tcpPort = {tcp_port}\n"
-                'string nexus:prodLine = "OS-1-16"\n'
-                'string nexus:prodSn = "992200000123"\n'
-                "rel nexus:inputs:lidar = </vehicle/body/Lidar>\n"
-                "rel nexus:inputs:imu = </vehicle/body/Imu>"
-            ),
-            kind="Scope",
-        )
-        app_scope = sv.prim(
-            "AppContainer",
-            "NexusAppContainerAPI",
-            'string nexus:image = "ghcr.io/example/slam:v1"',
-            kind="Scope",
-        )
-        vehicle = sv.vehicle(
-            tmp_path,
-            imu_prim + lidar_prim,
-            root=ouster_scope + app_scope,
-            px4=False,
-        )
-        reg = sv.components(
-            NexusLidarAPI=WarpLidarSensor,
-            NexusAppContainerAPI=AppContainerFake,
-        )
+        vehicle = sv.vehicle(tmp_path, imu_prim + lidar_prim)
+        reg = sv.components(NexusLidarAPI=WarpLidarSensor)
         with Sim(
             vehicle,
             scene=sv.SCENE,
             device="cpu",
             log=False,
             registry=reg,
+            components=[sv.Controller()],
+            peers=[
+                OusterUdpPeer(
+                    lidar="/vehicle/body/Lidar",
+                    imu="/vehicle/body/Imu",
+                    udp_dest="127.0.0.1",
+                    lidar_port=lidar_port,
+                    imu_port=imu_port,
+                    http_port=http_port,
+                    tcp_port=tcp_port,
+                ),
+                AppContainerFake(image="ghcr.io/example/slam:v1"),
+            ],
             run_dir=tmp_path / "run",
             max_steps=60,
         ) as sim:
@@ -976,6 +961,7 @@ def test_e2e_warp_lidar_ouster_udp_app_container_and_fault_injection(tmp_path: P
             assert meta["lidar_data_format"]["columns_per_frame"] == 64
             assert meta["config_params"]["lidar_mode"] == "UNKNOWN"
             assert meta["sensor_info"]["prod_line"] == "OS-1-16"
+            assert meta["sensor_info"]["prod_sn"] == "992200000123"
 
             # Step 15 ticks (60 ms at 250 Hz -> at least 1 complete 25 Hz lidar scan and 3 IMU samples).
             for _ in range(15):
@@ -1042,23 +1028,33 @@ def test_e2e_warp_lidar_ouster_udp_app_container_and_fault_injection(tmp_path: P
                     break
             assert len(imu_sock.recv(1024)) == 48
 
-        # Verify OusterUdpFake stand-in runs cleanly without binding sockets.
-        fake_reg = sv.components(
-            NexusLidarAPI=WarpLidarSensor,
-            NexusOusterUdpAPI=OusterUdpFake,
-            NexusAppContainerAPI=AppContainerFake,
-        )
+        # Verify OusterUdpFake stand-in runs cleanly without binding sockets and reads USD lidar identity.
+        fake_reg = sv.components(NexusLidarAPI=WarpLidarSensor)
         with Sim(
             vehicle,
             scene=sv.SCENE,
             device="cpu",
             log=False,
             registry=fake_reg,
+            components=[sv.Controller()],
+            peers=[
+                OusterUdpFake(
+                    lidar="/vehicle/body/Lidar",
+                    imu="/vehicle/body/Imu",
+                    udp_dest="127.0.0.1",
+                    lidar_port=lidar_port,
+                    imu_port=imu_port,
+                    http_port=http_port,
+                    tcp_port=tcp_port,
+                ),
+                AppContainerFake(image="ghcr.io/example/slam:v1"),
+            ],
             run_dir=tmp_path / "run_fake",
             max_steps=15,
         ) as sim_fake:
             sim_fake.run()
             fake_peer = next(p for p in sim_fake._orch.peers if isinstance(p, OusterUdpFake))
+            assert fake_peer.prod_line == "OS-1-16" and fake_peer.prod_sn == "992200000123"
             assert len(fake_peer.lidar_scans) >= 1
             assert len(fake_peer.imu_samples) >= 2
             with pytest.raises(KeyError, match="OusterUdpFake"):
@@ -1097,28 +1093,27 @@ def test_lidar_only_port_suppression_and_sibling_reserved_port_guard(tmp_path: P
             "uint omni:sensor:Core:scanRateBaseHz = 20"
         )
         lidar_prim = sv.prim("Lidar", "NexusLidarAPI", lidar_attrs, kind="OmniLidar", translate=(0.0, 0.0, 0.2))
-        ouster_scope = sv.prim(
-            "OusterUdp",
-            "NexusOusterUdpAPI",
-            (
-                'string nexus:udpDest = "127.0.0.1"\n'
-                f"int nexus:lidarPort = {lidar_port}\n"
-                f"int nexus:httpPort = {http_port}\n"
-                "int nexus:tcpPort = 0\n"
-                "rel nexus:inputs:lidar = </vehicle/body/Lidar>"
-            ),
-            kind="Scope",
-        )
-        app_scope = sv.prim(
-            "AppContainer",
-            "NexusAppContainerAPI",
-            'string nexus:image = "ghcr.io/example/slam:v1"',
-            kind="Scope",
-        )
-        vehicle = sv.vehicle(tmp_path, lidar_prim, root=ouster_scope + app_scope, px4=False)
-        reg = sv.components(NexusLidarAPI=WarpLidarSensor, NexusAppContainerAPI=_ReservedSiblingFake)
+        vehicle = sv.vehicle(tmp_path, lidar_prim)
+        reg = sv.components(NexusLidarAPI=WarpLidarSensor)
         with Sim(
-            vehicle, scene=sv.SCENE, device="cpu", log=False, registry=reg, run_dir=tmp_path / "run", max_steps=10
+            vehicle,
+            scene=sv.SCENE,
+            device="cpu",
+            log=False,
+            registry=reg,
+            components=[sv.Controller()],
+            peers=[
+                OusterUdpPeer(
+                    lidar="/vehicle/body/Lidar",
+                    udp_dest="127.0.0.1",
+                    lidar_port=lidar_port,
+                    http_port=http_port,
+                    tcp_port=0,
+                ),
+                _ReservedSiblingFake(image="ghcr.io/example/slam:v1"),
+            ],
+            run_dir=tmp_path / "run",
+            max_steps=10,
         ) as sim:
             sim.start()
             ouster_peer = next(p for p in sim._orch.peers if isinstance(p, OusterUdpPeer))
@@ -1128,7 +1123,7 @@ def test_lidar_only_port_suppression_and_sibling_reserved_port_guard(tmp_path: P
             assert "ouster_imu" not in sim.ports
             assert "ouster_imu" not in app_peer.peer_ports
             assert "ouster_imu" not in ouster_peer.fault_links()
-            with pytest.raises(KeyError, match="nexus:inputs:imu"):
+            with pytest.raises(KeyError, match="imu"):
                 _ = sim.ports["ouster_imu"]
 
             # Runtime reconfiguration onto a sibling's reserved UDP port fails with 400 and leaves sim.ports intact.
@@ -1453,3 +1448,312 @@ def test_optional_ouster_sdk_rolling_wall_acquisition_timestamps(tmp_path: Path,
             [r_exact_m * cos_el * np.cos(az_cw), r_exact_m * cos_el * np.sin(az_cw), r_exact_m * sin_el], axis=-1
         )
         assert float(np.max(np.linalg.norm(sdk_xyz[hits] - exp_xyz[hits], axis=-1))) <= 1e-3
+
+
+def test_ouster_peer_and_fake_compose_intervening_mount_xforms(tmp_path: Path, monkeypatch) -> None:
+    """``OusterUdpPeer`` and ``OusterUdpFake`` compose transforms across intervening mount ``Xform`` prims."""
+    pytest.importorskip("pxr")
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    from nexus_uav._src.core.context import BuildContext
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+
+    # 1. Shared 90-degree rotated mount Xform under one rigid body: IMU body-frame packet includes mount rotation.
+    stage_shared = Usd.Stage.CreateInMemory()
+    body = UsdGeom.Xform.Define(stage_shared, "/vehicle/body")
+    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+    mount = UsdGeom.Xform.Define(stage_shared, "/vehicle/body/PayloadMount")
+    mount.AddTranslateOp().Set(Gf.Vec3d(0.1, 0.0, -0.05))
+    mount.AddRotateZOp().Set(90.0)
+    l_prim = UsdGeom.Xform.Define(stage_shared, "/vehicle/body/PayloadMount/Lidar")
+    l_prim.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, -0.05))
+    i_prim = UsdGeom.Xform.Define(stage_shared, "/vehicle/body/PayloadMount/Imu")
+    i_prim.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.05))
+
+    fake_model = SimpleNamespace(body_label=["/vehicle/body"], world_count=1)
+    ctx_shared = BuildContext(
+        stage=stage_shared,
+        model=fake_model,
+        inputs={"lidar": ("/vehicle/body/PayloadMount/Lidar",), "imu": ("/vehicle/body/PayloadMount/Imu",)},
+    )
+    OusterUdpFake.from_usd(ctx_shared, {"tcp_port": 0})
+
+    imu_rx, imu_port = _free_udp_socket()
+    lidar_rx, lidar_port = _free_udp_socket()
+    try:
+        with OusterUdpPeer.from_usd(
+            ctx_shared,
+            {"lidar_port": lidar_port, "imu_port": imu_port, "http_port": _free_tcp_port(), "tcp_port": 0},
+        ) as peer:
+            xform = np.array(
+                peer.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+            ).reshape(4, 4)
+            # Local lever arm in lidar's own frame is invariant to the shared mount rotation.
+            assert xform[:3, 3] == pytest.approx([50.0, 20.0, 0.0], abs=1e-3)
+            # Body forward (+1 g) + hover (0, 0, -1 g) reads (0, -g, -g) in the +90-deg-yawed IMU frame.
+            peer.take(
+                "imu",
+                "imu",
+                SimpleNamespace(time=0.5, accel=(0.0, -STANDARD_GRAVITY, -STANDARD_GRAVITY), gyro=(0.0, 0.0, 0.0)),
+            )
+            _s, _a, _g, la_x, la_y, la_z, _vx, _vy, _vz = struct.unpack("<QQQffffff", imu_rx.recv(1024))
+            assert (la_x, la_y, la_z) == pytest.approx((1.0, 0.0, 1.0), abs=1e-4)
+            # Transforming packed body FLU by imu_to_sensor_transform recovers lidar-frame (0, -1, -1).
+            assert (xform[:3, :3] @ np.array([la_x, la_y, la_z])) == pytest.approx([0.0, -1.0, -1.0], abs=1e-4)
+    finally:
+        imu_rx.close()
+        lidar_rx.close()
+
+    # 2. Lidar and IMU under separate mount Xforms on the same rigid body compose cleanly with exact lever arm.
+    stage_sep = Usd.Stage.CreateInMemory()
+    body_sep = UsdGeom.Xform.Define(stage_sep, "/vehicle/body")
+    UsdPhysics.RigidBodyAPI.Apply(body_sep.GetPrim())
+    m_lidar = UsdGeom.Xform.Define(stage_sep, "/vehicle/body/LidarMount")
+    m_lidar.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, -0.1))
+    UsdGeom.Xform.Define(stage_sep, "/vehicle/body/LidarMount/Lidar").AddRotateXOp().Set(180.0)
+    m_imu = UsdGeom.Xform.Define(stage_sep, "/vehicle/body/ImuMount")
+    m_imu.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.1))
+    m_imu.AddRotateZOp().Set(90.0)
+    UsdGeom.Xform.Define(stage_sep, "/vehicle/body/ImuMount/Imu")
+
+    ctx_sep = BuildContext(
+        stage=stage_sep,
+        inputs={"lidar": ("/vehicle/body/LidarMount/Lidar",), "imu": ("/vehicle/body/ImuMount/Imu",)},
+    )
+    OusterUdpFake.from_usd(ctx_sep, {"tcp_port": 0})
+    peer_sep = OusterUdpPeer.from_usd(ctx_sep, {"tcp_port": 0})
+    xform_sep = np.array(
+        peer_sep.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"], dtype=np.float64
+    ).reshape(4, 4)
+    assert np.allclose(xform_sep[:3, :3], np.eye(3), atol=1e-6)
+    assert xform_sep[:3, 3] == pytest.approx([50.0, -20.0, 0.0], abs=1e-3)
+
+    # 3. Sensors under distinct rigid bodies still fail loudly in both peer and fake.
+    stage_two = Usd.Stage.CreateInMemory()
+    b1 = UsdGeom.Xform.Define(stage_two, "/vehicle/body_a")
+    UsdPhysics.RigidBodyAPI.Apply(b1.GetPrim())
+    b2 = UsdGeom.Xform.Define(stage_two, "/vehicle/body_b")
+    UsdPhysics.RigidBodyAPI.Apply(b2.GetPrim())
+    UsdGeom.Xform.Define(stage_two, "/vehicle/body_a/Mount/Lidar")
+    UsdGeom.Xform.Define(stage_two, "/vehicle/body_b/Mount/Imu")
+    ctx_two = BuildContext(
+        stage=stage_two,
+        model=SimpleNamespace(body_label=["/vehicle/body_a", "/vehicle/body_b"], world_count=1),
+        inputs={"lidar": ("/vehicle/body_a/Mount/Lidar",), "imu": ("/vehicle/body_b/Mount/Imu",)},
+    )
+    with pytest.raises(ValueError, match="same parent rigid body"):
+        OusterUdpPeer.from_usd(ctx_two, {})
+    with pytest.raises(ValueError, match="same parent rigid body"):
+        OusterUdpFake.from_usd(ctx_two, {})
+
+
+def test_instance_free_for_honors_bind_host(tmp_path, monkeypatch):
+    """``OusterUdpPeer.instance_free_for()`` probes the configured ``bind_host`` instead of hardcoding ``127.0.0.1``."""
+    from nexus_uav._src.peers import instance as instance_mod
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    http_port = _free_consecutive_tcp_ports()
+    alt_host = "127.0.0.2"
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        try:
+            blocker.bind((alt_host, http_port))
+            blocker.listen(1)
+        except OSError as exc:
+            pytest.skip(f"loopback alias {alt_host} unavailable on this host: {exc}")
+
+        alt_probe = OusterUdpPeer.instance_free_for({"bind_host": alt_host, "http_port": http_port, "tcp_port": 0})
+        default_probe = OusterUdpPeer.instance_free_for({"http_port": http_port, "tcp_port": 0})
+        assert default_probe(0) is True
+        assert alt_probe(0) is False
+        assert alt_probe(1) is True
+
+        probe_cls = type("_Probe", (), {"instance_free": staticmethod(alt_probe)})
+        claim = instance_mod.claim_instance([probe_cls])
+        try:
+            assert claim.instance == 1
+        finally:
+            claim.stop()
+    finally:
+        blocker.close()
+
+    with pytest.raises(ValueError, match="udp_dest"):
+        OusterUdpPeer.instance_free_for({"bind_host": "bad host"})
+
+
+def test_bind_run_preserves_usd_imu_mount_with_python_lidar_and_requires_missing_calibration(tmp_path):
+    """Pairing a USD IMU with a Python lidar preserves USD IMU rotation and requires explicit relative transform."""
+    pxr = pytest.importorskip("pxr")
+    Gf, Usd, UsdGeom = pxr.Gf, pxr.Usd, pxr.UsdGeom
+
+    from nexus_uav._src.core.context import BuildContext
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    i_prim = UsdGeom.Xform.Define(stage, "/vehicle/body/Imu")
+    i_prim.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.1))
+    i_prim.AddRotateZOp().Set(90.0)
+
+    explicit_xform = [float(v) for v in np.diag([1.0, -1.0, -1.0, 1.0]).reshape(-1)]
+    ctx_py_lidar = BuildContext(
+        stage=stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_py_lidar",
+        inputs={"lidar": ("/Python/sensor/py_lidar",), "imu": ("/vehicle/body/Imu",)},
+    )
+
+    # 1) USD 90-deg-mounted IMU + Python lidar + explicit imu_to_sensor_transform preserves the 90-deg rotation.
+    imu_rx, imu_port = _free_udp_socket()
+    lidar_rx, lidar_port = _free_udp_socket()
+    try:
+        peer = OusterUdpPeer(
+            lidar_port=lidar_port,
+            imu_port=imu_port,
+            http_port=_free_tcp_port(),
+            tcp_port=0,
+            imu_to_sensor_transform=explicit_xform,
+        )
+        peer.bind_run(ctx_py_lidar)
+        with peer:
+            assert peer.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"] == explicit_xform
+            peer.take(
+                "imu",
+                "imu",
+                SimpleNamespace(time=0.5, accel=(0.0, -STANDARD_GRAVITY, -STANDARD_GRAVITY), gyro=(0.0, 0.0, 0.0)),
+            )
+            _s, _a, _g, la_x, la_y, la_z, _vx, _vy, _vz = struct.unpack("<QQQffffff", imu_rx.recv(1024))
+            assert (la_x, la_y, la_z) == pytest.approx((1.0, 0.0, 1.0), abs=1e-4)
+    finally:
+        imu_rx.close()
+        lidar_rx.close()
+
+    # 2) Same pairing without explicit imu_to_sensor_transform fails loudly instead of fabricating identity.
+    with pytest.raises(ValueError, match="imu_to_sensor_transform"):
+        OusterUdpPeer(tcp_port=0).bind_run(ctx_py_lidar)
+    with pytest.raises(ValueError, match="imu_to_sensor_transform"):
+        OusterUdpPeer.from_usd(ctx_py_lidar, {"tcp_port": 0})
+
+    # 3) Python IMU without explicit imu_mount_rotation fails loudly instead of silently defaulting to identity.
+    ctx_py_imu = BuildContext(
+        stage=stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_py_imu",
+        inputs={"lidar": ("/Python/sensor/py_lidar",), "imu": ("/Python/sensor/py_imu",)},
+    )
+    with pytest.raises(ValueError, match="imu_mount_rotation"):
+        OusterUdpPeer(tcp_port=0, imu_to_sensor_transform=explicit_xform).bind_run(ctx_py_imu)
+    with pytest.raises(ValueError, match="imu_mount_rotation"):
+        OusterUdpPeer.from_usd(ctx_py_imu, {"tcp_port": 0})
+
+
+def test_receipt_config_records_distinct_explicit_calibration_as_plain_json(tmp_path):
+    """Explicit ``initial_intrinsics``, ``imu_mount_rotation``, and ``imu_to_sensor_transform`` enter ``receipt_config``."""
+    pxr = pytest.importorskip("pxr")
+    Usd, UsdGeom = pxr.Usd, pxr.UsdGeom
+
+    from nexus_uav._src.core.context import BuildContext
+
+    p_base = OusterUdpPeer(tcp_port=0)
+    assert "initial_intrinsics" not in p_base.receipt_config()
+    assert "imu_mount_rotation" not in p_base.receipt_config()
+    assert "imu_to_sensor_transform" not in p_base.receipt_config()
+
+    p_intr_a = OusterUdpPeer(
+        tcp_port=0,
+        initial_intrinsics={
+            "pixels_per_column": 32,
+            "beam_altitude_angles": np.linspace(-15.0, 15.0, 32, dtype=np.float32),
+        },
+    )
+    p_intr_b = OusterUdpPeer(
+        tcp_port=0,
+        initial_intrinsics={
+            "pixels_per_column": 32,
+            "beam_altitude_angles": np.linspace(-20.0, 20.0, 32, dtype=np.float32),
+        },
+    )
+    assert p_intr_a.receipt_config() != p_intr_b.receipt_config()
+    assert json.loads(json.dumps(p_intr_a.receipt_config())) == p_intr_a.receipt_config()
+
+    rot_a = np.eye(3, dtype=np.float64)
+    rot_b = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    p_rot_a = OusterUdpPeer(tcp_port=0, imu_mount_rotation=rot_a)
+    p_rot_b = OusterUdpPeer(tcp_port=0, imu_mount_rotation=rot_b)
+    assert p_rot_a.receipt_config() != p_rot_b.receipt_config()
+    assert json.loads(json.dumps(p_rot_b.receipt_config()))["imu_mount_rotation"] == rot_b.tolist()
+
+    xf_a = [float(v) for v in np.eye(4).reshape(-1)]
+    xf_b = [float(v) for v in np.diag([1.0, -1.0, -1.0, 1.0]).reshape(-1)]
+    p_xf_a = OusterUdpPeer(tcp_port=0, imu_to_sensor_transform=xf_a)
+    p_xf_b = OusterUdpPeer(tcp_port=0, imu_to_sensor_transform=xf_b)
+    assert p_xf_a.receipt_config() != p_xf_b.receipt_config()
+    assert json.loads(json.dumps(p_xf_b.receipt_config()))["imu_to_sensor_transform"] == xf_b
+
+    # USD-constructed peers keep stage-derived calibration out of explicit override keys.
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar")
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Imu")
+    peer_usd = OusterUdpPeer.from_usd(
+        BuildContext(
+            stage=stage,
+            seed=77,
+            run_dir=tmp_path / "run_usd",
+            inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)},
+        ),
+        {"tcp_port": 0},
+    )
+    usd_cfg = peer_usd.receipt_config()
+    for key in ("initial_intrinsics", "imu_mount_rotation", "imu_to_sensor_transform", "seed"):
+        assert key not in usd_cfg
+
+
+def test_explicit_seed_preserved_across_bind_run_and_recorded_in_receipt(tmp_path):
+    """Explicit ``seed`` (including ``0``) survives ``bind_run`` and enters ``receipt_config``; omitted uses ``ctx.seed``."""
+    pxr = pytest.importorskip("pxr")
+    Usd, UsdGeom = pxr.Usd, pxr.UsdGeom
+
+    from nexus_uav._src.core.context import BuildContext
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar")
+
+    ctx = BuildContext(
+        stage=stage,
+        seed=999,
+        run_instance=0,
+        run_dir=tmp_path / "run_seed",
+        inputs={"lidar": ("/vehicle/body/Lidar",)},
+    )
+
+    def _drop_sequence(peer: OusterUdpPeer) -> list[bool]:
+        peer._lidar_sender.set_drop_rate(0.5)
+        return [peer._lidar_sender._rng.random() >= 0.5 for _ in range(32)]
+
+    # 1) Explicit seed=1 and seed=2 survive bind_run(ctx.seed=999) with distinct drop sequences and receipts.
+    p1 = OusterUdpPeer(tcp_port=0, seed=1)
+    p2 = OusterUdpPeer(tcp_port=0, seed=2)
+    p1.bind_run(ctx)
+    p2.bind_run(ctx)
+    assert p1.receipt_config()["seed"] == 1
+    assert p2.receipt_config()["seed"] == 2
+    assert _drop_sequence(p1) != _drop_sequence(p2)
+
+    # 2) Explicit seed=0 stays 0 across repeated bind_run calls with non-zero ctx.seed and records "seed": 0.
+    p0 = OusterUdpPeer(tcp_port=0, seed=0)
+    p0.bind_run(ctx)
+    p0.bind_run(ctx)
+    assert p0.receipt_config()["seed"] == 0
+    assert _drop_sequence(p0) == _drop_sequence(OusterUdpPeer(tcp_port=0, seed=0))
+
+    # 3) Omitted seed adopts ctx.seed during bind_run and omits "seed" from receipt_config().
+    p_auto = OusterUdpPeer(tcp_port=0)
+    assert "seed" not in p_auto.receipt_config()
+    p_auto.bind_run(ctx)
+    assert "seed" not in p_auto.receipt_config()
+    assert _drop_sequence(p_auto) == _drop_sequence(OusterUdpPeer(tcp_port=0, seed=999))
+
+    with pytest.raises(ValueError, match="seed must be an integer"):
+        OusterUdpPeer(seed=True)  # type: ignore[arg-type]

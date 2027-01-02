@@ -10,7 +10,9 @@ import numpy as np
 import warp as wp
 
 from nexus_uav._src.core import logger
-from nexus_uav._src.vehicle.rotors import _match_labels, _order_by_world
+from nexus_uav._src.vehicle.rotors import _order_by_world
+
+from .declared import resolve_enclosing_body
 
 DEFAULT_OPTIX_EXTENT = 500.0
 _SYNC_STAMPS: weakref.WeakKeyDictionary[Any, dict[str, tuple[int, Any, int, int]]] = weakref.WeakKeyDictionary()
@@ -71,33 +73,38 @@ def checked_optix_extent(optix_extent: float, where: str) -> float:
     return float(optix_extent)
 
 
-def match_parent_bodies(model: Any, path: str, *, num_envs: int | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Match all environment copies of the parent rigid body of ``path`` and their world indices."""
+def match_enclosing_bodies_with_path(
+    model: Any, path: str, *, num_envs: int | None = None
+) -> tuple[str, np.ndarray, np.ndarray]:
+    """Match all environment copies of the nearest enclosing rigid body of ``path`` and their world indices."""
     if num_envs is not None and (isinstance(num_envs, bool) or not isinstance(num_envs, int) or num_envs < 1):
         raise ValueError(f"{path}: num_envs must be an integer >= 1, got {num_envs!r}")
     bodies = [str(label) for label in model.body_label]
-    parent = (path.rsplit("/", 1)[0] if "/" in path else "") or ("/" if path.startswith("/") else "")
     world_count = max(int(getattr(model, "world_count", 1)), 1)
     body_worlds = model.body_world.numpy() if getattr(model, "body_world", None) is not None else None
-    exact = [i for i, label in enumerate(bodies) if label == parent]
-    if world_count == 1 and num_envs == 1 and len(exact) == 1:
-        matched = exact
-    else:
-        matched = _match_labels(bodies, parent, world_count)
-        if not matched:
-            raise ValueError(
-                f"{path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
-                "put the sensor prim under the body it rides"
-            )
-        if world_count > 1:
-            matched = _order_by_world(matched, body_worlds, world_count, parent, "body")
-        if num_envs is not None and len(matched) != num_envs:
-            raise ValueError(f"{path}: found {len(matched)} matching rigid bodies for num_envs={num_envs}")
+    matched_ancestor, matched = resolve_enclosing_body(path, bodies, world_count=world_count)
+    if matched_ancestor is not None and world_count == 1:
+        if num_envs == 1:
+            exact = [i for i in matched if bodies[i] == matched_ancestor]
+            if len(exact) == 1:
+                matched = exact
+        else:
+            matched = sorted(matched)
+    if matched_ancestor is None or not matched:
+        parent = (path.rsplit("/", 1)[0] if "/" in path else "") or ("/" if path.startswith("/") else "")
+        raise ValueError(
+            f"{path}: the prim's parent {parent} isn't a rigid body of the vehicle; "
+            "put the sensor prim under the body it rides"
+        )
+    if world_count > 1:
+        matched = _order_by_world(matched, body_worlds, world_count, matched_ancestor, "body")
+    if num_envs is not None and len(matched) != num_envs:
+        raise ValueError(f"{path}: found {len(matched)} matching rigid bodies for num_envs={num_envs}")
     body_arr = np.asarray(matched, dtype=np.int32)
     if world_count == 1:
-        return body_arr, np.zeros(len(body_arr), dtype=np.int32)
+        return matched_ancestor, body_arr, np.zeros(len(body_arr), dtype=np.int32)
     worlds = [max(int(body_worlds[b]), 0) for b in matched] if body_worlds is not None else range(len(body_arr))
-    return body_arr, np.asarray(list(worlds), dtype=np.int32)
+    return matched_ancestor, body_arr, np.asarray(list(worlds), dtype=np.int32)
 
 
 def _obj_ref(obj: Any) -> tuple[int, Any]:

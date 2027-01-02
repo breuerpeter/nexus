@@ -23,7 +23,7 @@ os.environ.setdefault("MAVLINK_DIALECT", "common")
 import nexus_uav as nx
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
-from nexus_uav.px4 import OffboardClient
+from nexus_uav.px4 import OffboardClient, Px4MavlinkController, Px4Sitl
 from tests.usd import sensor_vehicle as sv
 
 # PX4's ports are the machine's, so the tests that bind or dial them run on one worker, one at a time.
@@ -52,13 +52,15 @@ def test_a_px4_tree_without_the_vehicles_airframe_fails_the_run_with_px4s_own_er
     Given the fixture vehicle on airframe `no_such_airframe`, which the pinned tree lacks, when `Sim.start(timeout=60)`
     runs, then it raises `RunError` whose message holds PX4's `Unknown model` line.
     """
-    path = sv.vehicle(tmp_path, px4=True)
-    with open(path) as f:
-        text = f.read().replace('nexus:airframe = "astro_max"', 'nexus:airframe = "no_such_airframe"')
-    with open(path, "w") as f:
-        f.write(text)
+    path = sv.vehicle(tmp_path)
 
-    with nx.Sim(path, scene=sv.SCENE, device="cpu") as sim:
+    with nx.Sim(
+        path,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="no_such_airframe")],
+    ) as sim:
         error = _raised(lambda: sim.start(timeout=60.0))
 
     assert (_caught_as_run_error(error), "Unknown model" in str(error)) == (True, True), error
@@ -71,7 +73,12 @@ def test_offboard_connect_returns_a_client_that_has_px4s_heartbeat(px4_vehicle):
     Given the fixture vehicle started on PX4, when `OffboardClient.connect(sim, 10.0)` returns, then the client has
     the heartbeat, and a `takeoff(2.0)` it sends reaches its target within 60 s of sim time.
     """
-    with nx.Sim(px4_vehicle, scene=sv.SCENE) as sim:
+    with nx.Sim(
+        px4_vehicle,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="astro_max")],
+    ) as sim:
         sim.start(timeout=120.0)
         clients = []
         error = _raised(lambda: clients.append(OffboardClient.connect(sim, 10.0)))
@@ -91,7 +98,13 @@ def test_offboard_connect_returns_a_client_that_has_px4s_heartbeat(px4_vehicle):
 @pytest.mark.px4_sitl
 def test_offboard_param_get_reads_float_int_and_rejects_unknown_on_px4(px4_vehicle):
     """`OffboardClient.param_get` reads float and INT32 parameters from live PX4 and times out on unknown names."""
-    with nx.Sim(px4_vehicle, scene=sv.SCENE, clean=True) as sim:
+    with nx.Sim(
+        px4_vehicle,
+        scene=sv.SCENE,
+        components=[Px4MavlinkController()],
+        peers=[Px4Sitl(airframe="astro_max")],
+        clean=True,
+    ) as sim:
         sim.start(timeout=120.0)
         with OffboardClient.connect(sim, 10.0) as op:
             prflt = op.param_get("COM_DISARM_PRFLT")
@@ -140,9 +153,14 @@ def test_offboard_connect_raises_the_run_error_when_no_heartbeat_comes_in_time(t
     `OffboardClient.connect(sim, 1.0)` runs, then it raises `RunError` naming the port, with the sim at least
     1.0 s later.
     """
-    vehicle = sv.vehicle(tmp_path, px4=True)
-    registry = nx.Registry({"NexusPx4SitlAPI": _NoOffboard})
-    with nx.Sim(vehicle, scene=sv.SCENE, device="cpu", registry=registry) as sim:
+    vehicle = sv.vehicle(tmp_path)
+    with nx.Sim(
+        vehicle,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[Px4MavlinkController()],
+        peers=[_NoOffboard()],
+    ) as sim:
         sim.start(timeout=10.0)
         published_port = sim.ports["offboard"]["port"]
         t0 = sim.time

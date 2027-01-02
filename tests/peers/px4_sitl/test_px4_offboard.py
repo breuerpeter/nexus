@@ -1255,6 +1255,7 @@ def test_offboard_connect_uses_sim_wait_timeout_by_default_and_honors_override(m
     # End-to-end with a real Sim handle: OffboardClient.connect(sim) inherits Sim.wait_timeout.
     from types import SimpleNamespace
 
+    from nexus_uav._src.api import sim as sim_mod
     from nexus_uav._src.api.sim import Sim
 
     class _LoopWithOffboard:
@@ -1276,7 +1277,8 @@ def test_offboard_connect_uses_sim_wait_timeout_by_default_and_honors_override(m
             del suppress_sink_errors
 
     loop = _LoopWithOffboard()
-    with Sim._from_loop(loop, wait_timeout=0.75) as real_sim:
+    monkeypatch.setattr(sim_mod, "build_from_launch", lambda *a, **kw: loop)
+    with Sim("quad", scene="empty", wait_timeout=0.75) as real_sim:
         with pytest.raises(RunError, match=r"UDP port 14540, within 0\.75s of sim time"):
             px4mod.OffboardClient.connect(real_sim)
     assert loop.steps == 3

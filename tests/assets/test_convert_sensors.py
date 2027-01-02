@@ -34,4 +34,4 @@ def test_the_asset_converter_authors_the_sensor_schemas(tmp_path):
     legacy = [
         str(a.GetPath()) for p in authored.Traverse() for a in p.GetAttributes() if a.GetName().startswith("sensor:")
     ]
-    assert (schemas, legacy) == (["NexusCameraAPI", "NexusSensorRoleAPI"], [])
+    assert (schemas, legacy) == (["NexusCameraAPI"], [])

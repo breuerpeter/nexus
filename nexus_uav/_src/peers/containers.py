@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.peers import LABEL, Peer
+from nexus_uav._src.peers.instance import check_instance
 
 if TYPE_CHECKING:
     from docker.models.containers import Container
@@ -718,6 +719,8 @@ class ContainerPeer(Peer):
     """Seconds :meth:`confirm_alive` waits to conclusively prove the container still runs at run end."""
     STOP_TIMEOUT: float = 10.0
     """Seconds :meth:`stop` waits on the Docker daemon beyond ``stop_grace`` so a frozen daemon can't hang teardown."""
+    _explicit_instance: int | None = None
+    _explicit_log_dir: bool = False
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -737,17 +740,44 @@ class ContainerPeer(Peer):
             extra["serial"] = dict(ctx.serial)
         if ctx.inputs:
             extra["inputs"] = ctx.input_names
-        return cls(**attrs, **extra)
+        merged: dict[str, Any] = {**attrs, **extra}
+        return cls(**merged)
 
-    def __init__(self, *, instance: int, log_dir: str | os.PathLike) -> None:
-        self.instance = instance
-        self.dir = Path(log_dir) / self.name
-        self.log_path = self.dir / "console.log"
-        self.container = f"nexus-{self.name}-{os.getpid()}-{instance}"
+    def __init__(self, *, instance: int | None = None, log_dir: str | os.PathLike | None = None) -> None:
+        self._explicit_instance: int | None = check_instance(instance, owner=self.name or type(self).__name__)
+        self.instance = 0 if self._explicit_instance is None else self._explicit_instance
+        self._explicit_log_dir = log_dir is not None
+        self.dir: Path | None = None
+        self.log_path: Path | None = None
+        if log_dir is not None:
+            self._set_log_dir(log_dir)
+        self.container = f"nexus-{self.name}-{os.getpid()}-{self.instance}"
         self._container: Container | None = None
         self._watcher: _ContainerWatch | None = None
         self._lost_reason: str | None = None
         self._stopped = False
+
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return explicit non-sensitive container peer settings for ``TestedConfig`` receipts."""
+        return {"instance": self._explicit_instance} if self._explicit_instance is not None else {}
+
+    def _set_log_dir(self, log_dir: str | os.PathLike) -> None:
+        self.dir = Path(log_dir) / self.name
+        self.log_path = self.dir / "console.log"
+
+    def bind_run(self, ctx: Any) -> Any:
+        """Bind the run's instance index and log directory when passed directly to ``Sim(peers=[...])``."""
+        bound = check_instance(ctx.run_instance, owner=self.name or type(self).__name__)
+        assert bound is not None
+        self.instance = bound
+        self.container = f"nexus-{self.name}-{os.getpid()}-{self.instance}"
+        if not self._explicit_log_dir and ctx.run_dir is not None:
+            self._set_log_dir(ctx.run_dir)
+        return self
 
     @property
     def lost_reason(self) -> str | None:
@@ -929,6 +959,8 @@ class ContainerPeer(Peer):
             RuntimeError: The daemon is unreachable; see :func:`client`.
             docker.errors.DockerException: The daemon refused the run.
         """
+        if self.dir is None or self.log_path is None:
+            raise RuntimeError(f"{type(self).__name__} has no run directory; bind_run() was not called")
         self.dir.mkdir(parents=True, exist_ok=True)
         self._lost_reason = None
         self._stopped = False

@@ -425,6 +425,9 @@ class GimbalController(Component):
         RunError: At ``connect``, another process holds the device's port; the message names the prim and the port.
     """
 
+    role = "controller"
+    auto_wire_controls = False
+
     @classmethod
     def from_usd(cls, ctx, attrs):
         """Construct the gimbal controller from its :class:`~nexus_uav.BuildContext` and schema attributes."""

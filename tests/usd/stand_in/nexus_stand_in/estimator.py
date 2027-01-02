@@ -25,6 +25,8 @@ class StandInEstimator(Component):
         position: The schema's `nexus:position`, in world axes.
     """
 
+    role = "estimator"
+
     def __init__(self, position=(0.0, 0.0, 0.0)):
         self.position = wp.vec3(*(float(x) for x in position))
         self.estimate = Signal("estimate", PoseTwist, shape=(1,))
