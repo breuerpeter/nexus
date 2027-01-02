@@ -22,19 +22,22 @@ from typing import Any, ClassVar
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.peers import check_peer_attrs
-from nexus_uav._src.peers.instance import check_instance
-from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.instance import COUNT, check_instance
+from nexus_uav._src.peers.pins import PeerPin, sanitize_pin_ref
 
 from .runner import (
+    BOOT_TIMEOUT,
     LINE,
     NAME,
     SSH_PORT,
     PortForward,
+    _check_boot_timeout,
     _check_instance_port,
     _check_optional_label,
     _check_optional_pathlike,
     _check_optional_str,
     _check_serial_end,
+    forwards,
     parse_forwards,
 )
 
@@ -44,7 +47,7 @@ _RETRY = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR})
 
 
 def _write_all(fd: int, data: bytes, stop: threading.Event) -> int:
-    """Write all bytes of ``data`` to ``fd``, retrying transient interrupts until ``stop`` sets."""
+    """Write all bytes of ``data`` to non-blocking ``fd``, polling with ``select`` until writable or ``stop`` sets."""
     view = memoryview(data)
     written = 0
     while written < len(view) and not stop.is_set():
@@ -52,7 +55,10 @@ def _write_all(fd: int, data: bytes, stop: threading.Event) -> int:
             n = os.write(fd, view[written:])
         except OSError as exc:
             if exc.errno in _RETRY:
-                stop.wait(0.005)
+                try:
+                    select.select([], [fd], [], 0.05)
+                except (OSError, ValueError):
+                    break
                 continue
             raise
         if n <= 0:
@@ -80,6 +86,7 @@ class QemuArm64Fake:
         label: Optional label identifying this peer on sibling peers' serial slot maps.
         forwards: Optional TCP port forward mapping validated with :func:`parse_forwards`.
         ssh_port: Base host SSH port included in forward validation (default :data:`SSH_PORT`, ``2222``).
+        boot_timeout: Validated boot timeout in seconds accepted for preset compatibility with :class:`QemuArm64Peer`.
         loopback: When true (the default) and ``heartbeat`` is false, echo bytes received on the wired UART back
             onto the same serial link while recording them in :attr:`received_bytes`.
         heartbeat: When true, send periodic MAVLink onboard-computer heartbeats over the wired UART and count
@@ -90,7 +97,7 @@ class QemuArm64Fake:
     clock = "free"
     static_ports = True
     allowed_attrs: ClassVar[frozenset[str]] = frozenset(
-        {"autopilot", "label", "forwards", "ssh_port", "loopback", "heartbeat", "instance"}
+        {"autopilot", "label", "forwards", "ssh_port", "boot_timeout", "loopback", "heartbeat", "instance"}
     )
     preset_forbidden_kwargs: ClassVar[frozenset[str]] = frozenset({"serial", "image"})
 
@@ -127,21 +134,29 @@ class QemuArm64Fake:
         return self._explicit_instance
 
     def bind_run(self, ctx: Any) -> QemuArm64Fake:
-        """Bind a Python-constructed :class:`QemuArm64Fake` to the run's pin, instance, and serial link."""
+        """Bind a Python-constructed :class:`QemuArm64Fake` atomically to the run's pin, instance, and serial link."""
+        if self.alive() or self._up:
+            raise RuntimeError(f"cannot rebind a running {type(self).__name__}")
         bound = check_instance(ctx.run_instance, owner=NAME)
-        assert bound is not None
-        self.instance = bound
+        if bound is None:
+            raise ValueError(f"{NAME} instance must be an integer in 0..{COUNT - 1}, got None")
         for link_name, fwd in self._forwards.items():
-            _check_instance_port(fwd.host_port, self.instance, label=f"forward {link_name!r} host_port")
+            _check_instance_port(fwd.host_port, bound, label=f"forward {link_name!r} host_port")
         if self._init_pin is not None:
-            self.pin = ctx.pin if ctx.pin is not None else self._init_pin
+            new_pin = ctx.pin if ctx.pin is not None else self._init_pin
         elif self._init_image is not None:
-            self.pin = None
+            new_pin = None
         else:
-            self.pin = ctx.pin
-        self.image = self.pin.ref if self.pin is not None else self._init_image
-        self.serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
-        self.serial_end = _check_serial_end(self.serial.get(LINE)) if LINE in self.serial else None
+            new_pin = ctx.pin
+        if new_pin is not None and not isinstance(new_pin, PeerPin):
+            raise TypeError(f"pin must be a PeerPin or None, got {type(new_pin).__name__}")
+        new_serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
+        new_serial_end = _check_serial_end(new_serial.get(LINE)) if LINE in new_serial else None
+        self.instance = bound
+        self.pin = new_pin
+        self.image = new_pin.ref if new_pin is not None else self._init_image
+        self.serial = new_serial
+        self.serial_end = new_serial_end
         return self
 
     def __init__(
@@ -156,6 +171,7 @@ class QemuArm64Fake:
         label: str | None = None,
         forwards: Mapping[str, Any] | None = None,
         ssh_port: int | None = SSH_PORT,
+        boot_timeout: float = BOOT_TIMEOUT,
         loopback: bool = True,
         heartbeat: bool = False,
     ) -> None:
@@ -177,6 +193,7 @@ class QemuArm64Fake:
         self.instance = resolved_instance
         self.autopilot: str | None = _check_optional_str(autopilot, label="autopilot")
         self.label: str | None = _check_optional_label(label)
+        self.boot_timeout: float = _check_boot_timeout(boot_timeout)
         self._forwards: dict[str, PortForward] = parse_forwards(forwards, ssh_port=ssh_port)
         for link_name, fwd in self._forwards.items():
             _check_instance_port(fwd.host_port, self.instance, label=f"forward {link_name!r} host_port")
@@ -228,11 +245,12 @@ class QemuArm64Fake:
         """Return non-sensitive fake ARM64 QEMU peer settings for ``TestedConfig`` receipts."""
         out: dict[str, Any] = {
             "forwards": self.forwards,
+            "boot_timeout": self.boot_timeout,
             "loopback": self.loopback,
             "heartbeat": self.heartbeat,
         }
         if self.image is not None:
-            out["image"] = self.image
+            out["image"] = sanitize_pin_ref(self.image)
         if self.autopilot is not None:
             out["autopilot"] = self.autopilot
         if self.label is not None:
@@ -259,6 +277,10 @@ class QemuArm64Fake:
         """Return no live forwarded ports, naming why on lookup."""
         reason = "this run flies QemuArm64Fake, which launches no QEMU emulator"
         return PortMap(missing=dict.fromkeys(self._forwards, reason))
+
+    def reserved_ports(self) -> dict[str, dict[str, Any]]:
+        """Return validated host TCP forwards reserved for pre-start port conflict checking."""
+        return forwards(self.instance, self._forwards)
 
     def artifacts(self) -> dict[str, str]:
         """Return no artifacts: the fake launches no guest and writes no console log."""
@@ -293,7 +315,7 @@ class QemuArm64Fake:
                     raise MissingExtraError(
                         "QemuArm64Fake(heartbeat=True) requires the companion extra; install nexus-uav[companion]"
                     ) from exc
-            fd = os.open(self.serial_end, os.O_RDWR | os.O_NOCTTY)
+            fd = os.open(self.serial_end, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             try:
                 if os.isatty(fd):
                     tty.setraw(fd)
@@ -374,6 +396,7 @@ class QemuArm64Fake:
             srcSystem=self.instance + 1,
             srcComponent=mavlink.MAV_COMP_ID_ONBOARD_COMPUTER,
         )
+        mav.robust_parsing = True
         hb_bytes = mav.heartbeat_encode(
             mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
             mavlink.MAV_AUTOPILOT_INVALID,
@@ -406,8 +429,14 @@ class QemuArm64Fake:
                 with self._lock:
                     self._rx_chunks.append(chunk)
                     self._rx_buf.extend(chunk)
-                for msg in mav.parse_buffer(chunk) or []:
+                try:
+                    msgs = mav.parse_buffer(chunk) or []
+                except mavlink.MAVError:
+                    msgs = []
+                for msg in msgs:
                     kind = msg.get_type()
+                    if kind == "BAD_DATA":
+                        continue
                     self.received[kind] += 1
                     self.last[kind] = msg
         except OSError:

@@ -45,7 +45,7 @@ from nexus_uav._src.core.plugins import AuthConfig, discover_plugins
 from nexus_uav._src.core.ports import hosts_overlap
 from nexus_uav._src.peers import check_peer_attrs, pins
 from nexus_uav._src.peers.instance import COUNT, check_instance, port_free
-from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.pins import PeerPin, sanitize_pin_ref, sanitize_url
 from nexus_uav._src.peers.process import ProcessPeer
 
 NAME = "qemu_arm64"
@@ -64,12 +64,16 @@ BOOT_TIMEOUT = 600.0
 """Default boot timeout in seconds waiting for the guest SSH daemon under software emulation."""
 FETCH_TIMEOUT = 120.0
 """Per-connection timeout in seconds when downloading remote guest archives."""
+RESERVED_PORT_NAMES: frozenset[str] = frozenset({LINE, "gimbal", "hil", "offboard", "xrce"})
+"""Controller and framework port names that QEMU host TCP forwards can't claim or shadow."""
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SCHEMES = ("https", "github", "s3", "file")
 _PORT_FORWARD_KEYS = frozenset({"host_port", "guest_port", "host", "faultable"})
 _POSITIVE_INT_RE = re.compile(r"^[1-9]\d*$")
 _SERIAL_LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_MEM_SPEC_RE = re.compile(r"^(?:size=)?(?P<num>\d+)(?P<unit>[a-zA-Z]*)(?:,.*)?$")
+_SMP_SPEC_RE = re.compile(r"^(?:cpus=)?(?P<num>[1-9]\d*)(?:,.*)?$")
 
 
 def _require_instance(instance: Any) -> int:
@@ -247,6 +251,9 @@ def parse_forwards(
             if not isinstance(raw_name, str) or not raw_name.strip() or "\n" in raw_name or "\r" in raw_name:
                 raise ValueError(f"forward link name must be a non-empty single-line string, got {raw_name!r}")
             link_name = raw_name.strip()
+            if link_name in RESERVED_PORT_NAMES:
+                reserved = ", ".join(sorted(RESERVED_PORT_NAMES))
+                raise ValueError(f"forward link name {link_name!r} is reserved; choose a name outside ({reserved})")
             if link_name in parsed:
                 raise ValueError(f"duplicate forward link name after stripping whitespace: {link_name!r}")
             parsed[link_name] = _coerce_forward(link_name, spec)
@@ -297,22 +304,26 @@ def check_pin(pin: PeerPin) -> PeerPin:
         if not sep or parsed is None or parsed.scheme not in _SCHEMES or not _SHA256.fullmatch(sha):
             schemes = ", ".join(f"{s}://" for s in _SCHEMES)
             raise ValueError(
-                f"{pin.source}: the {NAME} pin {ref!r} is not in the form <URL>@<sha256>, the URL on {schemes}"
+                f"{pin.source}: the {NAME} pin {sanitize_pin_ref(ref)!r} is not in the form <URL>@<sha256>, "
+                f"the URL on {schemes}"
             )
+        safe_url = sanitize_url(url)
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError(f"{pin.source}: {NAME} archive URL {safe_url!r} must not contain embedded userinfo")
         if parsed.scheme == "github":
             try:
                 _parse_github_url(url)
             except ValueError as exc:
                 raise ValueError(f"{pin.source}: {exc}") from exc
         elif parsed.scheme == "s3":
-            if not parsed.netloc or not parsed.path.lstrip("/"):
-                raise ValueError(f"{pin.source}: invalid s3:// URL {url!r}; expected s3://<bucket>/<key>")
+            if parsed.query or parsed.fragment or not parsed.netloc or not parsed.path.lstrip("/"):
+                raise ValueError(f"{pin.source}: invalid s3:// URL {safe_url!r}; expected s3://<bucket>/<key>")
         elif parsed.scheme == "https":
             if not parsed.netloc:
-                raise ValueError(f"{pin.source}: invalid https:// URL {url!r}; missing host")
+                raise ValueError(f"{pin.source}: invalid https:// URL {safe_url!r}; missing host")
         elif parsed.scheme == "file":
-            if not parsed.path:
-                raise ValueError(f"{pin.source}: invalid file:// URL {url!r}; missing path")
+            if parsed.query or parsed.fragment or not parsed.path:
+                raise ValueError(f"{pin.source}: invalid file:// URL {safe_url!r}; missing path")
         return pin
     folder = Path(ref).expanduser()
     if not folder.is_dir():
@@ -323,32 +334,142 @@ def check_pin(pin: PeerPin) -> PeerPin:
     return pin
 
 
+def _dedupe_by_target(entries: list[Path]) -> dict[Path, list[Path]]:
+    """Group matching file paths by their resolved target so Yocto symlinks count once."""
+    by_target: dict[Path, list[Path]] = {}
+    for entry in entries:
+        by_target.setdefault(entry.resolve(), []).append(entry)
+    return by_target
+
+
 def _image_files(folder: Path, source: str) -> tuple[Path, Path, Path | None]:
     """Return ``(kernel, rootfs, qemuboot_conf)`` inside ``folder``.
 
+    Deduplicates symlink aliases pointing to the same file, rejects directories with more than one distinct ``.ext4``
+    root filesystem, and pairs ``qemuboot.conf`` only when it matches the chosen root filesystem unambiguously.
+
     Raises:
-        ValueError: ``folder`` lacks ``Image`` or a raw ``.ext4`` root filesystem.
+        ValueError: ``folder`` lacks ``Image`` or a raw ``.ext4`` root filesystem, or holds ambiguous rootfs or
+            ``qemuboot.conf`` candidates.
     """
     kernel = folder / "Image"
-    rootfs = sorted(p for p in folder.glob("*.ext4") if p.is_file())
-    if not kernel.is_file() or not rootfs:
+    rootfs_by_target = _dedupe_by_target(sorted(p for p in folder.glob("*.ext4") if p.is_file()))
+    if not kernel.is_file() or not rootfs_by_target:
         has_zst = any(p.is_file() for p in folder.glob("*.ext4.zst"))
         hint = " (found compressed .ext4.zst; decompress it or pass a <URL>@<sha256> tar archive)" if has_zst else ""
         raise ValueError(f"{source}: {folder} holds no image: it needs Image and a raw .ext4 rootfs{hint}")
-    confs = sorted(
-        p
-        for p in folder.glob("*qemuboot.conf")
-        if p.is_file() and (p.name == "qemuboot.conf" or p.name.endswith(".qemuboot.conf"))
+    if len(rootfs_by_target) > 1:
+        names = ", ".join(sorted(target.name for target in rootfs_by_target))
+        raise ValueError(
+            f"{source}: {folder} holds multiple distinct .ext4 rootfs images ({names}); "
+            "pass a directory with a single rootfs image"
+        )
+    (rootfs_target, rootfs_entries) = next(iter(rootfs_by_target.items()))
+    chosen_rootfs = rootfs_entries[0]
+
+    conf_by_target = _dedupe_by_target(
+        sorted(
+            p
+            for p in folder.glob("*qemuboot.conf")
+            if p.is_file() and (p.name == "qemuboot.conf" or p.name.endswith(".qemuboot.conf"))
+        )
     )
-    return kernel, rootfs[0], confs[0] if confs else None
+    if not conf_by_target:
+        return kernel, chosen_rootfs, None
+
+    rootfs_stems: set[str] = set()
+    for path in (*rootfs_entries, rootfs_target):
+        stem = path.name.removesuffix(".ext4")
+        rootfs_stems.add(stem)
+        rootfs_stems.add(stem.removesuffix(".rootfs"))
+
+    matched: list[tuple[Path, list[Path]]] = []
+    for conf_target, conf_entries in conf_by_target.items():
+        if any(
+            c.name == "qemuboot.conf" or c.name.removesuffix(".qemuboot.conf") in rootfs_stems
+            for c in (*conf_entries, conf_target)
+        ):
+            matched.append((conf_target, conf_entries))
+
+    if len(matched) == 1:
+        return kernel, chosen_rootfs, matched[0][1][0]
+    if len(matched) > 1:
+        names = ", ".join(sorted(target.name for target, _ in matched))
+        raise ValueError(f"{source}: {folder} holds multiple matching qemuboot.conf files ({names})")
+    if len(conf_by_target) > 1:
+        names = ", ".join(sorted(target.name for target in conf_by_target))
+        raise ValueError(
+            f"{source}: {folder} holds multiple distinct qemuboot.conf files ({names}) "
+            f"that don't unambiguously match {chosen_rootfs.name}"
+        )
+    return kernel, chosen_rootfs, None
+
+
+def _parse_qb_mem(raw: str) -> str:
+    """Parse a Yocto ``qb_mem`` option (such as ``-m 2G`` or ``-m 512M``) into an integer mebibyte string."""
+    stripped = raw.strip()
+    if not stripped:
+        return DEFAULT_MEM
+    tokens = stripped.split()
+    if tokens[0] == "-m":
+        if len(tokens) != 2:
+            raise ValueError(f"unsupported qb_mem value {raw!r}; expected '-m <size>[K|M|G]'")
+        spec = tokens[1]
+    elif tokens[0].startswith("-m") and len(tokens) == 1:
+        spec = tokens[0][2:]
+    elif len(tokens) == 1 and not tokens[0].startswith("-"):
+        spec = tokens[0]
+    else:
+        raise ValueError(f"unsupported qb_mem value {raw!r}; expected '-m <size>[K|M|G]'")
+    match = _MEM_SPEC_RE.fullmatch(spec)
+    if match is None:
+        raise ValueError(f"unsupported qb_mem memory size {raw!r}; expected integer mebibytes or K/M/G unit")
+    amount = int(match.group("num"))
+    unit = match.group("unit").lower()
+    if amount <= 0:
+        raise ValueError(f"qb_mem must be positive, got {raw!r}")
+    if unit in ("", "m", "mb", "mib"):
+        mib = amount
+    elif unit in ("g", "gb", "gib"):
+        mib = amount * 1024
+    elif unit in ("k", "kb", "kib"):
+        if amount % 1024 != 0:
+            raise ValueError(f"qb_mem in kibibytes must be an exact multiple of 1024, got {raw!r}")
+        mib = amount // 1024
+    else:
+        raise ValueError(f"unsupported qb_mem unit {match.group('unit')!r} in {raw!r}; expected K, M, or G")
+    return str(mib)
+
+
+def _parse_qb_smp(raw: str) -> str:
+    """Parse a Yocto ``qb_smp`` option (such as ``-smp 4`` or ``-smp cpus=2``) into a positive integer string."""
+    stripped = raw.strip()
+    if not stripped:
+        return DEFAULT_SMP
+    tokens = stripped.split()
+    if tokens[0] == "-smp":
+        if len(tokens) != 2:
+            raise ValueError(f"unsupported qb_smp value {raw!r}; expected '-smp <count>'")
+        spec = tokens[1]
+    elif len(tokens) == 1 and not tokens[0].startswith("-"):
+        spec = tokens[0]
+    else:
+        raise ValueError(f"unsupported qb_smp value {raw!r}; expected '-smp <count>'")
+    match = _SMP_SPEC_RE.fullmatch(spec)
+    if match is None:
+        raise ValueError(f"unsupported qb_smp value {raw!r}; expected a positive CPU count")
+    return match.group("num")
 
 
 def knobs(conf: Path | None) -> dict[str, str]:
     """Parse standard Yocto ``qemuboot.conf`` boot knobs with safe defaults.
 
-    Reads ``qb_mem`` (memory in mebibytes), ``qb_smp`` (virtual CPU count), and ``qb_kernel_cmdline_append``
-    (extra kernel command-line parameters), falling back to :data:`DEFAULT_MEM`, :data:`DEFAULT_SMP`, and ``""``
-    when ``conf`` is ``None`` or omits a key.
+    Reads ``qb_mem`` (normalized to integer mebibytes, supporting ``K``, ``M``, and ``G`` suffixes),
+    ``qb_smp`` (virtual CPU count), and ``qb_kernel_cmdline_append`` (extra kernel command-line parameters),
+    falling back to :data:`DEFAULT_MEM`, :data:`DEFAULT_SMP`, and ``""`` when ``conf`` is ``None`` or omits a key.
+
+    Raises:
+        ValueError: ``qb_mem`` or ``qb_smp`` uses an unsupported unit or syntax.
     """
     values: dict[str, str] = {}
     if conf is not None:
@@ -359,11 +480,9 @@ def knobs(conf: Path | None) -> dict[str, str]:
             key, sep, value = line.partition("=")
             if sep:
                 values[key.strip()] = value.strip()
-    mem = re.search(r"\d+", values.get("qb_mem", ""))
-    smp = re.search(r"\d+", values.get("qb_smp", ""))
     return {
-        "mem": mem.group(0) if mem else DEFAULT_MEM,
-        "smp": smp.group(0) if smp else DEFAULT_SMP,
+        "mem": _parse_qb_mem(values.get("qb_mem", "")),
+        "smp": _parse_qb_smp(values.get("qb_smp", "")),
         "append": values.get("qb_kernel_cmdline_append", ""),
     }
 
@@ -467,25 +586,21 @@ def _sshd_answers(port: int, *, host: str = "127.0.0.1") -> bool:
 
 
 def _resolve_plugin_auth(source: str, scheme: str) -> AuthConfig:
-    """Look up a matching installed plugin's scheme auth callback for ``source``, or ``None`` for ambient credentials."""
+    """Look up the installed plugin owning ``source`` for ``scheme``, or ``None`` for ambient credentials."""
     if scheme not in ("s3", "github"):
         return None
     plugins = discover_plugins()
     if not plugins:
         return None
-    # Prefer the specific plugin owning the pin source (plugin <name>, preset ... (plugin <name>), or catalog path).
     for loaded in plugins:
         name = loaded.plugin.name
         catalog_path = loaded.resolved_catalog()
         if (
             source == f"plugin {name}"
-            or f"(plugin {name})" in source
+            or (source.startswith("preset ") and source.endswith(f" (plugin {name})"))
             or (catalog_path is not None and source == str(catalog_path))
         ):
             return loaded.plugin.auth or None
-    providers = [loaded.plugin.auth for loaded in plugins if loaded.auth_for(scheme) is not None]
-    if len(providers) == 1:
-        return providers[0]
     return None
 
 
@@ -524,7 +639,17 @@ def _fetch_archive(
     auth: AuthConfig = None,
 ) -> Path:
     """Download and sha256-verify an archive through the shared :func:`~nexus_uav._src.assets.resolver.fetch` helper."""
-    return fetch_artifact(url, sha, cache_dir=downloads_root, timeout=timeout, auth=auth)
+    try:
+        return fetch_artifact(url, sha, cache_dir=downloads_root, timeout=timeout, auth=auth)
+    except RuntimeError as exc:
+        safe = sanitize_url(url)
+        if safe != url:
+            msg = str(exc).replace(url, safe)
+            parsed = urlparse(url)
+            if parsed.query:
+                msg = msg.replace(parsed.query, "<redacted>")
+            raise type(exc)(msg) from None
+        raise
 
 
 def image(
@@ -561,7 +686,7 @@ def image(
         if not (folder / "Image").is_file():
             effective_auth = auth if auth is not None else _resolve_plugin_auth(checked.source, urlparse(url).scheme)
             downloads_root = root / "_downloads"
-            logger.info(f"fetching the {NAME} image {url} -> {folder} (once per pin) ...")
+            logger.info(f"fetching the {NAME} image {sanitize_url(url)} -> {folder} (once per pin) ...")
             tar_path = _fetch_archive(url, sha, downloads_root, timeout=timeout, auth=effective_auth)
             staging = root / f"{sha}.partial"
             shutil.rmtree(staging, ignore_errors=True)
@@ -571,9 +696,14 @@ def image(
                     archive.extractall(staging, filter="data")
                 content = _flatten_single_wrapper_dir(staging)
                 if not any(p.is_file() for p in content.glob("*.ext4")):
-                    zst = sorted(p for p in content.glob("*.ext4.zst") if p.is_file())
-                    if zst:
-                        _expand(zst[0])
+                    zst_by_target = _dedupe_by_target(sorted(p for p in content.glob("*.ext4.zst") if p.is_file()))
+                    if len(zst_by_target) > 1:
+                        names = ", ".join(sorted(target.name for target in zst_by_target))
+                        raise ValueError(
+                            f"{checked.source}: archive holds multiple distinct .ext4.zst rootfs images ({names})"
+                        )
+                    if zst_by_target:
+                        _expand(next(iter(zst_by_target.values()))[0])
                 _image_files(content, checked.source)
                 if content is not staging:
                     for item in list(content.iterdir()):
@@ -596,9 +726,14 @@ def image(
                     with contextlib.suppress(OSError):
                         downloads_root.rmdir()
         elif not any(p.is_file() for p in folder.glob("*.ext4")):
-            zst = sorted(p for p in folder.glob("*.ext4.zst") if p.is_file())
-            if zst:
-                _expand(zst[0])
+            zst_by_target = _dedupe_by_target(sorted(p for p in folder.glob("*.ext4.zst") if p.is_file()))
+            if len(zst_by_target) > 1:
+                names = ", ".join(sorted(target.name for target in zst_by_target))
+                raise ValueError(
+                    f"{checked.source}: {folder} holds multiple distinct .ext4.zst rootfs images ({names})"
+                )
+            if zst_by_target:
+                _expand(next(iter(zst_by_target.values()))[0])
     return _image_files(folder, checked.source)
 
 
@@ -705,57 +840,51 @@ class QemuArm64Peer(ProcessPeer):
         return {LINE: self.autopilot} if self.autopilot else {}
 
     def bind_run(self, ctx: Any) -> None:
-        """Bind a Python-constructed :class:`QemuArm64Peer` to the run's pin, instance, log dir, and serial link."""
-        init_state = (
-            self._init_image,
-            self._init_pin,
-            self._init_log_dir,
-            self._init_serial,
-            self._init_forwards,
-            self._init_ssh_port,
-            self._init_boot_timeout,
-            self._init_cache,
-            self._init_auth,
-            self._explicit_instance,
-        )
-        if self._init_pin is not None:
-            pin = ctx.pin if ctx.pin is not None else self._init_pin
-        elif self._init_image is not None:
-            pin = None
-        else:
-            pin = ctx.pin
-        log_dir = self._init_log_dir if self._init_log_dir is not None else ctx.run_dir
-        serial = (
-            dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else None)
-        )
+        """Bind a Python-constructed :class:`QemuArm64Peer` atomically to the run's pin, instance, log dir, and serial link."""
+        if self.alive() or self._starting:
+            raise RuntimeError(f"cannot rebind a running {type(self).__name__}")
         bound = check_instance(ctx.run_instance, owner=NAME)
-        assert bound is not None
-        self.__init__(
-            image=self._init_image,
-            pin=pin,
-            instance=bound,
-            log_dir=log_dir,
-            serial=serial,
-            autopilot=self.autopilot,
-            label=self.label,
-            forwards=self._init_forwards,
-            ssh_port=self._init_ssh_port,
-            boot_timeout=self._init_boot_timeout,
-            cache=self._init_cache,
-            auth=self._init_auth,
-        )
-        (
-            self._init_image,
-            self._init_pin,
-            self._init_log_dir,
-            self._init_serial,
-            self._init_forwards,
-            self._init_ssh_port,
-            self._init_boot_timeout,
-            self._init_cache,
-            self._init_auth,
-            self._explicit_instance,
-        ) = init_state
+        if bound is None:
+            raise ValueError(f"{NAME} instance must be an integer in 0..{COUNT - 1}, got None")
+        for link_name, fwd in self._forwards.items():
+            _check_instance_port(fwd.host_port, bound, label=f"forward {link_name!r} host_port")
+        if self._init_pin is not None:
+            raw_pin = ctx.pin if ctx.pin is not None else self._init_pin
+        elif self._init_image is not None:
+            raw_pin = None
+        else:
+            raw_pin = ctx.pin
+        if raw_pin is not None and not isinstance(raw_pin, PeerPin):
+            raise TypeError(f"pin must be a PeerPin or None, got {type(raw_pin).__name__}")
+        resolved_pin: PeerPin | None
+        if raw_pin is not None:
+            resolved_pin = check_pin(raw_pin)
+        elif self._init_image is not None:
+            resolved_pin = check_pin(PeerPin(ref=self._init_image, source="image"))
+        else:
+            resolved_pin = None
+        log_dir = self._init_log_dir if self._init_log_dir is not None else ctx.run_dir
+        ends = dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else {})
+        checked_serial = _check_serial_end(ends.get(LINE)) if LINE in ends else None
+        if log_dir is not None:
+            if resolved_pin is None:
+                raise ValueError(
+                    f"no image or pin configured for {NAME}: pass image=..., --peer {NAME}=<dir-or-url@sha256>, "
+                    f"`pins.{NAME}` in nexus.catalog.yaml, or {pins.variable(NAME)}"
+                )
+            if self.autopilot is not None and LINE not in ends:
+                raise ValueError(
+                    f"{NAME} peer has no wired serial line {LINE!r}; attach a target flight controller peer such as "
+                    f"{self.autopilot!r} or pass autopilot=None"
+                )
+        self.instance = bound
+        self.pin = resolved_pin
+        self.serial_end = checked_serial
+        if log_dir is not None:
+            self._set_log_dir(log_dir)
+        else:
+            self.dir = None
+            self.log_path = None
 
     def __init__(
         self,
@@ -874,7 +1003,7 @@ class QemuArm64Peer(ProcessPeer):
             "boot_timeout": self.boot_timeout,
         }
         if self.image is not None:
-            out["image"] = self.image
+            out["image"] = sanitize_pin_ref(self.image)
         if self.autopilot is not None:
             out["autopilot"] = self.autopilot
         if self.label is not None:
@@ -945,6 +1074,7 @@ __all__ = [
     "FETCH_TIMEOUT",
     "LINE",
     "NAME",
+    "RESERVED_PORT_NAMES",
     "SSH_PORT",
     "PortForward",
     "QemuArm64Peer",

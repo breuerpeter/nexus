@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
-from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.pins import PeerPin, sanitize_pin_ref
 
 from .catalog import CatalogSource, PresetSpec
 from .models import AssetRef, LayerRef, Output, Runtime, _Base
@@ -168,6 +168,37 @@ class TestedConfig(_Base):
     # and its attributes' values, so a recording says it flew a fake or a stand-in.
     declarations: list[dict[str, Any]] = Field(default_factory=list)
     peers: dict[str, PeerPin] = Field(default_factory=dict)  # each started peer's pin, by the peer's name
+
+    @field_validator("peers", mode="before")
+    @classmethod
+    def _sanitize_peers(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        cleaned: dict[Any, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, PeerPin):
+                safe_ref = sanitize_pin_ref(item.ref)
+                safe_artifacts = {k: sanitize_pin_ref(v) for k, v in item.artifacts.items()}
+                cleaned[key] = (
+                    item.model_copy(update={"ref": safe_ref, "artifacts": safe_artifacts}).with_project_origin(
+                        item.from_project
+                    )
+                    if safe_ref != item.ref or safe_artifacts != item.artifacts
+                    else item
+                )
+            elif isinstance(item, Mapping):
+                entry = dict(item)
+                if isinstance(entry.get("ref"), str):
+                    entry["ref"] = sanitize_pin_ref(entry["ref"])
+                if isinstance(entry.get("artifacts"), Mapping):
+                    entry["artifacts"] = {
+                        k: sanitize_pin_ref(v) if isinstance(v, str) else v for k, v in entry["artifacts"].items()
+                    }
+                cleaned[key] = entry
+            else:
+                cleaned[key] = item
+        return cleaned
+
     # Configured peer names turned off by run arguments for this run (sorted), so an external process stands behind them.
     disabled_peers: list[str] = Field(default_factory=list)
     scene: str

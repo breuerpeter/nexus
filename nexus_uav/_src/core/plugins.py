@@ -371,13 +371,9 @@ def discover_plugins() -> tuple[LoadedPlugin, ...]:
     return result
 
 
-_PEER_ALIASES: Mapping[str, str] = MappingProxyType({"qemu": "qemu_arm64"})
-
-
 def canonical_peer_name(name: str) -> str:
-    """Return the normalized peer key name, expanding short aliases such as ``qemu`` to ``qemu_arm64``."""
-    stripped = name.strip()
-    return _PEER_ALIASES.get(stripped, stripped)
+    """Return the normalized peer key name."""
+    return name.strip()
 
 
 def merged_registry_entries() -> Mapping[str, Target]:

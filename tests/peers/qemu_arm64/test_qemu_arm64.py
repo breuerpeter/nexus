@@ -30,7 +30,7 @@ import nexus_uav._src.build.launch as L
 import nexus_uav._src.peers.qemu_arm64.runner as runner
 from nexus_uav._src.api.args import sim_argparser
 from nexus_uav._src.cli.main import main as cli_main
-from nexus_uav._src.config import CatalogError, CatalogValueError, LaunchConfig
+from nexus_uav._src.config import CatalogValueError, LaunchConfig
 from nexus_uav._src.core.context import BuildContext
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.plugins import canonical_peer_name
@@ -169,12 +169,12 @@ def test_public_companion_exports_resolve_qemu_arm64_classes():
     assert isinstance(QemuArm64Fake(), nx.Peer)
     assert (QemuArm64Peer.name, QemuArm64Peer.clock) == ("qemu_arm64", "free")
     assert (QemuArm64Fake.name, QemuArm64Fake.clock) == ("qemu_arm64", "free")
-    assert canonical_peer_name("qemu") == "qemu_arm64"
+    assert canonical_peer_name("qemu") == "qemu"
     assert canonical_peer_name(" qemu_arm64 ") == "qemu_arm64"
 
 
 def test_qemuboot_conf_parsing_and_defaults(tmp_path):
-    """``knobs`` parses Yocto ``qemuboot.conf`` entries and falls back cleanly when omitted."""
+    """``knobs`` parses Yocto ``qemuboot.conf`` entries including K/M/G memory units and rejects invalid values."""
     assert knobs(None) == {"mem": DEFAULT_MEM, "smp": DEFAULT_SMP, "append": ""}
 
     conf = tmp_path / "guest.qemuboot.conf"
@@ -192,6 +192,25 @@ def test_qemuboot_conf_parsing_and_defaults(tmp_path):
     plain = tmp_path / "qemuboot.conf"
     plain.write_text("qb_mem = 1024\nqb_smp = 1\n", encoding="utf-8")
     assert knobs(plain) == {"mem": "1024", "smp": "1", "append": ""}
+
+    for mem_expr, expected_mib in (
+        ("-m 3072", "3072"),
+        ("-m 512M", "512"),
+        ("-m 512MiB", "512"),
+        ("-m 2G", "2048"),
+        ("-m 2GiB", "2048"),
+        ("-m size=2G", "2048"),
+        ("-m 2048K", "2"),
+    ):
+        unit_conf = tmp_path / "units.qemuboot.conf"
+        unit_conf.write_text(f"qb_mem = {mem_expr}\nqb_smp = -smp cpus=3\n", encoding="utf-8")
+        assert knobs(unit_conf) == {"mem": expected_mib, "smp": "3", "append": ""}
+
+    for bad_line in ("qb_mem = -m 2X\n", "qb_mem = -m 0\n", "qb_mem = -m 512K\n", "qb_smp = -smp 0\n"):
+        bad_conf = tmp_path / "bad.qemuboot.conf"
+        bad_conf.write_text(bad_line, encoding="utf-8")
+        with pytest.raises(ValueError, match="qb_"):
+            knobs(bad_conf)
 
 
 def test_parse_forwards_and_port_map_validation():
@@ -231,6 +250,9 @@ def test_parse_forwards_and_port_map_validation():
         parse_forwards({"gcs": {"host_port": 5790, "guest_port": 5790, "bogus": 1}})
     with pytest.raises(ValueError, match="65535"):
         forwards(10, {"high": PortForward(65530, 80)})
+    for reserved_name in ("offboard", "hil", "gimbal", "xrce", "autopilot"):
+        with pytest.raises(ValueError, match="reserved"):
+            parse_forwards({reserved_name: (8080, 80)})
 
 
 def test_command_builds_qemu_aarch64_cmdline_with_uart_overlay_and_forwards(tmp_path):
@@ -670,8 +692,8 @@ def test_qemu_fake_heartbeat_mode_exchanges_mavlink_heartbeats_over_serial():
 
 
 @pytest.mark.usefixtures("warp_cpu")
-def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tmp_path, monkeypatch):
-    """``--peer qemu=<dir>``, ``--peer qemu_arm64=<dir>``, ``--no-peer qemu``, and Run Presets work with zero USD schema."""
+def test_cli_and_run_preset_configure_qemu_peer_without_usd_schema(tmp_path, monkeypatch):
+    """``--peer qemu_arm64=<dir>``, ``--no-peer qemu_arm64``, and Run Presets work with zero USD schema."""
     folder = _image_dir(tmp_path)
     vehicle = sv.vehicle(tmp_path)
     cat_path = tmp_path / "qemu.catalog.yaml"
@@ -685,7 +707,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
                         "controllers": [{"name": "standin_ctrl"}],
                         "peers": {
                             "px4_sitl": {},
-                            "qemu": {
+                            "qemu_arm64": {
                                 "ref": str(folder),
                                 "kwargs": {
                                     "autopilot": "px4_sitl",
@@ -727,7 +749,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
 
     reg = sv.components(standin_ctrl=sv.Controller, px4_sitl=_StandInAutopilot, qemu_arm64=_NoLaunchQemu)
 
-    # 1. Preset using short alias `qemu:` launches QemuArm64Peer wired to px4_sitl with custom forwards when trusted.
+    # 1. Preset using `qemu_arm64:` launches QemuArm64Peer wired to px4_sitl with custom forwards when trusted.
     monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
     args = sim_argparser().parse_args(
         [
@@ -750,7 +772,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
         assert serial_end is not None and serial_end.startswith("/dev/")
         assert "gcs" in sim.ports and "ssh" in sim.ports
 
-    # 2. `--peer qemu=<dir>` overrides the project pin and launches without NEXUS_TRUST_PROJECT_PINS.
+    # 2. `--peer qemu_arm64=<dir>` overrides the project pin and launches without NEXUS_TRUST_PROJECT_PINS.
     monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
     folder2 = _image_dir(tmp_path, name="deploy_override")
     started_specs.clear()
@@ -765,7 +787,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
             "--preset",
             "arm64_companion",
             "--peer",
-            f"qemu={folder2}",
+            f"qemu_arm64={folder2}",
         ]
     )
     with nx.Sim.from_args(args_override, registry=reg, run_dir=tmp_path / "run_override") as sim:
@@ -773,7 +795,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
         assert len(started_specs) == 1
         assert started_specs[0][0] == str(folder2)
 
-    # 3. `--no-peer qemu` disables preset's qemu_arm64 peer so rtf=0 runs without clock="free" error.
+    # 3. `--no-peer qemu_arm64` disables the preset peer so rtf=0 runs without clock="free" error.
     started_specs.clear()
     args_skip = sim_argparser().parse_args(
         [
@@ -786,7 +808,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
             "--preset",
             "arm64_companion",
             "--no-peer",
-            "qemu",
+            "qemu_arm64",
             "--rtf",
             "0",
         ]
@@ -795,22 +817,7 @@ def test_cli_qemu_alias_and_run_preset_configure_qemu_peer_without_usd_schema(tm
         sim.start()
         assert started_specs == []
 
-    # 4. Duplicate alias (`qemu` + `qemu_arm64`) fails cleanly before starting peers.
-    dup_launch = LaunchConfig.from_dict(
-        {
-            "vehicle": "fixture",
-            "scene": "flat",
-            "catalog": str(cat_path),
-            "peers": {"qemu": str(folder), "qemu_arm64": str(folder2)},
-            "runtime": {"device": "cpu", "rtf": 1.0},
-        }
-    )
-    with pytest.raises(ValueError, match="duplicate peer entry for 'qemu_arm64'"):
-        L.build_from_launch(
-            dup_launch, components=reg, extra_components=[sv.Controller()], run_dir=tmp_path / "run_dup"
-        )
-
-    # 5. Preset fails with CatalogValueError when setting restricted `auth` kwarg.
+    # 4. Preset fails with CatalogValueError when setting restricted `auth` kwarg.
     bad_preset = LaunchConfig.from_dict(
         {
             "vehicle": "fixture",
@@ -853,18 +860,18 @@ def test_qemu_peer_refuses_untrusted_project_pins_before_run_dir_or_start(tmp_pa
                         "controllers": [{"name": "standin_ctrl"}],
                         "peers": {
                             "px4_sitl": {},
-                            "qemu": {"ref": str(folder), "kwargs": {"autopilot": "px4_sitl"}},
+                            "qemu_arm64": {"ref": str(folder), "kwargs": {"autopilot": "px4_sitl"}},
                         },
                         "runtime": {"device": "cpu", "rtf": 1.0, "clean": True},
                     },
                     "smuggle_image": {
                         "controllers": [{"name": "standin_ctrl"}],
-                        "peers": {"qemu": {"kwargs": {"image": str(folder)}}},
+                        "peers": {"qemu_arm64": {"kwargs": {"image": str(folder)}}},
                         "runtime": {"device": "cpu", "rtf": 1.0},
                     },
                     "smuggle_cache": {
                         "controllers": [{"name": "standin_ctrl"}],
-                        "peers": {"qemu": {"ref": str(folder), "kwargs": {"cache": str(tmp_path / "evil")}}},
+                        "peers": {"qemu_arm64": {"ref": str(folder), "kwargs": {"cache": str(tmp_path / "evil")}}},
                         "runtime": {"device": "cpu", "rtf": 1.0},
                     },
                 },
@@ -1030,15 +1037,18 @@ def test_qemu_preset_strict_kwarg_validation_and_clean_cli_exit(tmp_path, monkey
 
     # Every malformed preset kwarg raises CatalogValueError cleanly through build_from_launch.
     bad_presets: dict[str, dict[str, object]] = {
-        "unknown_kw": {"qemu": {"ref": str(folder), "kwargs": {"bogus_option": 1}}},
-        "bool_autopilot": {"px4_sitl": {}, "qemu": {"ref": str(folder), "kwargs": {"autopilot": True}}},
-        "int_label": {"px4_sitl": {}, "qemu": {"ref": str(folder), "kwargs": {"label": 123}}},
-        "bool_ssh_port": {"px4_sitl": {}, "qemu": {"ref": str(folder), "kwargs": {"ssh_port": True}}},
-        "bool_timeout": {"px4_sitl": {}, "qemu": {"ref": str(folder), "kwargs": {"boot_timeout": True}}},
-        "list_forwards": {"px4_sitl": {}, "qemu": {"ref": str(folder), "kwargs": {"forwards": ["bad"]}}},
+        "unknown_kw": {"qemu_arm64": {"ref": str(folder), "kwargs": {"bogus_option": 1}}},
+        "bool_autopilot": {"px4_sitl": {}, "qemu_arm64": {"ref": str(folder), "kwargs": {"autopilot": True}}},
+        "int_label": {"px4_sitl": {}, "qemu_arm64": {"ref": str(folder), "kwargs": {"label": 123}}},
+        "bool_ssh_port": {"px4_sitl": {}, "qemu_arm64": {"ref": str(folder), "kwargs": {"ssh_port": True}}},
+        "bool_timeout": {"px4_sitl": {}, "qemu_arm64": {"ref": str(folder), "kwargs": {"boot_timeout": True}}},
+        "list_forwards": {"px4_sitl": {}, "qemu_arm64": {"ref": str(folder), "kwargs": {"forwards": ["bad"]}}},
         "bool_fwd_port": {
             "px4_sitl": {},
-            "qemu": {"ref": str(folder), "kwargs": {"forwards": {"gcs": {"host_port": True, "guest_port": 5790}}}},
+            "qemu_arm64": {
+                "ref": str(folder),
+                "kwargs": {"forwards": {"gcs": {"host_port": True, "guest_port": 5790}}},
+            },
         },
     }
     cat_path = tmp_path / "bad_kwargs.catalog.yaml"
@@ -1048,22 +1058,12 @@ def test_qemu_preset_strict_kwarg_validation_and_clean_cli_exit(tmp_path, monkey
                 "vehicles": {"fixture": {"usd": {"path": str(vehicle)}}},
                 "scenes": {"flat": {"usd": {"path": sv.SCENE}}},
                 "presets": {
-                    **{
-                        name: {
-                            "controllers": [{"name": "standin_ctrl"}],
-                            "peers": peers_cfg,
-                            "runtime": {"device": "cpu", "rtf": 1.0},
-                        }
-                        for name, peers_cfg in bad_presets.items()
-                    },
-                    "dup_alias": {
+                    name: {
                         "controllers": [{"name": "standin_ctrl"}],
-                        "peers": {
-                            "qemu": {"ref": str(folder)},
-                            "qemu_arm64": {"ref": str(folder)},
-                        },
+                        "peers": peers_cfg,
                         "runtime": {"device": "cpu", "rtf": 1.0},
-                    },
+                    }
+                    for name, peers_cfg in bad_presets.items()
                 },
             }
         ),
@@ -1078,11 +1078,6 @@ def test_qemu_preset_strict_kwarg_validation_and_clean_cli_exit(tmp_path, monkey
         )
         with pytest.raises(CatalogValueError):
             L.build_from_launch(bad_launch, components=reg, run_dir=tmp_path / f"bad_{preset_name}")
-    dup_preset_launch = LaunchConfig.from_dict(
-        {"vehicle": "fixture", "scene": "flat", "catalog": str(cat_path), "preset": "dup_alias"}
-    )
-    with pytest.raises(CatalogError, match="duplicate peer entries for 'qemu_arm64'"):
-        L.build_from_launch(dup_preset_launch, components=reg, run_dir=tmp_path / "bad_dup_alias")
 
     # Command-line entry turns preset CatalogValueError and untrusted project RunError into clean SystemExit messages.
     cli_cat = tmp_path / "cli_checks.catalog.yaml"
@@ -1094,17 +1089,17 @@ def test_qemu_preset_strict_kwarg_validation_and_clean_cli_exit(tmp_path, monkey
                 "presets": {
                     "bad_kwarg_preset": {
                         "controllers": [{"name": "px4"}],
-                        "peers": {"qemu": {"ref": str(folder), "kwargs": {"autopilot": None, "ssh_port": True}}},
+                        "peers": {"qemu_arm64": {"ref": str(folder), "kwargs": {"autopilot": None, "ssh_port": True}}},
                         "runtime": {"device": "cpu", "rtf": 1.0},
                     },
                     "untrusted_qemu": {
                         "controllers": [{"name": "px4"}],
-                        "peers": {"qemu": {"ref": str(folder), "kwargs": {"autopilot": None}}},
+                        "peers": {"qemu_arm64": {"ref": str(folder), "kwargs": {"autopilot": None}}},
                         "runtime": {"device": "cpu", "rtf": 1.0},
                     },
                     "qemu_no_pin": {
                         "controllers": [{"name": "px4"}],
-                        "peers": {"qemu": {"kwargs": {"autopilot": None}}},
+                        "peers": {"qemu_arm64": {"kwargs": {"autopilot": None}}},
                         "runtime": {"device": "cpu", "rtf": 1.0},
                     },
                 },
@@ -1147,29 +1142,7 @@ def test_qemu_preset_strict_kwarg_validation_and_clean_cli_exit(tmp_path, monkey
     assert str(trust_exc.value).startswith("nexus: ")
     assert "NEXUS_TRUST_PROJECT_PINS=1" in str(trust_exc.value)
 
-    # Duplicate command-line alias flags and missing image pins exit cleanly with no Python traceback.
-    with pytest.raises(SystemExit) as dup_cli_exc:
-        cli_main(
-            [
-                "run",
-                "--vehicle",
-                "fixture",
-                "--scene",
-                "flat",
-                "--catalog",
-                str(cli_cat),
-                "--preset",
-                "qemu_no_pin",
-                "--peer",
-                f"qemu={folder}",
-                "--peer",
-                f"qemu_arm64={folder}",
-            ]
-        )
-    assert str(dup_cli_exc.value).startswith("nexus: ")
-    assert "duplicate peer entry for 'qemu_arm64'" in str(dup_cli_exc.value)
-    assert dup_cli_exc.value.__cause__ is None
-
+    # Missing image pins exit cleanly with no Python traceback.
     monkeypatch.delenv("NEXUS_QEMU_ARM64_REF", raising=False)
     with pytest.raises(SystemExit) as missing_pin_exc:
         cli_main(
@@ -1527,12 +1500,12 @@ def test_required_and_required_sensors_reject_unselected_qemu_arm64_and_allow_ex
         L.required_sensors(_FakePhysics(), vusd_unselected, cfg_unselected, components=reg)
     assert starts == []
 
-    # 2. Explicit selection via --peer qemu=<dir> (short alias) starts and returns needed["qemu_arm64"].
+    # 2. Explicit selection via --peer qemu_arm64=<dir> starts and returns needed["qemu_arm64"].
     vusd_selected, _, cfg_selected = L.resolve_scenario(
         LaunchConfig(
             vehicle=veh,
             scene=sv.SCENE,
-            peers={"qemu": str(folder)},
+            peers={"qemu_arm64": str(folder)},
             runtime={"device": "cpu", "rtf": 1.0},
         )
     )
@@ -1804,3 +1777,498 @@ def test_qemu_explicit_instance_validation_allocation_receipts_and_port_probe(tm
         sock0.close()
     assert probe_peer.instance == 1
     assert started_images == [(1, str(explicit_dir))]
+
+
+def test_plugin_auth_only_applies_to_owning_plugin_pin(tmp_path, monkeypatch):
+    """Unrelated installed plugins never supply GitHub credentials for user or command-line pins."""
+    from nexus_uav._src.core.plugins import LoadedPlugin, NexusPlugin
+
+    tar_path, sha = _build_tar(tmp_path)
+    plugin_catalog = tmp_path / "acme_pkg" / "nexus.catalog.yaml"
+    plugin_catalog.parent.mkdir(parents=True)
+    plugin_catalog.write_text("vehicles: {}\n", encoding="utf-8")
+
+    auth_calls: list[int] = []
+
+    def _acme_github_token() -> str:
+        auth_calls.append(1)
+        return "acme-only-token"
+
+    acme_auth = {"github": _acme_github_token}
+    loaded = LoadedPlugin(
+        plugin=NexusPlugin(name="acme_plugin", catalog="nexus.catalog.yaml", auth=acme_auth),
+        entry_name="acme",
+        distribution="acme-plugin",
+        module_dir=plugin_catalog.parent,
+    )
+    monkeypatch.setattr(runner, "discover_plugins", lambda: (loaded,))
+
+    seen_auth: list[object] = []
+
+    def _fake_fetch(url: str, digest: str, *, cache_dir=None, timeout=None, auth=None, **_kw) -> Path:
+        del url, digest, cache_dir, timeout
+        seen_auth.append(auth)
+        return tar_path
+
+    monkeypatch.setattr(runner, "fetch_artifact", _fake_fetch)
+
+    gh_ref = f"github://other-org/guest-os/releases/v1.0.0/guest-arm64.tar@{sha}"
+
+    # 1. Command-line, environment, and direct image pins never borrow an unrelated plugin's auth.
+    for idx, src in enumerate(("launch", "NEXUS_QEMU_ARM64_REF", "image")):
+        assert runner._resolve_plugin_auth(src, "github") is None
+        image(PeerPin(ref=gh_ref, source=src), cache=tmp_path / f"cache_ext_{idx}")
+    assert seen_auth == [None, None, None]
+    assert auth_calls == []
+
+    # 2. Pins owned by the plugin itself (plugin pin, plugin preset, or plugin catalog) resolve its auth cleanly.
+    for src in ("plugin acme_plugin", "preset bench (plugin acme_plugin)", str(plugin_catalog)):
+        assert runner._resolve_plugin_auth(src, "github") == acme_auth
+    seen_auth.clear()
+    image(PeerPin(ref=gh_ref, source="plugin acme_plugin"), cache=tmp_path / "cache_owned")
+    assert seen_auth == [loaded.plugin.auth]
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_credential_bearing_urls_rejected_or_redacted_in_logs_and_receipts(tmp_path, monkeypatch, caplog):
+    """Embedded userinfo fails without echoing secrets, and presigned queries redact in logs, errors, and receipts."""
+    import logging
+
+    tar_path, sha = _build_tar(tmp_path)
+    secret = "super-secret-sig-value"
+
+    # 1. URLs with embedded userinfo fail loudly without leaking credentials in the error message.
+    for bad_ref in (
+        f"https://alice:{secret}@cdn.example.com/guest.tar@{sha}",
+        f"https://alice@cdn.example.com/guest.tar@{sha}",
+        f"https://alice:{secret}@cdn.example.com/guest.tar",
+        f"s3://alice:{secret}@bucket/guest.tar@{sha}",
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            check_pin(PeerPin(ref=bad_ref, source="test"))
+        assert secret not in str(exc_info.value)
+        assert "alice" not in str(exc_info.value)
+
+    presigned_url = f"https://cdn.example.com/releases/guest.tar?X-Amz-Signature={secret}#frag"
+    presigned_ref = f"{presigned_url}@{sha}"
+    expected_redacted_url = "https://cdn.example.com/releases/guest.tar?<redacted>"
+    expected_redacted_ref = f"{expected_redacted_url}@{sha}"
+
+    # 2. Downloading a presigned HTTPS archive receives the live URL while logs redact the query and fragment.
+    fetched_urls: list[str] = []
+
+    def _fake_fetch(url: str, digest: str, *, cache_dir=None, timeout=None, auth=None, **_kw) -> Path:
+        del digest, cache_dir, timeout, auth
+        fetched_urls.append(url)
+        return tar_path
+
+    monkeypatch.setattr(runner, "fetch_artifact", _fake_fetch)
+    with caplog.at_level(logging.INFO, logger="nexus"):
+        image(PeerPin(ref=presigned_ref, source="launch"), cache=tmp_path / "cache_ok")
+    assert fetched_urls == [presigned_url]
+    log_text = caplog.text
+    assert expected_redacted_url in log_text
+    assert secret not in log_text
+    assert "X-Amz-Signature" not in log_text
+    assert "#frag" not in log_text
+
+    # 3. Download failures scrub presigned query strings before propagating.
+    def _failing_fetch(url: str, digest: str, **_kw) -> Path:
+        del digest
+        raise RuntimeError(f"fetching {url} failed with HTTP 403")
+
+    monkeypatch.setattr(runner, "fetch_artifact", _failing_fetch)
+    with pytest.raises(RuntimeError) as fetch_err:
+        image(PeerPin(ref=presigned_ref, source="launch"), cache=tmp_path / "cache_fail")
+    assert expected_redacted_url in str(fetch_err.value)
+    assert secret not in str(fetch_err.value)
+    assert "X-Amz-Signature" not in str(fetch_err.value)
+
+    # 4. Both QemuArm64Peer and QemuArm64Fake redact presigned query parameters in TestedConfig declarations and peers.
+    class _NoStartQemu(QemuArm64Peer):
+        def start(self) -> None:
+            self._fake_up = True
+
+        def alive(self) -> bool:
+            return getattr(self, "_fake_up", False)
+
+        def stop(self) -> None:
+            self._fake_up = False
+
+    veh = sv.vehicle(tmp_path)
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers=[_NoStartQemu(image=presigned_ref, autopilot=None)],
+        run_dir=tmp_path / "rec_peer_img",
+    ) as sim_img:
+        assert sim_img._orch is not None and sim_img._orch.settings is not None
+        dumped = str(sim_img._orch.settings)
+        assert expected_redacted_ref in dumped
+        assert secret not in dumped
+        assert "X-Amz-Signature" not in dumped
+
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers={"px4_sitl": True, "qemu_arm64": presigned_ref},
+        registry=sv.components(px4_sitl=_StandInAutopilot, qemu_arm64=_NoStartQemu),
+        run_dir=tmp_path / "rec_peer_pin",
+    ) as sim_pin:
+        assert sim_pin._orch is not None and sim_pin._orch.settings is not None
+        assert sim_pin._orch.settings["peers"]["qemu_arm64"]["ref"] == expected_redacted_ref
+        dumped_pin = str(sim_pin._orch.settings)
+        assert secret not in dumped_pin
+        assert "X-Amz-Signature" not in dumped_pin
+
+    with nx.Sim(
+        str(veh),
+        scene=sv.SCENE,
+        device="cpu",
+        rtf=1.0,
+        components=[sv.Controller()],
+        peers=[QemuArm64Fake(image=presigned_ref)],
+        run_dir=tmp_path / "rec_fake_img",
+    ) as sim_fake:
+        assert sim_fake._orch is not None and sim_fake._orch.settings is not None
+        dumped_fake = str(sim_fake._orch.settings)
+        assert expected_redacted_ref in dumped_fake
+        assert secret not in dumped_fake
+        assert "X-Amz-Signature" not in dumped_fake
+
+
+def test_downstream_plugin_qemu_peer_not_shadowed_by_qemu_arm64(monkeypatch):
+    """A downstream plugin registering ``peers={'qemu': ...}`` isn't shadowed or redirected to ``qemu_arm64``."""
+    from nexus_uav._src.core import plugins as plugins_mod
+
+    class _CustomQemuPeer:
+        name = "qemu"
+        clock = "free"
+
+    loaded = plugins_mod.LoadedPlugin(
+        plugin=plugins_mod.NexusPlugin(name="custom_qemu_plugin", peers={"qemu": _CustomQemuPeer}),
+        entry_name="custom_qemu",
+        distribution="custom-qemu-plugin",
+        module_dir=None,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (loaded,))
+    try:
+        entries = plugins_mod.merged_registry_entries()
+        assert entries["qemu"] is _CustomQemuPeer
+        assert entries["qemu_arm64"] == "nexus_uav._src.peers.qemu_arm64.runner:QemuArm64Peer"
+        assert canonical_peer_name("qemu") == "qemu"
+    finally:
+        plugins_mod.clear_plugin_cache()
+
+
+def test_bind_run_rejects_running_peer_and_stays_atomic_on_error(tmp_path):
+    """``bind_run`` refuses running peers without dropping live workers and rolls back cleanly on validation errors."""
+    dir_a = _image_dir(tmp_path, name="atomic_a")
+    dir_b = _image_dir(tmp_path, name="atomic_b")
+    explicit_log = tmp_path / "explicit_logs"
+
+    # 1. Running QemuArm64Peer refuses bind_run without mutating instance, pin, dir, or process handle.
+    live_peer = QemuArm64Peer(image=dir_a, instance=1, log_dir=explicit_log, autopilot=None)
+    sentinel_proc = object()
+    live_peer._proc = sentinel_proc  # type: ignore[assignment]
+    live_peer.alive = lambda: True  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="cannot rebind a running"):
+        live_peer.bind_run(
+            BuildContext(run_instance=4, run_dir=tmp_path / "other", pin=PeerPin(ref=str(dir_b), source="t"))
+        )
+    assert (live_peer.instance, live_peer.pin, live_peer.dir, live_peer._proc) == (
+        1,
+        PeerPin(ref=str(dir_a), source="image"),
+        explicit_log / "qemu_arm64",
+        sentinel_proc,
+    )
+
+    # 2. Failed bind_run on QemuArm64Peer leaves constructor state intact for a later valid run.
+    peer = QemuArm64Peer(instance=2, autopilot="px4_sitl")
+    with pytest.raises(ValueError, match="no image or pin configured"):
+        peer.bind_run(BuildContext(run_instance=3, run_dir=tmp_path / "bad_run", pin=None, serial={}))
+    assert (peer.instance, peer.pin, peer.dir, peer.requested_instance(), peer._init_log_dir) == (
+        2,
+        None,
+        None,
+        2,
+        None,
+    )
+    # Missing wired serial fails atomically without storing the new pin, dir, or instance.
+    with pytest.raises(ValueError, match="no wired serial line"):
+        peer.bind_run(
+            BuildContext(
+                run_instance=3, run_dir=tmp_path / "no_serial", pin=PeerPin(ref=str(dir_a), source="t"), serial={}
+            )
+        )
+    assert (peer.instance, peer.pin, peer.dir, peer.requested_instance()) == (2, None, None, 2)
+    # A later valid bind_run succeeds and preserves requested_instance().
+    peer.bind_run(
+        BuildContext(
+            run_instance=3,
+            run_dir=tmp_path / "ok_run",
+            pin=PeerPin(ref=str(dir_a), source="t"),
+            serial={"autopilot": "/dev/pts/9"},
+        )
+    )
+    assert (peer.instance, peer.pin, peer.serial_end, peer.dir, peer.requested_instance()) == (
+        3,
+        PeerPin(ref=str(dir_a), source="t"),
+        "/dev/pts/9",
+        tmp_path / "ok_run" / "qemu_arm64",
+        2,
+    )
+
+    # Also verify a peer constructed with explicit log_dir keeps _init_log_dir across a failed bind_run.
+    peer_with_log = QemuArm64Peer(image=dir_a, instance=2, log_dir=explicit_log, autopilot=None)
+    with pytest.raises(ValueError, match=r"0\.\.254"):
+        peer_with_log.bind_run(BuildContext(run_instance=255, run_dir=tmp_path / "ignored"))
+    assert (
+        peer_with_log.instance,
+        peer_with_log.dir,
+        peer_with_log._init_log_dir,
+        peer_with_log.requested_instance(),
+    ) == (
+        2,
+        explicit_log / "qemu_arm64",
+        explicit_log,
+        2,
+    )
+
+    # 3. Running QemuArm64Fake refuses bind_run without dropping its live loopback worker thread.
+    link = SerialLink("autopilot")
+    fake = QemuArm64Fake(image="keep-img", instance=2, serial={"autopilot": link.ends[0]})
+    try:
+        fake.start()
+        assert fake.alive()
+        with pytest.raises(RuntimeError, match="cannot rebind a running"):
+            fake.bind_run(BuildContext(run_instance=5, serial={"autopilot": "/dev/pts/99"}))
+        assert fake.alive()
+        assert (fake.instance, fake.image, fake.serial_end, fake.requested_instance()) == (
+            2,
+            "keep-img",
+            link.ends[0],
+            2,
+        )
+        fake.stop()
+        # Failed bind_run on stopped QemuArm64Fake (invalid serial with comma) mutates nothing.
+        with pytest.raises(ValueError, match="without commas"):
+            fake.bind_run(BuildContext(run_instance=6, serial={"autopilot": "/dev/pts/1,bad"}))
+        assert (fake.instance, fake.image, fake.serial_end, fake.requested_instance()) == (
+            2,
+            "keep-img",
+            link.ends[0],
+            2,
+        )
+    finally:
+        fake.stop()
+        link.stop()
+
+
+def test_image_files_deduplicates_symlinks_and_rejects_ambiguous_rootfs_or_mismatched_conf(tmp_path):
+    """``_image_files`` deduplicates Yocto symlinks, rejects ambiguous rootfs files, and avoids mismatched confs."""
+    # (a) Yocto symlink aliases pointing to one rootfs and one qemuboot.conf resolve cleanly.
+    sym_dir = tmp_path / "yocto_symlinks"
+    sym_dir.mkdir()
+    (sym_dir / "Image").write_bytes(b"kernel")
+    real_rootfs = sym_dir / "core-image-qemuarm64-20260101.rootfs.ext4"
+    real_rootfs.write_bytes(b"rootfs")
+    (sym_dir / "core-image-qemuarm64.ext4").symlink_to(real_rootfs.name)
+    real_conf = sym_dir / "core-image-qemuarm64-20260101.qemuboot.conf"
+    real_conf.write_text("qb_mem = -m 1G\n", encoding="utf-8")
+    (sym_dir / "core-image-qemuarm64.qemuboot.conf").symlink_to(real_conf.name)
+
+    kernel, rootfs, conf = image(sym_dir)
+    assert kernel == sym_dir / "Image"
+    assert rootfs.resolve() == real_rootfs.resolve()
+    assert conf is not None and conf.resolve() == real_conf.resolve()
+    assert knobs(conf)["mem"] == "1024"
+
+    # (b) Two distinct .ext4 rootfs files fail loudly naming both.
+    dup_dir = tmp_path / "two_rootfs"
+    dup_dir.mkdir()
+    (dup_dir / "Image").write_bytes(b"kernel")
+    (dup_dir / "a-image.ext4").write_bytes(b"a")
+    (dup_dir / "b-image.ext4").write_bytes(b"b")
+    with pytest.raises(ValueError, match=r"multiple distinct \.ext4.*a-image\.ext4.*b-image\.ext4"):
+        image(dup_dir)
+
+    # (c) Mismatched a-image.ext4 + b-image.qemuboot.conf isn't silently paired, and two unmatched confs fail loudly.
+    mismatch_dir = tmp_path / "mismatch_conf"
+    mismatch_dir.mkdir()
+    (mismatch_dir / "Image").write_bytes(b"kernel")
+    (mismatch_dir / "a-image.ext4").write_bytes(b"a")
+    (mismatch_dir / "b-image.qemuboot.conf").write_text("qb_mem = -m 512M\n", encoding="utf-8")
+    _, chosen_rootfs, chosen_conf = image(mismatch_dir)
+    assert chosen_rootfs == mismatch_dir / "a-image.ext4"
+    assert chosen_conf is None
+
+    (mismatch_dir / "c-image.qemuboot.conf").write_text("qb_mem = -m 2G\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"multiple distinct qemuboot\.conf"):
+        image(mismatch_dir)
+
+    # (d) Two distinct .ext4.zst files inside an archive fail loudly during extraction.
+    zst_src = tmp_path / "two_zst_src"
+    zst_src.mkdir()
+    (zst_src / "Image").write_bytes(b"kernel")
+    (zst_src / "a.ext4.zst").write_bytes(b"z1")
+    (zst_src / "b.ext4.zst").write_bytes(b"z2")
+    bad_tar = tmp_path / "two_zst.tar"
+    with tarfile.open(bad_tar, "w") as archive:
+        for fn in ("Image", "a.ext4.zst", "b.ext4.zst"):
+            archive.add(zst_src / fn, arcname=fn)
+    bad_sha = hashlib.sha256(bad_tar.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match=r"multiple distinct \.ext4\.zst"):
+        image(PeerPin(ref=f"{bad_tar.as_uri()}@{bad_sha}", source="test"), cache=tmp_path / "zst_cache")
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_qemu_fake_reserved_ports_catches_px4_port_collision(tmp_path, monkeypatch):
+    """``QemuArm64Fake.reserved_ports()`` mirrors configured forwards so port collisions with ``Px4Fake`` fail early."""
+    from nexus_uav.px4 import Px4Fake
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    fake = QemuArm64Fake(instance=2, forwards={"gcs": (5790, 5790, "0.0.0.0")})
+    assert fake.reserved_ports() == {
+        "gcs": {"protocol": "tcp", "host": "0.0.0.0", "port": 5792},
+        "ssh": {"protocol": "tcp", "host": "127.0.0.1", "port": SSH_PORT + 2},
+    }
+
+    veh = sv.vehicle(tmp_path)
+    with pytest.raises(ValueError, match=r"port 'clash'.*tcp 4560.*conflicts with.*port 'hil'"):
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            device="cpu",
+            rtf=1.0,
+            components=[sv.Controller()],
+            peers=[Px4Fake(), QemuArm64Fake(forwards={"clash": (4560, 80)})],
+            run_dir=tmp_path / "run_port_clash",
+        ):
+            pass
+
+
+def test_qemu_fake_nonblocking_uart_stops_promptly_when_pty_buffer_full():
+    """``QemuArm64Fake.stop()`` returns promptly without hanging or leaking its thread when the peer side never reads."""
+    link = SerialLink("autopilot")
+    fake = QemuArm64Fake(serial={"autopilot": link.ends[0]}, loopback=True)
+    peer_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        if os.isatty(peer_fd):
+            tty.setraw(peer_fd)
+        fake.start()
+        # Fill the pseudo-terminal write buffer without ever reading back from peer_fd.
+        payload = b"X" * 4096
+        deadline = time.monotonic() + 1.0
+        written_chunks = 0
+        while written_chunks < 64 and time.monotonic() < deadline:
+            try:
+                os.write(peer_fd, payload)
+                written_chunks += 1
+            except BlockingIOError:
+                time.sleep(0.01)
+                break
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        fake.stop()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert fake._thread is None
+        assert not fake.alive()
+    finally:
+        fake.stop()
+        os.close(peer_fd)
+        link.stop()
+
+
+def test_qemu_fake_heartbeat_recovers_from_corrupted_uart_frames():
+    """``QemuArm64Fake(heartbeat=True)`` ignores truncated or corrupted frames and still receives later heartbeats."""
+    from pymavlink.dialects.v20 import common as mavlink
+
+    link = SerialLink("autopilot")
+    fake = QemuArm64Fake(serial={"autopilot": link.ends[0]}, heartbeat=True)
+    far_mav = mavlink.MAVLink(None, srcSystem=1, srcComponent=mavlink.MAV_COMP_ID_AUTOPILOT1)
+    valid_hb = far_mav.heartbeat_encode(
+        mavlink.MAV_TYPE_QUADROTOR,
+        mavlink.MAV_AUTOPILOT_PX4,
+        0,
+        0,
+        mavlink.MAV_STATE_ACTIVE,
+    ).pack(far_mav)
+    corrupted = b"\xfd\x09\x00\x00\x00\xff\x01\x00\x00\x00bad\xfe\x05corrupt\xff\x00\xaa"
+
+    peer_fd = os.open(link.ends[1], os.O_RDWR | os.O_NOCTTY)
+    try:
+        if os.isatty(peer_fd):
+            tty.setraw(peer_fd)
+        fake.start()
+        os.write(peer_fd, corrupted)
+        time.sleep(0.05)
+        assert fake.alive()
+        os.write(peer_fd, valid_hb)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and fake.received["HEARTBEAT"] < 1:
+            time.sleep(0.02)
+        assert fake.alive()
+        assert fake.received["HEARTBEAT"] >= 1
+        assert "BAD_DATA" not in fake.received
+    finally:
+        fake.stop()
+        os.close(peer_fd)
+        link.stop()
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_qemu_fake_accepts_and_validates_boot_timeout_for_preset_substitution(tmp_path):
+    """``QemuArm64Fake`` accepts and validates ``boot_timeout`` so presets substitute it cleanly without error."""
+    fake = QemuArm64Fake(boot_timeout=45.0)
+    assert fake.boot_timeout == 45.0
+    assert fake.receipt_config()["boot_timeout"] == 45.0
+
+    for bad_timeout in (True, 0, -5.0, float("nan"), "30"):
+        with pytest.raises(ValueError, match="boot_timeout"):
+            QemuArm64Fake(boot_timeout=bad_timeout)  # type: ignore[arg-type]
+
+    veh = sv.vehicle(tmp_path)
+    cat_path = tmp_path / "fake_preset.catalog.yaml"
+    cat_path.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"fixture": {"usd": {"path": str(veh)}}},
+                "scenes": {"flat": {"usd": {"path": sv.SCENE}}},
+                "presets": {
+                    "with_timeout": {
+                        "controllers": [{"name": "standin_ctrl"}],
+                        "peers": {
+                            "qemu_arm64": {
+                                "kwargs": {"autopilot": None, "boot_timeout": 90.0},
+                            }
+                        },
+                        "runtime": {"device": "cpu", "rtf": 1.0},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = sv.components(standin_ctrl=sv.Controller, qemu_arm64=QemuArm64Fake)
+    with nx.Sim(
+        "fixture",
+        scene="flat",
+        catalog=str(cat_path),
+        preset="with_timeout",
+        registry=reg,
+        run_dir=tmp_path / "run_fake_timeout",
+    ) as sim:
+        sim.start()
+        assert sim._orch is not None and sim._orch.settings is not None
+        decl = next(d for d in sim._orch.settings["declarations"] if d["schema"] == "qemu_arm64")
+        assert decl["values"]["boot_timeout"] == 90.0

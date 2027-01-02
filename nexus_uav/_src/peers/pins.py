@@ -9,9 +9,11 @@ peer states the form the value takes and checks it.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
@@ -22,8 +24,40 @@ if TYPE_CHECKING:
 
 _PEERS = Path(__file__).parent
 _RESERVED_KEYS = frozenset({"track"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TRUST_PROJECT_PINS_ENV = "NEXUS_TRUST_PROJECT_PINS"
 """Environment variable (``1``) opting in to executing project-catalog or project-preset peer pins on the host."""
+
+
+def sanitize_url(url: str) -> str:
+    """Strip userinfo, redact query strings, and drop fragments from a URL before logging or recording in receipts."""
+    parsed = urlparse(url)
+    if not parsed.scheme:
+        return url
+    has_userinfo = parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+    if not has_userinfo and not parsed.query and not parsed.fragment:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    query = "<redacted>" if parsed.query else ""
+    return urlunparse((parsed.scheme, netloc, parsed.path, "", query, ""))
+
+
+def sanitize_pin_ref(ref: str) -> str:
+    """Redact credential-bearing URL userinfo, query parameters, and fragments inside a peer pin or image reference."""
+    stripped = ref.strip()
+    if "://" not in stripped or stripped.startswith(("/", "./", "../", "~")):
+        return ref
+    url, sep, sha = stripped.rpartition("@")
+    if sep and _SHA256_RE.fullmatch(sha):
+        return f"{sanitize_url(url)}@{sha}"
+    return sanitize_url(stripped)
 
 
 def project_pins_trusted() -> bool:
