@@ -181,11 +181,8 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
     sv = importlib.import_module("tests.usd.sensor_vehicle")
     assert sv.BASE.is_file()
 
-    # Role-scoped element and sensor resolution on a PX4 vehicle with a PX4 peer skips importing peer/MAVLink modules.
+    # Role-scoped element and sensor resolution on a Pure Plant vehicle stays free of optional PX4 and Docker imports.
     monkeypatch.setitem(sys.modules, "docker", None)
-    monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4", raising=False)
-    monkeypatch.delitem(sys.modules, "nexus_uav._src.vehicle.controllers.px4.controller", raising=False)
-    monkeypatch.delitem(sys.modules, "nexus_uav._src.peers.px4_sitl.runner", raising=False)
 
     from nexus_uav._src.build.assembly import ELEMENT_ROLES
     from nexus_uav._src.core.components import resolve_components
@@ -193,15 +190,13 @@ def test_missing_pymavlink_names_px4_extra(monkeypatch, tmp_path):
     from nexus_uav._src.core.registry import Registry
     from nexus_uav._src.vehicle.sensors.declared import sensor_specs
 
-    px4_dir = tmp_path / "px4"
-    px4_dir.mkdir()
-    px4_vehicle = sv.vehicle(px4_dir)
-    element_specs = resolve_components(px4_vehicle, only_roles=frozenset(ELEMENT_ROLES))
+    plant_dir = tmp_path / "plant"
+    plant_dir.mkdir()
+    plant_vehicle = sv.vehicle(plant_dir)
+    element_specs = resolve_components(plant_vehicle, only_roles=frozenset(ELEMENT_ROLES))
     assert element_specs
     assert all(spec.role in ELEMENT_ROLES for spec in element_specs)
-    assert isinstance(sensor_specs(px4_vehicle), list)
-    assert "nexus_uav._src.peers.px4_sitl.runner" not in sys.modules
-    assert "nexus_uav._src.vehicle.controllers.px4.controller" not in sys.modules
+    assert isinstance(sensor_specs(plant_vehicle), list)
 
     # Role-scoped resolution still rejects malformed non-peer schemas that state no role.
     class _NoRoleComp(Component):

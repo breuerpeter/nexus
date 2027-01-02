@@ -550,6 +550,8 @@ class Px4Sitl(ContainerPeer):
             "backend": self.backend,
             "has_battery": self.has_battery,
         }
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         if self._ptrace is not None:
             out["ptrace"] = self._ptrace
         if self.serial_slots:

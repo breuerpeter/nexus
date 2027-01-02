@@ -37,7 +37,7 @@ from nexus_uav._src.config import (
 from nexus_uav._src.config.receipt import is_sensitive_key, sanitize_receipt_value
 from nexus_uav._src.core import BuildContext, Clock, Loop, SeedTree
 from nexus_uav._src.core.components import ComponentSpec, PeerSpec, is_peer, resolve_components
-from nexus_uav._src.core.errors import MissingExtraError, PluginImportError, RunError
+from nexus_uav._src.core.errors import PluginImportError, RunError
 from nexus_uav._src.core.interfaces import TICK_ROLES, Component, component_role
 from nexus_uav._src.core.plugins import (
     BUNDLED_PLUGIN,
@@ -2134,26 +2134,32 @@ def _required(
     explicit_peers: Sequence[PeerSpec] = (),
 ) -> dict[str, type]:
     """Each peer a component class requires (such as ``ovrtx``), mapped to its resolved class."""
-    explicit_by_name = {spec.name: spec.cls for spec in explicit_peers}
+    explicit_by_name: dict[str, type] = {}
+    for spec in explicit_peers:
+        explicit_by_name[spec.name] = spec.cls
+        explicit_by_name[canonical_peer_name(spec.name)] = spec.cls
     required_map: dict[str, type] = {}
 
     def _resolve_required(name: str, where: str, owner: str) -> type:
-        try:
-            cls = registry.resolve(name)
-        except MissingExtraError:
-            if name in explicit_by_name:
-                return explicit_by_name[name]
-            raise
-        from_registry = cls is not None
-        if cls is None:
-            cls = explicit_by_name.get(name)
+        canonical = canonical_peer_name(name)
+        explicit_cls = explicit_by_name.get(name) or explicit_by_name.get(canonical)
+        if explicit_cls is not None:
+            loaded_cls = registry.resolved_class(name)
+            if (
+                loaded_cls is not None
+                and getattr(loaded_cls, "internal_service", False)
+                and not getattr(explicit_cls, "internal_service", False)
+            ):
+                _check_direct_peer_key(name, loaded_cls, where=where)
+                return loaded_cls
+            return explicit_cls
+        cls = registry.resolve(name)
         if cls is None:
             raise ValueError(
                 f"{owner} requires the peer {name!r}, and no class claims it; map it "
                 "with register or a NexusPlugin entry point"
             )
-        if from_registry:
-            _check_direct_peer_key(name, cls, where=where)
+        _check_direct_peer_key(name, cls, where=where)
         return cls
 
     for spec in specs:

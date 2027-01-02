@@ -7102,3 +7102,288 @@ def test_peer_sensor_inputs_reject_duplicate_writer_names_and_sim_rejects_unorde
             run_dir=tmp_path / "run_dup_preset_input",
         )
     assert started == []
+
+
+def test_ouster_udp_bind_run_preserves_explicit_calibration_with_python_sensors(tmp_path):
+    """``OusterUdpPeer.bind_run`` preserves explicit intrinsics and mount transforms for Python-only sensors."""
+    import numpy as np
+    from pxr import Usd
+
+    from nexus_uav._src.core.context import BuildContext
+    from nexus_uav._src.peers.ouster_udp.runner import OusterUdpPeer
+
+    custom_rot = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    custom_xform = [
+        0.0,
+        -1.0,
+        0.0,
+        12.5,
+        1.0,
+        0.0,
+        0.0,
+        -4.0,
+        0.0,
+        0.0,
+        1.0,
+        30.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+    custom_intrinsics = {
+        "pixels_per_column": 32,
+        "columns_per_frame": 512,
+        "fps": 20,
+    }
+    peer = OusterUdpPeer(
+        prod_line="OS-1-32",
+        prod_sn="122000000099",
+        initial_intrinsics=custom_intrinsics,
+        imu_mount_rotation=custom_rot,
+        imu_to_sensor_transform=custom_xform,
+        instance=2,
+    )
+    stage = Usd.Stage.CreateInMemory()
+    ctx = BuildContext(
+        stage=stage,
+        run_instance=2,
+        run_dir=tmp_path / "run_ouster",
+        inputs={"lidar": ("/Python/sensor/py_lidar",), "imu": ("/Python/sensor/py_imu",)},
+    )
+    # Bind twice to prove repeated runs keep the original explicit constructor calibration intact.
+    for _ in range(2):
+        peer.bind_run(ctx)
+        meta = peer.config_state.metadata()
+        assert peer.requested_instance() == 2
+        assert peer.instance == 2
+        np.testing.assert_allclose(peer._imu_mount_rot, custom_rot, atol=1e-12)
+        assert meta["imu_intrinsics"]["imu_to_sensor_transform"] == custom_xform
+        assert meta["lidar_data_format"]["pixels_per_column"] == 32
+        assert meta["lidar_data_format"]["columns_per_frame"] == 512
+        assert meta["sensor_info"]["prod_line"] == "OS-1-32"
+        assert meta["sensor_info"]["prod_sn"] == "122000000099"
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_all_peers_honor_explicit_instance_and_record_distinct_receipts(tmp_path, monkeypatch):
+    """Every peer accepting ``instance=`` participates in instance claiming and records explicit ``instance`` in receipts."""
+    import warp as wp
+
+    import nexus_uav as nx
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.app_container.fake import AppContainerFake
+    from nexus_uav._src.peers.app_container.runner import AppContainerPeer
+    from nexus_uav._src.peers.companion.fake import CompanionFake
+    from nexus_uav._src.peers.companion.runner import Companion
+    from nexus_uav._src.peers.containers import ContainerPeer
+    from nexus_uav._src.peers.ouster_udp.fake import OusterUdpFake
+    from nexus_uav._src.peers.ouster_udp.runner import DEFAULT_HTTP_PORT, OusterUdpPeer
+    from nexus_uav._src.peers.process import ProcessPeer
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
+    from nexus_uav._src.peers.serial_bridge.fake import SerialBridgeFake
+    from nexus_uav._src.peers.serial_bridge.runner import SerialBridge
+    from nexus_uav._src.peers.xrce_agent.runner import XrceAgent
+
+    class _BaseContainerPeer(ContainerPeer):
+        name = "base_container"
+        clock = "stepped"
+
+        def run_options(self) -> dict:
+            return {}
+
+    class _BaseProcessPeer(ProcessPeer):
+        name = "base_process"
+        clock = "stepped"
+
+        def command(self) -> list[str]:
+            return ["true"]
+
+    # 1) Every peer class reports requested_instance() and includes explicit `instance` in receipt_config().
+    factories = [
+        lambda **kw: Px4Sitl(airframe="iris", **kw),
+        lambda **kw: Px4Fake(**kw),
+        lambda **kw: XrceAgent(**kw),
+        lambda **kw: SerialBridge(target="px4_sitl", **kw),
+        lambda **kw: SerialBridgeFake(target="px4_sitl", **kw),
+        lambda **kw: OusterUdpPeer(**kw),
+        lambda **kw: OusterUdpFake(**kw),
+        lambda **kw: Companion(**kw),
+        lambda **kw: CompanionFake(**kw),
+        lambda **kw: AppContainerPeer(image="alpine:latest", **kw),
+        lambda **kw: AppContainerFake(image="alpine:latest", **kw),
+        lambda **kw: _BaseContainerPeer(**kw),
+        lambda **kw: _BaseProcessPeer(**kw),
+    ]
+    for make_peer in factories:
+        p_default = make_peer()
+        assert p_default.requested_instance() is None
+        assert p_default.instance == 0
+        assert "instance" not in p_default.receipt_config()
+
+        p_three = make_peer(instance=3)
+        assert p_three.requested_instance() == 3
+        assert p_three.instance == 3
+        assert p_three.receipt_config()["instance"] == 3
+
+        with pytest.raises(ValueError, match=r"0\.\.254"):
+            make_peer(instance=255)
+
+    # 2) End-to-end Sim runs honor explicit instance on XrceAgent, SerialBridgeFake, OusterUdpFake, and Px4Fake,
+    #    and produce distinct TestedConfig receipts between explicit instance=3 and auto-allocated runs.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    veh = sv.vehicle(tmp_path)
+
+    class _NoStartXrce(XrceAgent):
+        @staticmethod
+        def instance_free(_inst: int) -> bool:
+            return True
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    xrce3 = _NoStartXrce(instance=3)
+    px4_auto = Px4Fake()
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        peers=[px4_auto, xrce3],
+        run_dir=tmp_path / "run_xrce3",
+    ) as sim_xrce3:
+        assert xrce3.instance == 3
+        assert px4_auto.instance == 3
+        assert sim_xrce3._orch is not None and sim_xrce3._orch.settings is not None
+        cfg_xrce3 = sim_xrce3._orch.settings
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        peers=[Px4Fake(instance=3), SerialBridgeFake(target="px4_sitl", instance=3)],
+        run_dir=tmp_path / "run_bridge3",
+    ) as sim_b3:
+        assert sim_b3._orch is not None and sim_b3._orch.settings is not None
+        cfg_b3 = sim_b3._orch.settings
+
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        preset="sitl",
+        device="cpu",
+        peers=[Px4Fake(), SerialBridgeFake(target="px4_sitl")],
+        run_dir=tmp_path / "run_bridge_auto",
+    ) as sim_b0:
+        assert sim_b0._orch is not None and sim_b0._orch.settings is not None
+        cfg_b0 = sim_b0._orch.settings
+
+    assert cfg_b3 != cfg_b0
+    assert cfg_xrce3 != cfg_b0
+    b3_px4 = [d for d in cfg_b3["declarations"] if d["schema"] == "px4_sitl"]
+    b0_px4 = [d for d in cfg_b0["declarations"] if d["schema"] == "px4_sitl"]
+    assert len(b3_px4) == 1 and b3_px4[0]["values"].get("instance") == 3
+    assert len(b0_px4) == 1 and "instance" not in b0_px4[0]["values"]
+
+    class _PyLidar(Component):
+        role = "sensor"
+        name = "py_lidar"
+
+        def __init__(self) -> None:
+            self.lidar = Signal("lidar", wp.float32, shape=(1, 4))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense_lidar", "host", lambda _t: None, writes=(self.lidar,))]
+
+    ouster3 = OusterUdpFake(lidar="py_lidar", instance=3)
+    with nx.Sim(
+        veh,
+        scene=sv.SCENE,
+        device="cpu",
+        components=[_PresetTestController(), _PyLidar()],
+        peers=[ouster3],
+        run_dir=tmp_path / "run_ouster3",
+    ) as sim_ouster3:
+        assert ouster3.instance == 3
+        assert ouster3.http_port == DEFAULT_HTTP_PORT + 3
+        assert sim_ouster3._orch is not None and sim_ouster3._orch.settings is not None
+        ouster_decls = [d for d in sim_ouster3._orch.settings["declarations"] if d["schema"] == "ouster_udp"]
+        assert len(ouster_decls) == 1 and ouster_decls[0]["values"].get("instance") == 3
+
+
+def test_explicit_python_peer_satisfies_requires_without_importing_broken_plugin_peer(tmp_path, monkeypatch):
+    """Passing an explicit Python peer satisfies ``Component.requires`` before importing any lazy plugin peer target."""
+    import nexus_uav as nx
+    from nexus_uav import NexusPlugin
+    from nexus_uav._src.core import plugins as plugins_mod
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.plugins import LoadedPlugin
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    loaded_plugin = LoadedPlugin(
+        plugin=NexusPlugin(
+            name="broken_radio_plugin",
+            peers={"radio": "nonexistent_optional_radio_sdk_pkg.runner:RealRadioPeer"},
+        ),
+        entry_name="broken_radio_plugin",
+        distribution="broken-radio-plugin",
+        module_dir=tmp_path,
+    )
+    plugins_mod.clear_plugin_cache()
+    monkeypatch.setattr(plugins_mod, "discover_plugins", lambda: (loaded_plugin,))
+    monkeypatch.setattr("nexus_uav._src.config.catalog.discover_plugins", lambda: (loaded_plugin,))
+
+    class _RadioUser(Component):
+        role = "sensor"
+        name = "radio_user"
+        requires = ("radio",)
+
+        def stages(self) -> list[Stage]:
+            return [Stage("sense_radio", "host", lambda _t: None)]
+
+    started: list[bool] = []
+
+    class _RadioFake:
+        name = "radio"
+        clock = "stepped"
+        uses_instance = False
+
+        @classmethod
+        def from_usd(cls, _ctx, _attrs):
+            return cls()
+
+        def start(self) -> None:
+            started.append(True)
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    veh = sv.vehicle(tmp_path)
+    try:
+        with nx.Sim(
+            veh,
+            scene=sv.SCENE,
+            device="cpu",
+            components=[_PresetTestController(), _RadioUser()],
+            peers=[_RadioFake()],
+            run_dir=tmp_path / "run_explicit_radio",
+        ) as sim:
+            assert started == [True]
+            assert sim.step() is True
+    finally:
+        plugins_mod.clear_plugin_cache()

@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 
 from nexus_uav._src.core import logger
 from nexus_uav._src.peers import check_peer_attrs
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.instance import check_instance, port_free
 
 NAME, DEFAULT_PORT, DEFAULT_PORT_NAME, HOST = "serial_bridge", 5890, "controller", "0.0.0.0"
 RESERVED_PORT_NAMES = frozenset({"hil", "offboard", "gcs", "rtsp", "http", "xrce"})
@@ -116,12 +116,18 @@ class SerialBridge:
         """Return the serial link requested by this serial bridge peer."""
         return {self._requested_line: self.target} if self.target else {}
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> SerialBridge:
         """Bind a Python-constructed :class:`SerialBridge` to the run's instance, log dir, and serial link."""
         serial = (
             dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else None)
         )
-        self.instance = int(ctx.run_instance)
+        bound = check_instance(ctx.run_instance, owner="serial_bridge")
+        assert bound is not None
+        self.instance = bound
         self.port = _check_port(self.base_port, self.instance)
         self.line_name, self.serial_end = _check_serial(serial)
         self.port_name = _check_port_name(self._init_port_name, line_name=self.line_name)
@@ -140,19 +146,21 @@ class SerialBridge:
         target: str | None = None,
         line: str = "link",
         label: str | None = None,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
     ) -> None:
         del pin
+        self._explicit_instance = check_instance(instance, owner="serial_bridge")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
         self.target: str | None = None if target is None else (str(target).strip() or None)
         self._requested_line = str(line).strip() or "link"
         self.label: str | None = None if label is None else (str(label).strip() or None)
         self._init_serial = dict(serial) if serial is not None else None
         self._init_port_name = port_name
         self._init_log_dir = log_dir
-        self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
+        self.port, self.base_port, self.instance = _check_port(port, resolved_instance), port, resolved_instance
         if serial is not None or self.target is None:
             self.line_name, self.serial_end = _check_serial(serial)
         else:
@@ -186,6 +194,8 @@ class SerialBridge:
             out["target"] = self.target
         if self.label is not None:
             out["label"] = self.label
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         return out
 
     def ports(self) -> dict[str, dict[str, Any]]:

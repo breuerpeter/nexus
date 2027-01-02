@@ -492,8 +492,8 @@ def _build_rollout_elements(
         else []
     )
     cmd_els = []
-    act_els = [prop]
-    force_els = [c for _, c in built_drags]
+    act_els = []
+    force_els = [prop, *(c for _, c in built_drags)]
     by_prim = assembly._by_prim([(s.prim, c) for s, c in built_drags])
     _add_extra(cmd_els, act_els, force_els, by_prim)
     by_prim.setdefault("/Python/controller/trace", []).append(controller)
@@ -816,7 +816,7 @@ def rollout_open_loop(
             elif bus_v is not None:
                 fused_links = [
                     (comp, "bus_voltage", controller, "bus_voltage")
-                    for comp in act_els
+                    for comp in (*act_els, *force_els)
                     if id(comp) not in wired_bus_readers and assembly._reads(comp, "bus_voltage")
                 ]
                 links = [*links, *fused_links]
@@ -866,6 +866,8 @@ def rollout_open_loop(
             physics._snapshot_initial_state()
 
             engine.run_start()
+            if engine.tick is not None and engine.tick.done:
+                raise RuntimeError("rollout_open_loop terminated at start before step 1: a component set tick.done")
             engine.capture()
 
             for step_idx in range(steps):

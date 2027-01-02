@@ -30,6 +30,15 @@ from nexus_uav._src.core.locks import (
 COUNT = 255  # instances 0..254 so 1-byte MAVLink system identifiers (instance + 1) stay in 1..255
 
 
+def check_instance(instance: int | None, *, owner: str = "peer") -> int | None:
+    """Check an optional explicit run instance index (0 through 254) and return it or ``None``."""
+    if instance is None:
+        return None
+    if isinstance(instance, bool) or not isinstance(instance, int) or not 0 <= instance < COUNT:
+        raise ValueError(f"{owner} instance must be an integer in 0..{COUNT - 1}, got {instance!r}")
+    return instance
+
+
 def port_free(host: str, port: int, *, proto: Literal["tcp", "udp"] = "tcp") -> bool:
     """Return whether a socket can bind ``host:port`` for ``proto`` (``"tcp"`` or ``"udp"``).
 
@@ -158,4 +167,4 @@ def claim_instance(peers: Iterable[type] = (), *, instance: int | None = None) -
     raise RuntimeError(f"no free instance on this machine: {COUNT} are in use")
 
 
-__all__ = ["COUNT", "InstanceClaim", "claim_instance", "lock_dir", "port_free"]
+__all__ = ["COUNT", "InstanceClaim", "check_instance", "claim_instance", "lock_dir", "port_free"]

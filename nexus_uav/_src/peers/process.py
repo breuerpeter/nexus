@@ -19,6 +19,7 @@ from typing import Any
 
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import Peer, pins
+from nexus_uav._src.peers.instance import check_instance
 from nexus_uav._src.peers.pins import PeerPin
 
 _ACTIVE_LOGS_LOCK = threading.Lock()
@@ -60,15 +61,19 @@ class ProcessPeer(Peer):
     """Seconds between :meth:`ready` probes during :meth:`start`."""
     stop_grace: float = 5.0
     """Seconds :meth:`stop` waits after signaling the child before forcing an immediate stop."""
+    _explicit_instance: int | None = None
+    _explicit_log_dir: bool = False
+    _init_pin: PeerPin | None = None
 
     def __init__(
         self,
         *,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: str | os.PathLike | None = None,
         pin: PeerPin | None = None,
     ) -> None:
-        self.instance = instance
+        self._explicit_instance: int | None = check_instance(instance, owner=self.name or type(self).__name__)
+        self.instance = 0 if self._explicit_instance is None else self._explicit_instance
         self._init_pin: PeerPin | None = pin
         self.pin: PeerPin | None = pin
         self._explicit_log_dir = log_dir is not None
@@ -82,13 +87,23 @@ class ProcessPeer(Peer):
         self._stop_requested = False
         self._stop_lock = threading.Lock()
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return explicit non-sensitive process peer settings for ``TestedConfig`` receipts."""
+        return {"instance": self._explicit_instance} if self._explicit_instance is not None else {}
+
     def _set_log_dir(self, log_dir: str | os.PathLike) -> None:
         self.dir = Path(log_dir) / self.name if self.name else Path(log_dir)
         self.log_path = self.dir / "console.log"
 
     def bind_run(self, ctx: Any) -> None:
         """Bind the run's instance index, pin, and log directory when passed directly to ``Sim(peers=[...])``."""
-        self.instance = ctx.run_instance
+        bound = check_instance(ctx.run_instance, owner=self.name or type(self).__name__)
+        assert bound is not None
+        self.instance = bound
         ctx_pin = getattr(ctx, "pin", None)
         self.pin = ctx_pin if ctx_pin is not None else self._init_pin
         if not self._explicit_log_dir and ctx.run_dir is not None:

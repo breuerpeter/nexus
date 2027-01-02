@@ -7,6 +7,7 @@ from typing import Any, ClassVar
 
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import check_instance
 
 from .runner import DEFAULT_PORT, DEFAULT_PORT_NAME, HOST, NAME, _check_port, _check_port_name, _check_serial
 
@@ -35,12 +36,18 @@ class SerialBridgeFake:
         """Return the serial link requested by this fake serial bridge."""
         return {self._requested_line: self.target} if self.target else {}
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> SerialBridgeFake:
         """Bind a Python-constructed :class:`SerialBridgeFake` to the run's instance and serial link."""
         serial = (
             dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial is not None else None)
         )
-        self.instance = int(ctx.run_instance)
+        bound = check_instance(ctx.run_instance, owner="serial_bridge")
+        assert bound is not None
+        self.instance = bound
         self.port = _check_port(self.base_port, self.instance)
         self.line_name, self.serial_end = _check_serial(serial)
         self.port_name = _check_port_name(self._init_port_name, line_name=self.line_name)
@@ -55,18 +62,20 @@ class SerialBridgeFake:
         target: str | None = None,
         line: str = "link",
         label: str | None = None,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: Any = None,
         serial: Mapping[str, str] | None = None,
         pin: Any = None,
     ) -> None:
         del log_dir, pin
+        self._explicit_instance = check_instance(instance, owner="serial_bridge")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
         self.target: str | None = None if target is None else (str(target).strip() or None)
         self._requested_line = str(line).strip() or "link"
         self.label: str | None = None if label is None else (str(label).strip() or None)
         self._init_serial = dict(serial) if serial is not None else None
         self._init_port_name = port_name
-        self.port, self.base_port, self.instance = _check_port(port, instance), port, instance
+        self.port, self.base_port, self.instance = _check_port(port, resolved_instance), port, resolved_instance
         if serial is not None or self.target is None:
             self.line_name, self.serial_end = _check_serial(serial)
             self.serial: dict[str, str] = {self.line_name: self.serial_end}
@@ -91,6 +100,8 @@ class SerialBridgeFake:
             out["target"] = self.target
         if self.label is not None:
             out["label"] = self.label
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         return out
 
     def reserved_ports(self) -> dict[str, dict[str, Any]]:

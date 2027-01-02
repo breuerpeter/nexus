@@ -22,6 +22,7 @@ import numpy as np
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import check_instance
 
 if TYPE_CHECKING:
     from nexus_uav._src.peers.pins import PeerPin
@@ -104,9 +105,15 @@ class CompanionFake:
         """Return requested camera sensor targets for this fake companion peer."""
         return {"camera": self.cameras} if self.cameras else {}
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> CompanionFake:
         """Bind a Python-constructed :class:`CompanionFake` to the run's instance, serial links, and sensor inputs."""
-        self.instance = int(ctx.run_instance)
+        bound = check_instance(ctx.run_instance, owner="companion")
+        assert bound is not None
+        self.instance = bound
         self.pin = ctx.pin if ctx.pin is not None else self._init_pin
         self.device = self._init_device if self._init_device is not None else getattr(ctx, "device", None)
         self.serial = dict(ctx.serial) if ctx.serial else dict(self._init_serial)
@@ -126,7 +133,7 @@ class CompanionFake:
     def __init__(
         self,
         *,
-        instance: int = 0,
+        instance: int | None = None,
         serial: Mapping[str, str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
         cameras: Sequence[str] | str = (),
@@ -138,6 +145,8 @@ class CompanionFake:
         heartbeat: bool = False,
         **run: Any,
     ) -> None:
+        self._explicit_instance = check_instance(instance, owner="companion")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
         if not isinstance(overlay_clock, bool):
             raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
         if not isinstance(heartbeat, bool):
@@ -149,7 +158,7 @@ class CompanionFake:
         self._init_device = device
         self._init_serial = dict(serial or ())
         self._init_inputs = dict(inputs or ())
-        self.instance = instance
+        self.instance = resolved_instance
         self.pin = pin
         self.device = device
         self._overlay_clock = overlay_clock
@@ -183,6 +192,8 @@ class CompanionFake:
             out["autopilot"] = self.autopilot
         if self.label is not None:
             out["label"] = self.label
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         return out
 
     def start(self) -> None:

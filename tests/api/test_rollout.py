@@ -1659,3 +1659,82 @@ def test_rollout_open_loop_rejects_unordered_layers_collection(tmp_path) -> None
     for bad_layers in ({"a", "b"}, frozenset({"a"}), {"a": 1}):
         with pytest.raises(TypeError, match="ordered sequence of layer names or paths"):
             rollout_open_loop(usd, init, cmds, layers=bad_layers, device="cpu")  # type: ignore[arg-type]
+
+
+def test_rollout_open_loop_fused_propulsion_runs_in_forces_allowing_actuator_named_propulsion(tmp_path) -> None:
+    """Fused ``RotorPropulsion`` sits in ``forces`` so an added ``actuator`` named ``propulsion`` runs before it."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    order: list[str] = []
+
+    class _ActuatorNamedPropulsion(Component):
+        role = "actuator"
+        name = "propulsion"
+
+        def _act(self, _tick) -> None:
+            order.append("actuator")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("act_prop", "host", self._act)]
+
+    class _ForceProbe(Component):
+        role = "force"
+        name = "force_probe"
+
+        def _force(self, _tick) -> None:
+            order.append("force")
+
+        def stages(self) -> list[Stage]:
+            return [Stage("force_probe", "host", self._force)]
+
+    usd = _quad_usd(tmp_path, "fused_force_role.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.7, dtype=np.float32)
+
+    base = _roll(usd, init, cmds, bus_voltage=22.0)
+    with_extra = _roll(
+        usd,
+        init,
+        cmds,
+        bus_voltage=22.0,
+        components=[_ActuatorNamedPropulsion(), _ForceProbe()],
+    )
+    assert order == ["actuator", "force", "actuator", "force", "actuator", "force"]
+    np.testing.assert_allclose(with_extra.position, base.position, atol=1e-6)
+    np.testing.assert_allclose(with_extra.rotor_speeds, base.rotor_speeds, atol=1e-6)
+
+
+def test_rollout_open_loop_raises_before_step_1_when_run_start_sets_tick_done(tmp_path) -> None:
+    """Setting ``tick.done = True`` during ``run_start()`` halts ``rollout_open_loop`` before running any physics step."""
+    from nexus_uav._src.core.interfaces import Component, Stage
+
+    force_steps = 0
+
+    class _StartStopEstimator(Component):
+        role = "estimator"
+        name = "start_stopper"
+
+        def _estimate(self, tick) -> None:
+            tick.done = True
+
+        def stages(self) -> list[Stage]:
+            return [Stage("stop_at_start", "host", self._estimate)]
+
+    class _StepCounterForce(Component):
+        role = "force"
+        name = "step_counter"
+
+        def _count(self, _tick) -> None:
+            nonlocal force_steps
+            force_steps += 1
+
+        def stages(self) -> list[Stage]:
+            return [Stage("count_step", "host", self._count)]
+
+    usd = _quad_usd(tmp_path, "start_done.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((1, 4), 0.5, dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match="terminated at start before step 1"):
+        _roll(usd, init, cmds, components=[_StartStopEstimator(), _StepCounterForce()])
+    assert force_steps == 0

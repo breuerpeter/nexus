@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from nexus_uav._src.peers import check_peer_attrs, pins
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.instance import check_instance, port_free
 from nexus_uav._src.peers.pins import PeerPin
 
 from . import AGENT_PORT
@@ -100,20 +100,23 @@ class XrceAgent(ContainerPeer):
         *,
         transport: str = "udp4",
         pin: PeerPin | None = None,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: Path | None = None,
         **run: Any,
     ) -> None:
         if not isinstance(transport, str) or transport not in TRANSPORTS:
             raise ValueError(f"xrce_agent transport {transport!r} is invalid; expected one of {TRANSPORTS}")
+        explicit_instance = check_instance(instance, owner="xrce_agent")
+        resolved_instance = 0 if explicit_instance is None else explicit_instance
         if log_dir is not None:
-            super().__init__(instance=instance, log_dir=log_dir)
+            super().__init__(instance=resolved_instance, log_dir=log_dir)
         else:
-            self.instance = int(instance)
+            self.instance = resolved_instance
             self.dir = None
             self.log_path = None
             self._container = None
             self._log_file = None
+        self._explicit_instance = explicit_instance
         self._init_pin = pin
         self.pin = pin
         self.transport = transport
@@ -121,9 +124,11 @@ class XrceAgent(ContainerPeer):
     def bind_run(self, ctx) -> XrceAgent:
         """Bind a Python-constructed :class:`XrceAgent` to the run's pin, instance, and log directory."""
         init_pin = self._init_pin
+        explicit_instance = self._explicit_instance
         pin = ctx.pin if ctx.pin is not None else init_pin
         self.__init__(transport=self.transport, pin=pin, instance=int(ctx.run_instance), log_dir=ctx.run_dir)
         self._init_pin = init_pin
+        self._explicit_instance = explicit_instance
         return self
 
     def reserved_ports(self) -> dict[str, dict[str, object]]:
@@ -133,7 +138,10 @@ class XrceAgent(ContainerPeer):
 
     def receipt_config(self) -> dict[str, Any]:
         """Return non-sensitive Micro XRCE-DDS agent settings for ``TestedConfig`` receipts."""
-        return {"transport": self.transport}
+        out: dict[str, Any] = {"transport": self.transport}
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     def run_options(self) -> dict:
         """The agent on its instance's port, on host networking."""

@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
 from nexus_uav._src.peers import check_peer_attrs
+from nexus_uav._src.peers.instance import check_instance
 
 from .protocol import DEFAULT_PROD_LINE, DEFAULT_PROD_SN, parse_prod_sn
 from .runner import (
@@ -93,6 +94,10 @@ class OusterUdpFake:
             _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
         return cls(**merged, instance=ctx.run_instance, log_dir=ctx.run_dir, inputs=ctx.input_names)
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> OusterUdpFake:
         """Bind a Python-constructed :class:`OusterUdpFake` to the vehicle's lidar/IMU prims and run instance."""
         _check_inputs(ctx.inputs, require_lidar=True)
@@ -105,7 +110,9 @@ class OusterUdpFake:
             self._explicit_prod_line if self._explicit_prod_line is not None else (stage_line or DEFAULT_PROD_LINE)
         )
         prod_sn = self._explicit_prod_sn if self._explicit_prod_sn is not None else (stage_sn or DEFAULT_PROD_SN)
-        self.instance = int(ctx.run_instance)
+        bound = check_instance(ctx.run_instance, owner="ouster_udp")
+        assert bound is not None
+        self.instance = bound
         self.lidar_port = _check_instance_port(
             self._base_lidar_port, self.instance, name="lidar_port", stride=UDP_PORT_STRIDE
         )
@@ -135,11 +142,13 @@ class OusterUdpFake:
         lidar: str | None = None,
         imu: str | None = None,
         bind_host: str = DEFAULT_BIND_HOST,
-        instance: int = 0,
+        instance: int | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
         **run: Any,
     ) -> None:
         del run
+        self._explicit_instance = check_instance(instance, owner="ouster_udp")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
         self.lidar: str | None = None if lidar is None else (str(lidar).strip() or None)
         self.imu: str | None = None if imu is None else (str(imu).strip() or None)
         self._explicit_prod_line = prod_line
@@ -153,17 +162,19 @@ class OusterUdpFake:
         self.udp_dest = validate_udp_dest(udp_dest)
         self.bind_host = validate_udp_dest(bind_host)
         self.lidar_port = _check_instance_port(
-            self._base_lidar_port, instance, name="lidar_port", stride=UDP_PORT_STRIDE
+            self._base_lidar_port, resolved_instance, name="lidar_port", stride=UDP_PORT_STRIDE
         )
-        self.imu_port = _check_instance_port(self._base_imu_port, instance, name="imu_port", stride=UDP_PORT_STRIDE)
-        self.http_port = _check_instance_port(self._base_http_port, instance, name="http_port")
+        self.imu_port = _check_instance_port(
+            self._base_imu_port, resolved_instance, name="imu_port", stride=UDP_PORT_STRIDE
+        )
+        self.http_port = _check_instance_port(self._base_http_port, resolved_instance, name="http_port")
         self.tcp_port = _check_instance_port(
             self._base_tcp_port,
-            instance,
+            resolved_instance,
             name="tcp_port",
             allow_zero=True,
         )
-        self.instance = instance
+        self.instance = resolved_instance
         if self.lidar_port == self.imu_port:
             raise ValueError(f"lidar_port and imu_port must differ, both resolved to {self.lidar_port}")
         if self.tcp_port > 0 and self.tcp_port == self.http_port:
@@ -180,6 +191,26 @@ class OusterUdpFake:
         self.imu_samples: list[tuple[str, Any]] = []
         self._last_imu_time: float | None = None
         self._up = False
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return non-sensitive fake Ouster UDP settings for ``TestedConfig`` receipts."""
+        out: dict[str, Any] = {
+            "udp_dest": self.udp_dest,
+            "lidar_port": self._base_lidar_port,
+            "imu_port": self._base_imu_port,
+            "http_port": self._base_http_port,
+            "tcp_port": self._base_tcp_port,
+            "prod_line": self.prod_line,
+            "prod_sn": self.prod_sn,
+            "bind_host": self.bind_host,
+        }
+        if self.lidar is not None:
+            out["lidar"] = self.lidar
+        if self.imu is not None:
+            out["imu"] = self.imu
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     def ports(self) -> PortMap:
         """Return no live Hypertext Transfer Protocol (HTTP), TCP, or UDP endpoints."""

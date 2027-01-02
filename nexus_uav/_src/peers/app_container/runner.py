@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 from nexus_uav._src.assets.resolver import default_cache
 from nexus_uav._src.peers import check_peer_attrs
 from nexus_uav._src.peers.containers import ContainerPeer, ensure_image, pull_image
+from nexus_uav._src.peers.instance import check_instance
 from nexus_uav._src.peers.pins import PeerPin
 from nexus_uav._src.usd.snapshot import layer_real_path
 
@@ -280,6 +281,7 @@ class AppContainerPeer(ContainerPeer):
     def bind_run(self, ctx: Any) -> AppContainerPeer:
         """Bind a Python-constructed :class:`AppContainerPeer` to the run's pin, instance, and log directory."""
         init_pin = self._init_pin
+        explicit_instance = self._explicit_instance
         if init_pin is not None:
             pin = ctx.pin if ctx.pin is not None else init_pin
         elif self._raw_image:
@@ -299,6 +301,7 @@ class AppContainerPeer(ContainerPeer):
             log_dir=ctx.run_dir,
         )
         self._init_pin = init_pin
+        self._explicit_instance = explicit_instance
         return self
 
     def __init__(
@@ -312,11 +315,14 @@ class AppContainerPeer(ContainerPeer):
         mount_run_dir: bool = True,
         pin: PeerPin | None = None,
         image_base_dir: str | os.PathLike[str] | None = None,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         **run: Any,
     ) -> None:
         del run
+        explicit_instance = check_instance(instance, owner="app_container")
+        resolved_instance = 0 if explicit_instance is None else explicit_instance
+        self._explicit_instance = explicit_instance
         self._init_pin = pin
         self._raw_image = image
         self._raw_env = tuple(env)
@@ -329,7 +335,7 @@ class AppContainerPeer(ContainerPeer):
         if log_dir is None and pin is None and not image:
             self._image_dir = None
             self._image_ref = ""
-            self.instance = int(instance)
+            self.instance = resolved_instance
             self.dir = None  # type: ignore[assignment]
             self.log_path = None  # type: ignore[assignment]
             self.out_dir = None  # type: ignore[assignment]
@@ -344,11 +350,12 @@ class AppContainerPeer(ContainerPeer):
         self._image_dir = resolved if isinstance(resolved, Path) else None
         self._image_ref = str(resolved)
         if log_dir is not None:
-            super().__init__(instance=instance, log_dir=Path(log_dir).resolve())
+            super().__init__(instance=resolved_instance, log_dir=Path(log_dir).resolve())
+            self._explicit_instance = explicit_instance
             assert self.dir is not None
             self.out_dir: Path | None = (self.dir / "out").resolve()
         else:
-            self.instance = int(instance)
+            self.instance = resolved_instance
             self.dir = None  # type: ignore[assignment]
             self.log_path = None  # type: ignore[assignment]
             self.out_dir = None
@@ -362,13 +369,16 @@ class AppContainerPeer(ContainerPeer):
 
     def receipt_config(self) -> dict[str, Any]:
         """Return non-sensitive container settings for ``TestedConfig`` receipts, omitting ``env``."""
-        return {
+        out: dict[str, Any] = {
             "image": self.image,
             "command": list(self.command),
             "platform": self.platform,
             "network": self.network,
             "mount_run_dir": self.mount_run_dir,
         }
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
+        return out
 
     @property
     def peer_ports(self) -> Mapping[str, Mapping[str, Any]]:

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from nexus_uav._src.core import logger
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav._src.peers import LABEL, Peer
+from nexus_uav._src.peers.instance import check_instance
 
 if TYPE_CHECKING:
     from docker.models.containers import Container
@@ -718,6 +719,8 @@ class ContainerPeer(Peer):
     """Seconds :meth:`confirm_alive` waits to conclusively prove the container still runs at run end."""
     STOP_TIMEOUT: float = 10.0
     """Seconds :meth:`stop` waits on the Docker daemon beyond ``stop_grace`` so a frozen daemon can't hang teardown."""
+    _explicit_instance: int | None = None
+    _explicit_log_dir: bool = False
 
     @classmethod
     def from_usd(cls, ctx, attrs):
@@ -739,8 +742,9 @@ class ContainerPeer(Peer):
             extra["inputs"] = ctx.input_names
         return cls(**attrs, **extra)
 
-    def __init__(self, *, instance: int = 0, log_dir: str | os.PathLike | None = None) -> None:
-        self.instance = int(instance)
+    def __init__(self, *, instance: int | None = None, log_dir: str | os.PathLike | None = None) -> None:
+        self._explicit_instance: int | None = check_instance(instance, owner=self.name or type(self).__name__)
+        self.instance = 0 if self._explicit_instance is None else self._explicit_instance
         self._explicit_log_dir = log_dir is not None
         self.dir: Path | None = None
         self.log_path: Path | None = None
@@ -752,13 +756,23 @@ class ContainerPeer(Peer):
         self._lost_reason: str | None = None
         self._stopped = False
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
+    def receipt_config(self) -> dict[str, Any]:
+        """Return explicit non-sensitive container peer settings for ``TestedConfig`` receipts."""
+        return {"instance": self._explicit_instance} if self._explicit_instance is not None else {}
+
     def _set_log_dir(self, log_dir: str | os.PathLike) -> None:
         self.dir = Path(log_dir) / self.name
         self.log_path = self.dir / "console.log"
 
     def bind_run(self, ctx: Any) -> Any:
         """Bind the run's instance index and log directory when passed directly to ``Sim(peers=[...])``."""
-        self.instance = int(ctx.run_instance)
+        bound = check_instance(ctx.run_instance, owner=self.name or type(self).__name__)
+        assert bound is not None
+        self.instance = bound
         self.container = f"nexus-{self.name}-{os.getpid()}-{self.instance}"
         if not self._explicit_log_dir and ctx.run_dir is not None:
             self._set_log_dir(ctx.run_dir)

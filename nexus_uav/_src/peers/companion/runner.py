@@ -48,7 +48,7 @@ from nexus_uav._src.core import logger
 from nexus_uav._src.core.cache_root import cache_root
 from nexus_uav._src.core.errors import RunError
 from nexus_uav._src.peers import check_peer_attrs, pins
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.instance import check_instance, port_free
 from nexus_uav._src.peers.pins import PeerPin, _parse_pin_file
 
 from . import GCS_PORT, HTTP_PORT, RTSP_PORT
@@ -398,9 +398,13 @@ class Companion:
         """Return requested camera sensor targets for this companion peer."""
         return {SIGNAL: self.cameras} if self.cameras else {}
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> Companion:
         """Bind a Python-constructed :class:`Companion` to the run's pin, instance, log dir, serial link, and inputs."""
-        init_state = (self._init_pin, self._init_device, self._init_serial, self._init_inputs)
+        init_state = (self._init_pin, self._init_device, self._init_serial, self._init_inputs, self._explicit_instance)
         pin = ctx.pin if ctx.pin is not None else self._init_pin
         serial = dict(ctx.serial) if ctx.serial else (dict(self._init_serial) if self._init_serial else None)
         inputs = ctx.input_names or self._init_inputs
@@ -420,14 +424,20 @@ class Companion:
             overlay_clock=self._raw_overlay_clock,
             max_captures=self._max_captures,
         )
-        self._init_pin, self._init_device, self._init_serial, self._init_inputs = init_state
+        (
+            self._init_pin,
+            self._init_device,
+            self._init_serial,
+            self._init_inputs,
+            self._explicit_instance,
+        ) = init_state
         return self
 
     def __init__(
         self,
         *,
         pin: PeerPin | None = None,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         serial: Mapping[str, str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
@@ -441,6 +451,8 @@ class Companion:
         max_captures: int = MAX_CAPTURES,
         **run: Any,
     ) -> None:
+        self._explicit_instance = check_instance(instance, owner="companion")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
         if not isinstance(overlay_clock, bool):
             raise ValueError(f"overlay_clock must be a bool, got {overlay_clock!r}")
         if isinstance(max_captures, bool) or not isinstance(max_captures, int) or max_captures < 0:
@@ -468,7 +480,7 @@ class Companion:
         self._max_captures = max_captures
         self.device = device
         self.pin = pin
-        self.instance = int(instance)
+        self.instance = resolved_instance
         self._router: subprocess.Popen[Any] | None = None
         self._console: Any = None
         self._mediamtx: subprocess.Popen[Any] | None = None
@@ -499,7 +511,7 @@ class Companion:
                 f"companion peer has no wired serial line {LINE!r}; attach a target autopilot peer such as 'px4_sitl'"
             )
         try:
-            resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + instance)
+            resolved_host = resolve_advertise_host(advertise_host, RTSP_PORT + resolved_instance)
             self._overlay_clock = resolve_overlay_clock(overlay_clock)
         except ValueError as exc:
             raise RunError(str(exc)) from exc
@@ -562,6 +574,8 @@ class Companion:
             out["label"] = self.label
         if self.codec is not None:
             out["codec"] = self.codec
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         return out
 
     @staticmethod

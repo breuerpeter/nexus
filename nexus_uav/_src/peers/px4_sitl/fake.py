@@ -162,6 +162,8 @@ class Px4Fake:
             "params": dict(self.params),
             "has_battery": self.has_battery,
         }
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         if self.serial_slots:
             out["serial_slots"] = {
                 str(slot): {"name": b.name, "forward": bool(b.forward)} for slot, b in self.serial_slots.items()

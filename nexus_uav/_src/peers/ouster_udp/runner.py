@@ -29,7 +29,7 @@ from nexus_uav._src.core.locks import PushPortClaim, is_push_port_claimed, try_c
 from nexus_uav._src.core.ports import PortMap
 from nexus_uav._src.core.schema import LidarScan
 from nexus_uav._src.peers import check_peer_attrs
-from nexus_uav._src.peers.instance import port_free
+from nexus_uav._src.peers.instance import check_instance, port_free
 from nexus_uav._src.usd.reader import ancestor_paths, relative_mount_transform, resolve_enclosing_body
 
 from .protocol import (
@@ -696,19 +696,44 @@ class OusterUdpPeer:
             imu_to_sensor_transform=imu_xform,
         )
 
+    def requested_instance(self) -> int | None:
+        """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
+        return self._explicit_instance
+
     def bind_run(self, ctx: Any) -> OusterUdpPeer:
         """Bind a Python-constructed :class:`OusterUdpPeer` to the vehicle's lidar/IMU prims and run instance."""
+        init_state = (
+            self._explicit_prod_line,
+            self._explicit_prod_sn,
+            self._explicit_instance,
+            self._init_initial_intrinsics,
+            self._init_imu_mount_rotation,
+            self._init_imu_to_sensor_transform,
+        )
         explicit_line, explicit_sn = self._explicit_prod_line, self._explicit_prod_sn
         _check_inputs(ctx.inputs, require_lidar=True)
         lidar_prim = ctx.inputs[_SIGNAL_LIDAR][0]
-        intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        stage_intrinsics = _read_lidar_intrinsics_from_stage(ctx.stage, lidar_prim)
+        intrinsics = (
+            {**stage_intrinsics, **self._init_initial_intrinsics}
+            if self._init_initial_intrinsics is not None
+            else stage_intrinsics
+        )
         stage_line, stage_sn = _read_lidar_identity_from_stage(ctx.stage, lidar_prim)
         prod_line = explicit_line if explicit_line is not None else (stage_line or DEFAULT_PROD_LINE)
         prod_sn = explicit_sn if explicit_sn is not None else (stage_sn or DEFAULT_PROD_SN)
-        imu_rot: np.ndarray | None = None
-        imu_xform: list[float] | None = None
+        stage_imu_rot: np.ndarray | None = None
+        stage_imu_xform: list[float] | None = None
         if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
-            imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
+            stage_imu_rot, stage_imu_xform = _read_imu_mount_from_stage(
+                ctx.stage, lidar_prim, imu_targets[0], model=ctx.model
+            )
+        imu_rot = self._init_imu_mount_rotation if self._init_imu_mount_rotation is not None else stage_imu_rot
+        imu_xform = (
+            list(self._init_imu_to_sensor_transform)
+            if self._init_imu_to_sensor_transform is not None
+            else stage_imu_xform
+        )
         self.__init__(
             udp_dest=self._initial_udp_dest,
             lidar_port=self.base_lidar_port,
@@ -728,8 +753,14 @@ class OusterUdpPeer:
             imu_mount_rotation=imu_rot,
             imu_to_sensor_transform=imu_xform,
         )
-        self._explicit_prod_line = explicit_line
-        self._explicit_prod_sn = explicit_sn
+        (
+            self._explicit_prod_line,
+            self._explicit_prod_sn,
+            self._explicit_instance,
+            self._init_initial_intrinsics,
+            self._init_imu_mount_rotation,
+            self._init_imu_to_sensor_transform,
+        ) = init_state
         return self
 
     def __init__(
@@ -745,7 +776,7 @@ class OusterUdpPeer:
         lidar: str | None = None,
         imu: str | None = None,
         bind_host: str = DEFAULT_BIND_HOST,
-        instance: int = 0,
+        instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
         seed: int = 0,
@@ -756,10 +787,23 @@ class OusterUdpPeer:
         **run: Any,
     ) -> None:
         del pin, run
+        self._explicit_instance = check_instance(instance, owner="ouster_udp")
+        resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
         self.lidar: str | None = None if lidar is None else (str(lidar).strip() or None)
         self.imu: str | None = None if imu is None else (str(imu).strip() or None)
         self._explicit_prod_line = prod_line
         self._explicit_prod_sn = prod_sn
+        self._init_initial_intrinsics: dict[str, Any] | None = (
+            dict(initial_intrinsics) if initial_intrinsics is not None else None
+        )
+        self._init_imu_mount_rotation: np.ndarray | None = (
+            np.asarray(imu_mount_rotation, dtype=np.float64).reshape(3, 3).copy()
+            if imu_mount_rotation is not None
+            else None
+        )
+        self._init_imu_to_sensor_transform: list[float] | None = (
+            list(imu_to_sensor_transform) if imu_to_sensor_transform is not None else None
+        )
         self._initial_udp_dest = udp_dest
         eff_prod_line = DEFAULT_PROD_LINE if prod_line is None else prod_line
         eff_prod_sn = DEFAULT_PROD_SN if prod_sn is None else prod_sn
@@ -767,11 +811,13 @@ class OusterUdpPeer:
         self.base_imu_port = validate_port(imu_port, name="imu_port")
         self.base_http_port = validate_port(http_port, name="http_port")
         self.base_tcp_port = validate_port(tcp_port, name="tcp_port", allow_zero=True)
-        eff_lidar = _check_instance_port(self.base_lidar_port, instance, name="lidar_port", stride=UDP_PORT_STRIDE)
-        eff_imu = _check_instance_port(self.base_imu_port, instance, name="imu_port", stride=UDP_PORT_STRIDE)
-        eff_http = _check_instance_port(self.base_http_port, instance, name="http_port")
-        eff_tcp = _check_instance_port(self.base_tcp_port, instance, name="tcp_port", allow_zero=True)
-        self.instance = instance
+        eff_lidar = _check_instance_port(
+            self.base_lidar_port, resolved_instance, name="lidar_port", stride=UDP_PORT_STRIDE
+        )
+        eff_imu = _check_instance_port(self.base_imu_port, resolved_instance, name="imu_port", stride=UDP_PORT_STRIDE)
+        eff_http = _check_instance_port(self.base_http_port, resolved_instance, name="http_port")
+        eff_tcp = _check_instance_port(self.base_tcp_port, resolved_instance, name="tcp_port", allow_zero=True)
+        self.instance = resolved_instance
         if eff_lidar == eff_imu:
             raise ValueError(f"lidar_port and imu_port must differ, both resolved to {eff_lidar}")
         if eff_tcp > 0 and eff_tcp == eff_http:
@@ -965,6 +1011,8 @@ class OusterUdpPeer:
             out["lidar"] = self.lidar
         if self.imu is not None:
             out["imu"] = self.imu
+        if self._explicit_instance is not None:
+            out["instance"] = self._explicit_instance
         return out
 
     def ports(self) -> PortMap:
