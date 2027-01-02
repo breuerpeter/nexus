@@ -11,7 +11,19 @@ import pytest
 
 PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
 _OPTIONAL_DISTS = frozenset(
-    {"pymavlink", "docker", "rerun-sdk", "ulog-rrd", "boto3", "ovnewton", "ovrtx", "ovstage", "torch", "warp-optix"}
+    {
+        "pymavlink",
+        "pyulog",
+        "docker",
+        "rerun-sdk",
+        "ulog-rrd",
+        "boto3",
+        "ovnewton",
+        "ovrtx",
+        "ovstage",
+        "torch",
+        "warp-optix",
+    }
 )
 
 
@@ -33,6 +45,7 @@ def test_base_dependencies_omit_px4_rerun_s3_rtx_and_policy_extras():
     assert {"pymavlink", "docker"}.issubset(extras["px4"])
     assert {"pymavlink"}.issubset(extras["companion"])
     assert {"rerun-sdk", "ulog-rrd"}.issubset(extras["rerun"])
+    assert {"pyulog", "scipy"}.issubset(extras["sim2real"])
     assert any(dep.lower() == "newton[optix]" for dep in project["optional-dependencies"]["optix"])
     assert any("companion" in dep.lower() for dep in project["optional-dependencies"]["all"])
     assert any(dep.lower() == "nexus-uav[px4]" for dep in project["optional-dependencies"]["replay"])
@@ -280,5 +293,23 @@ def test_public_sdk_and_rollout_import_without_optional_extras():
         "for n in ('WarpCameraSensor', 'OptixCameraSensor', 'WarpLidarSensor', 'OptixLidarSensor'):\n"
         "    assert getattr(nexus_uav, n) is not None\n"
         "assert 'warp_optix' not in sys.modules\n"
+        "assert 'pyulog' not in sys.modules\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_base_and_sim2real_import_without_pyulog_or_scipy():
+    """Base ``nexus_uav`` and ``nexus_uav.sim2real`` import cleanly without ``pyulog`` or ``scipy``."""
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "sys.modules['pyulog'] = None\n"
+        "sys.modules['scipy'] = None\n"
+        "import nexus_uav\n"
+        "import nexus_uav.sim2real as s2r\n"
+        "assert callable(s2r.load_ulog)\n"
+        "assert callable(s2r.fit_analytical_parameters)\n"
+        "assert 'pyulog' not in nexus_uav.__all__\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)

@@ -99,14 +99,14 @@ jobs:
           DEV_CONSTRAINTS="$RUNNER_TEMP/dev-constraints-$RESOLUTION.txt"
 
           uv export --frozen --no-hashes --no-dev --no-emit-project --no-annotate \
-            --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy \
+            --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy --extra sim2real \
             -o "$LOCKED_CPU"
           uv export --frozen --no-hashes --only-group dev --no-emit-project --no-annotate -o "$LOCKED_DEV"
 
           uv venv --python 3.12 "$TEST_VENV"
           uv pip install --python "$TEST_VENV/bin/python" \
             --resolution "$RESOLUTION" --no-sources --only-binary :all: \
-            -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy
+            -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy --extra sim2real
           uv pip freeze --python "$TEST_VENV/bin/python" > "$CONSTRAINTS"
 
           "$TEST_VENV/bin/python" scripts/ci/nightly_deps.py diff-lock \
@@ -149,11 +149,11 @@ jobs:
         D="$RUNNER_TEMP/gpu-highest-dev.txt";
         DC="$RUNNER_TEMP/gpu-highest-dev-constraints.txt";
         uv export --frozen --no-hashes --no-dev --no-emit-project --no-annotate
-        --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy -o "$L";
+        --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy --extra sim2real -o "$L";
         uv export --frozen --no-hashes --only-group dev --no-emit-project --no-annotate -o "$LD";
         uv venv --python 3.12 "$V";
         uv pip install --python "$V/bin/python" --resolution highest --no-sources --only-binary :all:
-        -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy;
+        -r pyproject.toml --extra px4 --extra companion --extra rerun --extra s3 --extra replay --extra policy --extra sim2real;
         uv pip freeze --python "$V/bin/python" > "$C";
         "$V/bin/python" scripts/ci/nightly_deps.py diff-lock --label "gpu-highest" --exported "$L";
         uv pip install --python "$V/bin/python" --no-deps --no-sources -e .;

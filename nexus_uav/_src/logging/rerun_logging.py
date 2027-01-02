@@ -1873,3 +1873,36 @@ def build_rerun_sink(
     return RerunRecordingSink(
         model, base=base, serve=viewer, record_to_rrd=record_to_rrd, debug=debug, settings=settings
     )
+
+
+def write_scalar_series_rrd(
+    path: str | os.PathLike[str],
+    series: Sequence[tuple[str, np.ndarray, np.ndarray]],
+    *,
+    recording_name: str = "nexus_comparison",
+    timeline: str = "time",
+):
+    """Write named scalar time series ``(entity_path, times_s, values)`` to a standalone Rerun ``.rrd`` file.
+
+    Keeps direct ``rerun`` imports confined to this module so callers outside ``logging`` stay
+    Rerun-free until the recording is actually written.
+    """
+    from pathlib import Path
+
+    require_rerun()
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rec = rr.RecordingStream(recording_name)
+    rec.save(str(out))
+    for entity, times_s, values in series:
+        t = np.asarray(times_s, dtype=np.float64)
+        vals = np.asarray(values, dtype=np.float64)
+        if t.size == 0:
+            continue
+        rec.send_columns(
+            entity,
+            indexes=[rr.TimeColumn(timeline, duration=t)],
+            columns=rr.Scalars.columns(scalars=vals),
+        )
+    rec.flush()
+    return out

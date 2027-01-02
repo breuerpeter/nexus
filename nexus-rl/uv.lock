@@ -1070,23 +1070,25 @@ requires-dist = [
     { name = "pymavlink", marker = "extra == 'companion'", specifier = ">=2.4.49" },
     { name = "pymavlink", marker = "extra == 'px4'", specifier = ">=2.4.49" },
     { name = "pyulog", marker = "extra == 'replay'", specifier = ">=1.2" },
+    { name = "pyulog", marker = "extra == 'sim2real'", specifier = ">=1.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "rerun-sdk", marker = "extra == 'rerun'", specifier = ">=0.41.0,<0.42" },
     { name = "ruckig", marker = "extra == 'acados'", specifier = ">=0.14" },
     { name = "ruckig", marker = "extra == 'examples'", specifier = ">=0.14" },
     { name = "scipy", specifier = ">=1.11.0" },
+    { name = "scipy", marker = "extra == 'sim2real'", specifier = ">=1.14" },
     { name = "torch", marker = "extra == 'policy'" },
     { name = "ulog-rrd", marker = "extra == 'rerun'", specifier = ">=0.2.1,<0.3" },
     { name = "usd-core", specifier = ">=25.8,<26.12" },
     { name = "warp-lang", specifier = ">=1.20.1,<1.21", index = "https://pypi.nvidia.com/" },
 ]
-provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "s3", "rtx", "optix", "all"]
+provides-extras = ["px4", "companion", "rerun", "policy", "examples", "acados", "replay", "sim2real", "s3", "rtx", "optix", "all"]
 
 [package.metadata.requires-dev]
 ci = [{ name = "evo", specifier = ">=1.36" }]
 dev = [
     { name = "import-linter", specifier = ">=2.15" },
-    { name = "nexus-uav", extras = ["px4", "companion", "rerun", "s3", "replay"] },
+    { name = "nexus-uav", extras = ["px4", "companion", "rerun", "s3", "replay", "sim2real"] },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-xdist", specifier = ">=3.8" },

@@ -10,6 +10,7 @@ name = nexus layered architecture
 type = layers
 layers =
     nexus_uav._src.cli
+    nexus_uav._src.sim2real
     nexus_uav._src.api
     nexus_uav._src.build
     nexus_uav._src.physics : nexus_uav._src.guidance
@@ -103,6 +104,20 @@ forbidden_modules =
 ignore_imports =
     nexus_uav._src.logging.rerun_logging -> rerun
 
+; Only PX4 ULog replay and sim2real config import pyulog, keeping the rest of nexus-uav pyulog-free.
+[importlinter:contract:pyulog-only-in-replay-and-sim2real]
+name = only replay and sim2real import pyulog
+type = forbidden
+as_packages = False
+allow_indirect_imports = True
+source_modules =
+    nexus_uav.**
+forbidden_modules =
+    pyulog
+ignore_imports =
+    nexus_uav._src.peers.px4_sitl.replay -> pyulog
+    nexus_uav._src.sim2real.config -> pyulog
+
 ; Vehicle modules stay free of concrete recording backends; the loop forwards frames to RecordingSink.
 [importlinter:contract:vehicle-never-imports-logging]
 name = vehicle modules never import the logging package
@@ -182,6 +197,7 @@ forbidden_modules =
     newton
     warp
     pymavlink
+    pyulog
     rerun
     ovrtx
     torch
@@ -213,6 +229,7 @@ forbidden_modules =
     nexus_uav._src.peers.companion
     nexus_uav._src.peers.companion.**
     pymavlink
+    pyulog
     docker
     rerun
     ulog_rrd
