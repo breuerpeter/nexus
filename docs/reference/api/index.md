@@ -25,7 +25,7 @@ implementation detail and **isn't** part of the public surface. Import from `nex
 -   **[Guidance](guidance.md)**: the role that turns a mission into a controller's setpoint, which a flight constructs and holds. Its classes are internal, so the page is the one exception to importing from `nexus_uav`.
 -   **[Peer and artifact SDK](sdk.md)**: `ProcessPeer`, `ContainerPeer`, `fetch_artifact`, `resolve_pin`, `claim_instance`, `LinkFaultRelay`, `RecordingSink`, `resolve_sink`, and `TestedConfig`, imported from `nexus_uav.sdk`.
 -   **[PX4](px4.md)**: `OffboardClient`, `Px4Fake`, the mission plan types, and `replay`, imported from `nexus_uav.px4`.
--   **[Companion](companion.md)**: `Companion` and `CompanionFake`, imported from `nexus_uav.companion`.
+-   **[Companion](companion.md)**: `Companion`, `CompanionFake`, `QemuArm64Peer`, and `QemuArm64Fake`, imported from `nexus_uav.companion`.
 -   **[Serial bridge](serial_bridge.md)**: `SerialBridge` and `SerialBridgeFake`, imported from `nexus_uav.serial_bridge`.
 -   **[App container](app_container.md)**: `AppContainerPeer` and `AppContainerFake`, imported from `nexus_uav.app_container`.
 -   **[Ouster UDP](ouster_udp.md)**: `OusterUdpPeer` and `OusterUdpFake`, imported from `nexus_uav.ouster_udp`.

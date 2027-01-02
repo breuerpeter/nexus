@@ -262,6 +262,7 @@ BUNDLED_PLUGIN = NexusPlugin(
         "px4_sitl": "nexus_uav._src.peers.px4_sitl.runner:Px4Sitl",
         "xrce_agent": "nexus_uav._src.peers.xrce_agent.runner:XrceAgent",
         "companion": "nexus_uav._src.peers.companion.runner:Companion",
+        "qemu_arm64": "nexus_uav._src.peers.qemu_arm64.runner:QemuArm64Peer",
         "serial_bridge": "nexus_uav._src.peers.serial_bridge.runner:SerialBridge",
         "app_container": "nexus_uav._src.peers.app_container.runner:AppContainerPeer",
         "ouster_udp": "nexus_uav._src.peers.ouster_udp:OusterUdpPeer",

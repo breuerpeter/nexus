@@ -84,5 +84,4 @@ companion keeps its own wall clock. The other apps run as fast as they can.
 
 The sim replaces the physical plane in every case. The rest of the stack runs progressively more real
 code as an app moves from batch CI toward a human flying the sim from real hardware. The items
-still to build to complete each app are the companion emulation, streaming,
-and Suite round-trip.
+still to build to complete each app are cloud streaming and Suite round-trip.

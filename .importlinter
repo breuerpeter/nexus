@@ -187,6 +187,8 @@ source_modules =
 forbidden_modules =
     nexus_uav._src.peers.companion
     nexus_uav._src.peers.companion.**
+    nexus_uav._src.peers.qemu_arm64
+    nexus_uav._src.peers.qemu_arm64.**
     nexus_uav._src.peers.px4_sitl
     nexus_uav._src.peers.px4_sitl.**
     nexus_uav._src.vehicle.controllers.px4
@@ -228,6 +230,8 @@ source_modules =
 forbidden_modules =
     nexus_uav._src.peers.companion
     nexus_uav._src.peers.companion.**
+    nexus_uav._src.peers.qemu_arm64
+    nexus_uav._src.peers.qemu_arm64.**
     pymavlink
     pyulog
     docker
@@ -263,6 +267,28 @@ forbidden_modules =
     torch
     warp_optix
 
+; Generic ARM64 QEMU peer stays free of PX4, Docker, renderer, Rerun, and ML stacks.
+[importlinter:contract:qemu-arm64-stays-self-contained]
+name = qemu_arm64 peer stays free of px4, docker, renderer, rerun, and torch
+type = forbidden
+as_packages = False
+source_modules =
+    nexus_uav._src.peers.qemu_arm64
+    nexus_uav._src.peers.qemu_arm64.**
+forbidden_modules =
+    nexus_uav._src.peers.px4_sitl
+    nexus_uav._src.peers.px4_sitl.**
+    nexus_uav._src.vehicle.controllers.px4
+    nexus_uav._src.vehicle.controllers.px4.**
+    nexus_uav.px4
+    docker
+    ovnewton
+    ovrtx
+    ovstage
+    rerun
+    torch
+    warp_optix
+
 ; Generic application container peer stays free of PX4, companion, vehicle, renderers, recording, ML, and direct docker imports.
 [importlinter:contract:app-container-stays-generic]
 name = app container peer stays generic and free of direct docker and optional stacks
@@ -277,6 +303,8 @@ forbidden_modules =
     nexus_uav._src.peers.px4_sitl.**
     nexus_uav._src.peers.companion
     nexus_uav._src.peers.companion.**
+    nexus_uav._src.peers.qemu_arm64
+    nexus_uav._src.peers.qemu_arm64.**
     nexus_uav._src.vehicle
     nexus_uav._src.vehicle.**
     nexus_uav.px4
@@ -307,6 +335,8 @@ forbidden_modules =
     nexus_uav._src.peers.px4_sitl.**
     nexus_uav._src.peers.companion
     nexus_uav._src.peers.companion.**
+    nexus_uav._src.peers.qemu_arm64
+    nexus_uav._src.peers.qemu_arm64.**
     nexus_uav._src.peers.app_container
     nexus_uav._src.peers.app_container.**
     nexus_uav._src.vehicle

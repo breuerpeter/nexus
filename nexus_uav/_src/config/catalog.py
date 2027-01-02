@@ -1164,7 +1164,9 @@ def _entry_summary(kind: str, entry: Any) -> str:
     if kind == "preset":
         return entry.description or "preset"
     if kind == "pin":
-        return f"ref {entry.ref}"
+        from nexus_uav._src.peers.pins import sanitize_pin_ref
+
+        return f"ref {sanitize_pin_ref(entry.ref)}"
     return str(entry)
 
 

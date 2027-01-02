@@ -51,7 +51,7 @@ from nexus_uav._src.core.registry import Registry
 from nexus_uav._src.core.run_folder import run_folder
 from nexus_uav._src.peers import CLOCKS, Peer, instance, peer_allowed_attrs, pins
 from nexus_uav._src.peers.files import run_files
-from nexus_uav._src.peers.pins import PeerPin
+from nexus_uav._src.peers.pins import PeerPin, sanitize_pin_ref
 from nexus_uav._src.peers.serial import SerialLink
 from nexus_uav._src.physics import VehicleUsd
 from nexus_uav._src.usd.reader import authored_keywords, open_stage, read_connections, read_stage
@@ -815,7 +815,7 @@ def build_from_launch(
                 else:
                     if not callable(getattr(spec.cls, "check_pin", None)):
                         raise CatalogValueError(
-                            f"peer {name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})"
+                            f"peer {name!r} does not accept pin overrides (got {sanitize_pin_ref(pin.ref)!r} from {pin.source})"
                         )
                     try:
                         checked = spec.cls.check_pin(pin)
@@ -831,7 +831,7 @@ def build_from_launch(
             if non_none_pins and len(non_none_pins) != len(resolved_for_name):
                 raise ValueError(
                     f"peer {name!r}: conflicting pins across multiple instances "
-                    f"(pinned to {non_none_pins[0].ref!r} and unpinned)"
+                    f"(pinned to {sanitize_pin_ref(non_none_pins[0].ref)!r} and unpinned)"
                 )
             peer_pins[name] = _merge_checked_pins(name, non_none_pins) if non_none_pins else None
         try:
@@ -861,6 +861,8 @@ def build_from_launch(
                     inst_backend = getattr(spec.instance, "_raw_backend", None)
                     if inst_backend is not None:
                         trust_attrs["backend"] = inst_backend
+                if spec.prim in preset_peer_keys and resolved.preset_origin_kind is not None:
+                    trust_attrs["_preset_origin_kind"] = resolved.preset_origin_kind
                 check_trust(pin_for_spec, trust_attrs)
 
         # Coordinate explicit component-to-peer instance requirements before claiming locks
@@ -1502,7 +1504,9 @@ def _run_required(
         if pin is not None:
             if not callable(getattr(cls, "check_pin", None)):
                 err_cls = CatalogValueError if resolved_launch is not None else ValueError
-                raise err_cls(f"peer {cls.name!r} does not accept pin overrides (got {pin.ref!r} from {pin.source})")
+                raise err_cls(
+                    f"peer {cls.name!r} does not accept pin overrides (got {sanitize_pin_ref(pin.ref)!r} from {pin.source})"
+                )
             try:
                 checked = cls.check_pin(pin)
             except ValueError as exc:
@@ -1543,7 +1547,10 @@ def _run_required(
         catalog_peer_keys |= meta_keys
         _check_untrusted_project_pin_credentials(enriched_spec, checked)
         if callable(check_trust := getattr(cls, "check_launch_trust", None)):
-            check_trust(checked, enriched_spec.kwargs)
+            trust_attrs = dict(enriched_spec.kwargs)
+            if spec_key in preset_kwarg_keys and preset_origin_kind is not None:
+                trust_attrs["_preset_origin_kind"] = preset_origin_kind
+            check_trust(checked, trust_attrs)
         resolved_pins[cls] = checked
         req_specs_by_cls[cls] = enriched_spec
 
@@ -1591,6 +1598,7 @@ def _run_required(
         raise RunError(str(exc)) from exc
     run_instance = claim.instance if claim is not None else (requested_instance or 0)
     started: list = []
+    links: list = []
     needed: dict[str, Any] = {}
     built_sensors: list = []
     try:
@@ -1642,6 +1650,15 @@ def _run_required(
         for cls in req_peers.values():
             if cls not in ordered_classes:
                 ordered_classes.append(cls)
+        ordered_specs = [req_specs_by_cls[cls] for cls in ordered_classes]
+        try:
+            links, serial_ends = _serial_links(ordered_specs)
+        except (ValueError, TypeError) as exc:
+            if (preset_spec is not None or catalog_peer_keys or launch_overrides) and not isinstance(
+                exc, CatalogValueError
+            ):
+                raise CatalogValueError(str(exc)) from exc
+            raise
         made_by_cls: dict[type, Any] = {}
         made_specs: list[PeerSpec] = []
         made_peers: list[Any] = []
@@ -1655,6 +1672,7 @@ def _run_required(
                     None,
                     instance_name=cls.name,
                     pin=resolved_pins[cls],
+                    serial=serial_ends.get(spec_key, {}),
                     preset_kwargs=preset_kwarg_keys.get(spec_key, frozenset()),
                 ),
                 dict(req_spec.kwargs),
@@ -1719,8 +1737,11 @@ def _run_required(
             live_ids.add(id(peer))
             _check_ports_checked(live_ids)
     except BaseException:
-        _stop_all([*started, *([claim] if claim is not None else [])])
+        _stop_all([*started, *links, *([claim] if claim is not None else [])])
         raise
+    if links:
+        # Stop serial pseudoterminals after peers stop and before releasing the instance claim.
+        started.extend(links)
     if claim is not None:
         # Append the instance claim last so forward teardown stops every peer before releasing the lock.
         started.append(claim)
@@ -2007,10 +2028,12 @@ def _merge_checked_pins(name: str, checked_list: list[Any]) -> Any:
     merged_commit = getattr(first_checked, "commit", None)
     merged_artifacts: dict[str, str] = {}
     for checked in checked_list:
-        if getattr(checked, "ref", None) != first_ref:
+        other_ref = getattr(checked, "ref", None)
+        if other_ref != first_ref:
+            safe_first = sanitize_pin_ref(first_ref) if isinstance(first_ref, str) else first_ref
+            safe_other = sanitize_pin_ref(other_ref) if isinstance(other_ref, str) else other_ref
             raise CatalogValueError(
-                f"peer {name!r}: distinct implementations disagree on pin ref "
-                f"({first_ref!r} and {getattr(checked, 'ref', None)!r})"
+                f"peer {name!r}: distinct implementations disagree on pin ref ({safe_first!r} and {safe_other!r})"
             )
         checked_commit = getattr(checked, "commit", None)
         if checked_commit is not None:

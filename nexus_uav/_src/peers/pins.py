@@ -9,9 +9,11 @@ peer states the form the value takes and checks it.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
@@ -22,8 +24,55 @@ if TYPE_CHECKING:
 
 _PEERS = Path(__file__).parent
 _RESERVED_KEYS = frozenset({"track"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TRUST_PROJECT_PINS_ENV = "NEXUS_TRUST_PROJECT_PINS"
 """Environment variable (``1``) opting in to executing project-catalog or project-preset peer pins on the host."""
+
+
+def _redacted_malformed_url(url: str) -> str:
+    """Return a safe placeholder for a malformed URL without echoing credentials or query values."""
+    scheme, sep, _ = url.partition("://")
+    if sep and scheme and scheme.replace("+", "").replace("-", "").replace(".", "").isalnum():
+        return f"{scheme}://<invalid-url>"
+    return "<invalid-url>"
+
+
+def sanitize_url(url: str) -> str:
+    """Strip userinfo, redact query strings, and drop fragments from a URL before logging or recording in receipts."""
+    try:
+        parsed = urlparse(url)
+        if not parsed.scheme:
+            return url
+        has_userinfo = parsed.username is not None or parsed.password is not None or "@" in parsed.netloc
+        if not has_userinfo and not parsed.query and not parsed.fragment:
+            return url
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        query = "<redacted>" if parsed.query else ""
+        return urlunparse((parsed.scheme, netloc, parsed.path, "", query, ""))
+    except ValueError:
+        return _redacted_malformed_url(url)
+
+
+def sanitize_pin_ref(ref: str) -> str:
+    """Redact credential-bearing URL userinfo, query parameters, and fragments inside a peer pin or image reference."""
+    stripped = ref.strip()
+    if "://" not in stripped:
+        return ref
+    if any(ch in stripped for ch in ("\x00", "\n", "\r")):
+        return _redacted_malformed_url(stripped)
+    if stripped.startswith(("/", "./", "../", "~")):
+        return ref
+    url, sep, sha = stripped.rpartition("@")
+    if sep and _SHA256_RE.fullmatch(sha):
+        return f"{sanitize_url(url)}@{sha}"
+    return sanitize_url(stripped)
 
 
 def project_pins_trusted() -> bool:
@@ -111,7 +160,7 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
         ).with_project_origin(raw.from_project)
     if isinstance(raw, str):
         if "\n" in raw or "\r" in raw:
-            raise ValueError(f"{source_label}: pin ref must be a single-line string, got {raw!r}")
+            raise ValueError(f"{source_label}: pin ref must be a single-line string, got {sanitize_pin_ref(raw)!r}")
         return PeerPin(ref=raw.strip(), source=source_label)
     if isinstance(raw, Mapping):
         unknown = sorted(set(raw) - {"ref", "artifacts"})
@@ -119,7 +168,8 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
             raise ValueError(f"{source_label}: unexpected pin field(s): {', '.join(unknown)}")
         raw_ref = raw.get("ref")
         if not isinstance(raw_ref, str) or "\n" in raw_ref or "\r" in raw_ref:
-            raise ValueError(f"{source_label}: pin `ref` must be a single-line string, got {raw_ref!r}")
+            safe_ref = sanitize_pin_ref(raw_ref) if isinstance(raw_ref, str) else raw_ref
+            raise ValueError(f"{source_label}: pin `ref` must be a single-line string, got {safe_ref!r}")
         raw_artifacts = raw.get("artifacts", {})
         if not isinstance(raw_artifacts, Mapping):
             raise ValueError(f"{source_label}: pin `artifacts` must be a mapping")
