@@ -1377,3 +1377,63 @@ def test_rollout_open_loop_sensor_receives_trace_controls_on_fused_and_modular_p
     _roll(usd_mod, init, cmds, components=[probe_mod])
     assert len(probe_mod.seen) == len(cmds)
     np.testing.assert_allclose(np.stack(probe_mod.seen, axis=0), cmds, atol=1e-6)
+
+
+def test_rollout_open_loop_forwards_build_ctx_and_seedtree_to_declared_elements(tmp_path) -> None:
+    """Custom ``Registry`` element classes receive actual ``dt``, ``seed``, and ``physics`` on both paths."""
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.actuators.motor import Motor
+    from nexus_uav._src.vehicle.forces.drag import AirframeDrag
+
+    seen_motor_ctxs: list[tuple[float, int, bool, int]] = []
+    seen_drag_ctxs: list[tuple[float, int, bool, int]] = []
+
+    class _CtxMotor(Motor):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_motor_ctxs.append((ctx.dt, ctx.seed, ctx.physics is not None, ctx.num_envs))
+            return super().from_usd(ctx, attrs)
+
+    class _CtxDrag(AirframeDrag):
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            seen_drag_ctxs.append((ctx.dt, ctx.seed, ctx.physics is not None, ctx.num_envs))
+            return super().from_usd(ctx, attrs)
+
+    usd = _quad_usd(tmp_path, "ctx_drag_motor.usda", drag=((0.1, 0.1, 0.2), (0.05, 0.05, 0.1)))
+    init = _state([[0, 0, 10], [1, 0, 10]])
+    cmds = np.full((2, 3, 4), 0.4, dtype=np.float32)
+
+    # 1) Modular path via custom NexusMotorAPI.
+    _roll(usd, init, cmds, dt=0.01, registry=Registry({"NexusMotorAPI": _CtxMotor}))
+    assert len(seen_motor_ctxs) == 4
+    assert all(
+        dt == pytest.approx(0.01) and seed != 0 and has_phys and n == 2 for dt, seed, has_phys, n in seen_motor_ctxs
+    )
+    assert len({seed for _, seed, _, _ in seen_motor_ctxs}) == 4
+
+    # 2) Fused path via custom NexusDragAPI.
+    _roll(usd, init, cmds, dt=0.01, registry=Registry({"NexusDragAPI": _CtxDrag}))
+    assert len(seen_drag_ctxs) == 1
+    dt_val, seed_val, has_phys, n_envs = seen_drag_ctxs[0]
+    assert dt_val == pytest.approx(0.01) and seed_val != 0 and has_phys and n_envs == 2
+
+
+def test_rollout_open_loop_rejects_registry_element_declaring_requires_before_connect(tmp_path) -> None:
+    """``rollout_open_loop`` rejects ``requires`` on ``Registry``-resolved stage elements before calling ``connect``."""
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.vehicle.actuators.motor import Motor
+
+    class _PeerRequiringMotor(Motor):
+        requires = ("telemetry",)
+
+        def connect(self, links) -> None:
+            del links
+            raise AssertionError("connect must not run when a registry element requires a peer")
+
+    usd = _quad_usd(tmp_path, "peer_req_motor.usda")
+    init = _state([[0, 0, 10]])
+    cmds = np.full((3, 4), 0.5, dtype=np.float32)
+
+    with pytest.raises(ValueError, match=r"starts no peers.*'telemetry'.*Sim"):
+        _roll(usd, init, cmds, registry=Registry({"NexusMotorAPI": _PeerRequiringMotor}))

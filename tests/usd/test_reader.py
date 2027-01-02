@@ -256,8 +256,20 @@ def test_resolve_enclosing_body_ignores_unrelated_descendant_matching_root_prefi
     bodies_num = ["/World/env_0/Robot/body", "/World/env_0/Robot/quad_1"]
     assert resolve_enclosing_body("/quad/body/Pod/Camera", bodies_num) == ("/quad/body", [0])
 
-    # Genuine single-segment numeric clones at root or direct env_N level still match single-body vehicles.
+    # Exact-leaf descendant beneath an unrelated parent also can't steal /quad/body from /Robot/body.
+    bodies_exact_leaf = ["/World/env_0/Robot/body", "/World/env_0/Robot/quad"]
+    assert resolve_enclosing_body("/quad/body/Pod/Lidar", bodies_exact_leaf) == ("/quad/body", [0])
+    # Even a top-level /World/quad prop can't beat the multi-segment /Robot/body match for /quad/body.
+    assert resolve_enclosing_body("/quad/body/Pod/Lidar", ["/World/env_0/Robot/body", "/World/quad"]) == (
+        "/quad/body",
+        [0],
+    )
+
+    # Genuine single-segment numeric clones and anchored prefixes still match single-body vehicles.
     assert resolve_enclosing_body("/quad/Imu", ["/quad_0", "/quad_1"]) == ("/quad", [0, 1])
+    assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/quad", "/World/env_1/quad"]) == ("/quad", [0, 1])
+    assert resolve_enclosing_body("/quad/Imu", ["/World/quad"]) == ("/quad", [0])
     assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/quad_1", "/World/env_1/quad_1"]) == ("/quad", [0, 1])
-    # Non-env parent with numeric single-segment child never matches /quad.
+    # Non-env parent with single-segment child never matches /quad.
+    assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/Robot/quad"]) == (None, [])
     assert resolve_enclosing_body("/quad/Imu", ["/World/env_0/Robot/quad_1"]) == (None, [])

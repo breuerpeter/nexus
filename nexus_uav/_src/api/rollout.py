@@ -413,7 +413,15 @@ def _build_rollout_elements(
             for s in specs
             if not (has_bus_override and s.schema == "NexusBatteryAPI")
         ]
-        built = assembly.declared_elements(physics, stage_data, None, 0, specs=mod_specs)
+        built = assembly.declared_elements(
+            physics,
+            stage_data,
+            None,
+            0,
+            specs=mod_specs,
+            build_ctx=rollout_ctx,
+            seedtree=seedtree,
+        )
         for role in assembly.ELEMENT_ROLES:
             items = [(s, c) for s, c in built if s.role == role]
             counts: dict[str, int] = {}
@@ -468,7 +476,19 @@ def _build_rollout_elements(
             raise ValueError(f"{r.body}: nexus:inputs:bus_voltage targets {bv}, which declares no battery")
     prop = RotorPropulsion(physics.model, declared)
     drag_specs = [s for s in specs if s.schema == "NexusDragAPI"]
-    built_drags = assembly.declared_elements(physics, stage_data, None, 0, specs=drag_specs) if drag_specs else []
+    built_drags = (
+        assembly.declared_elements(
+            physics,
+            stage_data,
+            None,
+            0,
+            specs=drag_specs,
+            build_ctx=rollout_ctx,
+            seedtree=seedtree,
+        )
+        if drag_specs
+        else []
+    )
     cmd_els = []
     act_els = [prop]
     force_els = [c for _, c in built_drags]
@@ -763,6 +783,14 @@ def rollout_open_loop(
                 *extra_estimators,
                 *extra_guidances,
             ]
+            for comp in all_rollout_comps:
+                req = tuple(getattr(comp, "requires", ()) or ())
+                if req:
+                    names = ", ".join(repr(str(r)) for r in req)
+                    raise ValueError(
+                        f"rollout_open_loop starts no peers, but {type(comp).__name__} requires {names}; "
+                        "use Sim(..., components=[...], peers=[...]) for runs that need peers"
+                    )
 
             use_per_rotor_bus = bus_v is not None and used_modular
             if use_per_rotor_bus:

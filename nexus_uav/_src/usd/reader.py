@@ -206,6 +206,11 @@ def read_connections(
 _ENV_SEGMENT = re.compile(r"^env_?\d+$")
 
 
+def _single_segment_root_anchored(parts: tuple[str, ...], root_pos: int) -> bool:
+    """Return whether a single-segment target at ``root_pos`` sits at root, ``/World``, or ``env_N`` level."""
+    return root_pos == 0 or _ENV_SEGMENT.match(parts[root_pos - 1]) is not None or parts[:root_pos] == ("World",)
+
+
 def _match_labels_tier1(labels: Sequence[str], target: str) -> tuple[list[int], list[int]]:
     """Return ``(exact_root_prefixed, clone_root_prefixed)`` Tier 1 match indices for ``target``."""
     target_parts = tuple(p for p in target.split("/") if p)
@@ -223,9 +228,10 @@ def _match_labels_tier1(labels: Sequence[str], target: str) -> tuple[list[int], 
         if root_pos < 0 or parts[root_pos + 1 :] != rest:
             continue
         if parts[root_pos] == root:
-            exact_root.append(i)
+            if rest or _single_segment_root_anchored(parts, root_pos):
+                exact_root.append(i)
         elif clone_root.match(parts[root_pos]):
-            if rest or root_pos == 0 or _ENV_SEGMENT.match(parts[root_pos - 1]):
+            if rest or _single_segment_root_anchored(parts, root_pos):
                 cloned.append(i)
     return exact_root, cloned
 
@@ -311,8 +317,10 @@ def resolve_enclosing_body(
             if exact:
                 matched = [*exact, *(i for i in matched if bodies[i] != ancestor)]
             return ancestor, matched
-    # Pass 2: genuine exact-root prefixed clone matches (for example /World/env_0/quad/body for /quad/body).
+    # Pass 2: multi-segment exact-root prefixed clone matches (for example /World/env_0/quad/body for /quad/body).
     for ancestor in ancestors:
+        if len([p for p in ancestor.split("/") if p]) < 2:
+            continue
         exact_root, cloned = _match_labels_tier1(bodies, ancestor)
         if exact_root:
             matched = [*exact_root, *cloned] if cloned else exact_root
@@ -329,13 +337,14 @@ def resolve_enclosing_body(
         matched = _match_labels_tier2(bodies, ancestor)
         if matched:
             return ancestor, matched
-    # Pass 5: single-segment numeric renamed-root clone matches (for example /quad_0 or /env_0/quad_1 for /quad).
+    # Pass 5: single-segment anchored prefixed or numeric clone matches (for example /World/env_0/quad or /quad_0).
     for ancestor in ancestors:
         if len([p for p in ancestor.split("/") if p]) != 1:
             continue
-        _, cloned = _match_labels_tier1(bodies, ancestor)
-        if cloned:
-            return ancestor, cloned
+        exact_root, cloned = _match_labels_tier1(bodies, ancestor)
+        if exact_root or cloned:
+            matched = [*exact_root, *cloned] if (exact_root and cloned) else (exact_root or cloned)
+            return ancestor, matched
     return None, []
 
 

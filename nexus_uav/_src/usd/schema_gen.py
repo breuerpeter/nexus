@@ -84,14 +84,14 @@ def _check_usd_identifier(value: str, *, kind: str, owner: str = "") -> str:
 
 
 def _check_identifier_sequence(raw: Any, *, field: str, owner: str) -> tuple[str, ...]:
-    """Check that sequence metadata isn't a bare string and holds valid OpenUSD identifiers."""
+    """Check that sequence metadata is an ordered list or tuple of valid OpenUSD identifiers."""
     if isinstance(raw, str):
         raise TypeError(
-            f"{owner}: {field} must be a sequence of OpenUSD identifiers, not str {raw!r} "
+            f"{owner}: {field} must be a list or tuple of OpenUSD identifiers, not str {raw!r} "
             f"(for one entry write ({raw!r},))"
         )
-    if isinstance(raw, bytes) or not isinstance(raw, Sequence):
-        raise TypeError(f"{owner}: {field} must be a sequence of OpenUSD identifiers, got {type(raw).__name__}")
+    if not isinstance(raw, (list, tuple)):
+        raise TypeError(f"{owner}: {field} must be a list or tuple of OpenUSD identifiers, got {type(raw).__name__}")
     return tuple(_check_usd_identifier(item, kind=field, owner=owner) for item in raw)
 
 
@@ -537,9 +537,10 @@ def render_plug_info(
         types[spec.type_name] = entry
 
     info: dict[str, Any] = {}
-    if retired_schemas:
+    if retired_schemas is not None:
         checked_retired = _check_identifier_sequence(retired_schemas, field="retired_schemas", owner=plugin_name)
-        info["NexusRetiredSchemas"] = list(checked_retired)
+        if checked_retired:
+            info["NexusRetiredSchemas"] = list(checked_retired)
     info["Types"] = types
 
     payload = {
@@ -1056,9 +1057,10 @@ def generate_schema_files(
         raise ValueError("output_dir is required when schema source has no module directory")
     resolved_plugin = plugin_name or meta.get("plugin_name") or target_dir.name
     resolved_doc = layer_doc if layer_doc is not None else meta.get("layer_doc")
-    resolved_retired = (
-        tuple(retired_schemas) if retired_schemas is not None else tuple(meta.get("retired_schemas") or ())
-    )
+    raw_retired = retired_schemas if retired_schemas is not None else meta.get("retired_schemas", ())
+    if raw_retired is None:
+        raw_retired = ()
+    resolved_retired = _check_identifier_sequence(raw_retired, field="retired_schemas", owner=resolved_plugin)
 
     plug_text = render_plug_info(specs, plugin_name=resolved_plugin, retired_schemas=resolved_retired)
     usda_text = render_generated_schema(specs, layer_doc=resolved_doc)
@@ -1090,10 +1092,15 @@ def generate_schema_files(
                 validate_schema_dir(staging_dir, schemas=specs, exclude_dirs=own_dirs)
         target_dir.mkdir(parents=True, exist_ok=True)
         for dest, data in ((plug_path, plug_bytes), (usda_path, usda_bytes)):
+            try:
+                mode = dest.stat().st_mode & 0o777
+            except FileNotFoundError:
+                mode = 0o644
             fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=f".{dest.name}.", suffix=".tmp")
             try:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(data)
+                os.chmod(tmp_name, mode)
                 os.replace(tmp_name, dest)
             except BaseException:
                 with contextlib.suppress(OSError):

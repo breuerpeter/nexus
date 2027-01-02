@@ -1090,7 +1090,10 @@ def test_enclosing_body_prefers_prefixed_clone_over_root_replaced_child_and_pres
 
 
 @pytest.mark.usefixtures("warp_cpu")
-@pytest.mark.parametrize("distractor_label", ["/World/env_0/Robot/quad_motor", "/World/env_0/Robot/quad_1"])
+@pytest.mark.parametrize(
+    "distractor_label",
+    ["/World/env_0/Robot/quad_motor", "/World/env_0/Robot/quad_1", "/World/env_0/Robot/quad"],
+)
 def test_enclosing_body_prefers_root_replaced_body_over_unrelated_quad_child(distractor_label: str) -> None:
     """Mounted sensors bind to ``/World/env_0/Robot/body`` instead of an unrelated ``quad_*`` descendant."""
     from pxr import Gf, Usd, UsdGeom

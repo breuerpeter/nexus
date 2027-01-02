@@ -659,3 +659,64 @@ def test_schema_gen_rejects_plugin_name_and_schema_collisions_with_core_and_inst
     # Regenerating installed_alpha_dir in place excludes itself and succeeds cleanly.
     generate_schema_files([_AcmeWinchAPI], installed_alpha_dir, plugin_name="alpha_plug", validate=True)
     assert validate_schema_dir(installed_alpha_dir) == ["AcmeWinchAPI"]
+
+
+def test_schema_gen_rejects_bare_string_or_set_retired_schemas_and_sets_readable_mode(tmp_path: Path):
+    """``RETIRED_SCHEMAS`` rejects bare strings and sets, and atomic output files keep readable permissions."""
+    from nexus_uav.sdk import Attr, Schema
+
+    class _SampleAPI(Schema):
+        schema_id = "SamplePermAPI"
+        applies_to = ("Xformable",)
+        rate: float = Attr(10.0, doc="Rate.")
+
+    # Direct bare string and unordered set rejected with TypeError before tuple coercion.
+    with pytest.raises(TypeError, match=r"retired_schemas.*not str"):
+        generate_schema_files(
+            [_SampleAPI], tmp_path / "bad_str", plugin_name="bad_str", retired_schemas="OldSensorAPI", validate=False
+        )
+    with pytest.raises(TypeError, match=r"retired_schemas.*list or tuple.*set"):
+        generate_schema_files(
+            [_SampleAPI],
+            tmp_path / "bad_set",
+            plugin_name="bad_set",
+            retired_schemas={"OldSensorAPI"},  # type: ignore[arg-type]
+            validate=False,
+        )
+
+    # Module-level RETIRED_SCHEMAS = ("OldSensorAPI") (missing trailing comma) and set also fail loudly.
+    bad_str_mod = tmp_path / "bad_str_schemas.py"
+    bad_str_mod.write_text(
+        "from nexus_uav.sdk import Attr, Schema\n"
+        'PLUGIN_NAME = "bad_str_mod"\n'
+        'RETIRED_SCHEMAS = ("OldSensorAPI")\n'
+        "class ModSampleAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    rate: float = Attr(10.0, doc="Rate.")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(TypeError, match=r"retired_schemas.*not str"):
+        generate_schema_files(bad_str_mod, tmp_path / "out_bad_str", validate=False)
+
+    bad_set_mod = tmp_path / "bad_set_schemas.py"
+    bad_set_mod.write_text(
+        "from nexus_uav.sdk import Attr, Schema\n"
+        'PLUGIN_NAME = "bad_set_mod"\n'
+        'RETIRED_SCHEMAS = {"OldSensorAPI"}\n'
+        "class ModSampleAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    rate: float = Attr(10.0, doc="Rate.")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(TypeError, match=r"retired_schemas.*list or tuple.*set"):
+        generate_schema_files(bad_set_mod, tmp_path / "out_bad_set", validate=False)
+
+    # Generated files are group/world-readable (0o644) rather than mkstemp's 0o600, and preserve existing modes.
+    out_dir = tmp_path / "readable_plug"
+    plug_path, usda_path = generate_schema_files([_SampleAPI], out_dir, plugin_name="readable_plug", validate=False)
+    assert (plug_path.stat().st_mode & 0o777) == 0o644
+    assert (usda_path.stat().st_mode & 0o777) == 0o644
+
+    os.chmod(plug_path, 0o640)
+    generate_schema_files([_SampleAPI], out_dir, plugin_name="readable_plug", validate=False)
+    assert (plug_path.stat().st_mode & 0o777) == 0o640
