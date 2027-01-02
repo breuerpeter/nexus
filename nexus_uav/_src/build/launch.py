@@ -17,7 +17,7 @@ import math
 import pathlib
 import re
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -853,18 +853,7 @@ def build_from_launch(
         # claiming instances, or starting any peer (so clean=True never wipes an earlier peer's store first).
         for spec in all_pin_specs:
             pin_for_spec = peer_pins_by_prim.get(spec.prim)
-            if pin_for_spec is not None and pin_for_spec.from_project and not pins.project_pins_trusted():
-                inst = spec.instance
-                has_env = bool(getattr(inst, "env", None)) if inst is not None else bool(spec.kwargs.get("env"))
-                has_explicit_image = (
-                    _instance_has_explicit_image(inst) if inst is not None else bool(spec.kwargs.get("image"))
-                )
-                if has_env or has_explicit_image:
-                    raise RunError(
-                        f"refusing untrusted project pin {pin_for_spec.ref!r} from {pin_for_spec.source} "
-                        f"for peer {spec.name!r} configured with env credentials or an explicit image; "
-                        f"set {pins.TRUST_PROJECT_PINS_ENV}=1 or pass an explicit --peer override to allow it"
-                    )
+            _check_untrusted_project_pin_credentials(spec, pin_for_spec)
             if callable(check_trust := getattr(spec.cls, "check_launch_trust", None)):
                 trust_attrs = dict(spec.kwargs)
                 if spec.instance is not None and "backend" not in trust_attrs:
@@ -875,14 +864,13 @@ def build_from_launch(
 
         # Coordinate explicit component-to-peer instance requirements before claiming locks
         # so managed peers share that exact instance or fail fast when busy.
-        explicit_peer_instances: set[int] = set()
-        requested_from_preset = False
+        extra_instances: list[tuple[int, bool]] = []
         for comp, _, _ in validated_extra:
             req_fn = getattr(comp, "peer_instance_requirement", None)
             if callable(req_fn) and (req := req_fn()) is not None:
                 req_peer, req_inst = req
                 if req_peer in specs_by_name:
-                    explicit_peer_instances.add(int(req_inst))
+                    extra_instances.append((int(req_inst), False))
         for spec in added_preset_controllers:
             preset_req_fn = getattr(spec.cls, "preset_peer_instance_requirement", None)
             if callable(preset_req_fn):
@@ -895,34 +883,12 @@ def build_from_launch(
                 if req is not None:
                     req_peer, req_inst = req
                     if req_peer in specs_by_name:
-                        explicit_peer_instances.add(int(req_inst))
-                        requested_from_preset = True
-        for spec in all_pin_specs:
-            if spec.instance is not None:
-                peer_req_fn = getattr(spec.instance, "requested_instance", None)
-                if callable(peer_req_fn) and (req_inst := peer_req_fn()) is not None:
-                    if isinstance(req_inst, bool) or not isinstance(req_inst, int):
-                        raise ValueError(
-                            f"{spec.prim}: instance must be an integer in 0..{instance.COUNT - 1}, got {req_inst!r}"
-                        )
-                    explicit_peer_instances.add(req_inst)
-            elif "instance" in spec.kwargs and spec.kwargs["instance"] is not None:
-                raw_inst = spec.kwargs["instance"]
-                if isinstance(raw_inst, bool) or not isinstance(raw_inst, int):
-                    err_cls = CatalogValueError if spec.prim in catalog_peer_keys else ValueError
-                    raise err_cls(
-                        f"{spec.prim}: instance must be an integer in 0..{instance.COUNT - 1}, got {raw_inst!r}"
-                    )
-                explicit_peer_instances.add(raw_inst)
-                if spec.prim in catalog_peer_keys:
-                    requested_from_preset = True
-        if len(explicit_peer_instances) > 1:
-            err_cls = CatalogValueError if requested_from_preset else ValueError
-            raise err_cls(f"conflicting explicit peer instance requirements: {sorted(explicit_peer_instances)}")
-        requested_instance: int | None = next(iter(explicit_peer_instances), None)
-        if requested_instance is not None and not 0 <= requested_instance < instance.COUNT:
-            err_cls = CatalogValueError if requested_from_preset else ValueError
-            raise err_cls(f"instance must be an integer in 0..{instance.COUNT - 1}, got {requested_instance!r}")
+                        extra_instances.append((int(req_inst), True))
+        requested_instance, requested_from_preset = _resolve_requested_instance(
+            all_pin_specs,
+            catalog_peer_keys,
+            extra_instances=extra_instances,
+        )
 
         # Check stage rotor declarations, device selection, and run file paths BEFORE claiming an instance
         # lock or creating run folders so invalid vehicles fail fast without leaking locks.
@@ -1314,6 +1280,68 @@ def _freeze_sibling_ports(
     return _freeze_port_value(merged)
 
 
+def _check_untrusted_project_pin_credentials(spec: PeerSpec, pin: PeerPin | None) -> None:
+    """Refuse an untrusted project pin that redirects a peer carrying env credentials or an explicit image."""
+    if pin is None or not pin.from_project or pins.project_pins_trusted():
+        return
+    inst = spec.instance
+    has_env = bool(getattr(inst, "env", None)) if inst is not None else bool(spec.kwargs.get("env"))
+    has_explicit_image = _instance_has_explicit_image(inst) if inst is not None else bool(spec.kwargs.get("image"))
+    if has_env or has_explicit_image:
+        raise RunError(
+            f"refusing untrusted project pin {pin.ref!r} from {pin.source} "
+            f"for peer {spec.name!r} configured with env credentials or an explicit image; "
+            f"set {pins.TRUST_PROJECT_PINS_ENV}=1 or pass an explicit --peer override to allow it"
+        )
+
+
+def _resolve_requested_instance(
+    specs: Sequence[PeerSpec],
+    catalog_peer_keys: set[str] | frozenset[str],
+    *,
+    extra_instances: Iterable[tuple[int, bool]] = (),
+) -> tuple[int | None, bool]:
+    """Check and reconcile explicit peer instance requests across peers and components.
+
+    Returns ``(requested_instance, from_preset)`` where ``from_preset`` is true whenever a
+    catalog or preset source contributed an explicit instance request.
+    """
+    explicit_peer_instances: set[int] = set()
+    requested_from_preset = False
+    for req_inst, from_preset in extra_instances:
+        if isinstance(req_inst, bool) or not isinstance(req_inst, int):
+            err_cls = CatalogValueError if from_preset else ValueError
+            raise err_cls(f"instance must be an integer in 0..{instance.COUNT - 1}, got {req_inst!r}")
+        explicit_peer_instances.add(req_inst)
+        if from_preset:
+            requested_from_preset = True
+    for spec in specs:
+        if spec.instance is not None:
+            peer_req_fn = getattr(spec.instance, "requested_instance", None)
+            if callable(peer_req_fn) and (req_inst := peer_req_fn()) is not None:
+                if isinstance(req_inst, bool) or not isinstance(req_inst, int):
+                    raise ValueError(
+                        f"{spec.prim}: instance must be an integer in 0..{instance.COUNT - 1}, got {req_inst!r}"
+                    )
+                explicit_peer_instances.add(req_inst)
+        elif "instance" in spec.kwargs and spec.kwargs["instance"] is not None:
+            raw_inst = spec.kwargs["instance"]
+            if isinstance(raw_inst, bool) or not isinstance(raw_inst, int):
+                err_cls = CatalogValueError if spec.prim in catalog_peer_keys else ValueError
+                raise err_cls(f"{spec.prim}: instance must be an integer in 0..{instance.COUNT - 1}, got {raw_inst!r}")
+            explicit_peer_instances.add(raw_inst)
+            if spec.prim in catalog_peer_keys:
+                requested_from_preset = True
+    if len(explicit_peer_instances) > 1:
+        err_cls = CatalogValueError if requested_from_preset else ValueError
+        raise err_cls(f"conflicting explicit peer instance requirements: {sorted(explicit_peer_instances)}")
+    requested_instance: int | None = next(iter(explicit_peer_instances), None)
+    if requested_instance is not None and not 0 <= requested_instance < instance.COUNT:
+        err_cls = CatalogValueError if requested_from_preset else ValueError
+        raise err_cls(f"instance must be an integer in 0..{instance.COUNT - 1}, got {requested_instance!r}")
+    return requested_instance, requested_from_preset
+
+
 def _run_required(
     vehicle_usd,
     cfg: dict,
@@ -1512,6 +1540,7 @@ def _run_required(
         spec_with_preset = PeerSpec(base_spec.prim, base_spec.name, cls, merged_kwargs)
         (enriched_spec,), meta_keys = _apply_vehicle_metadata([spec_with_preset], vehicle_metadata)
         catalog_peer_keys |= meta_keys
+        _check_untrusted_project_pin_credentials(enriched_spec, checked)
         if callable(check_trust := getattr(cls, "check_launch_trust", None)):
             check_trust(checked, enriched_spec.kwargs)
         resolved_pins[cls] = checked
@@ -1540,37 +1569,73 @@ def _run_required(
             raise CatalogValueError(str(exc)) from exc
         raise
 
+    requested_instance, requested_from_preset = _resolve_requested_instance(
+        list(req_specs_by_cls.values()),
+        catalog_peer_keys,
+    )
     probes = [
         _instance_probe(spec, from_catalog=spec.prim in catalog_peer_keys)
         for spec in req_specs_by_cls.values()
         if getattr(spec.cls, "uses_instance", True)
     ]
     try:
-        claim = instance.claim_instance(probes) if probes else None
+        claim = instance.claim_instance(probes, instance=requested_instance) if probes else None
+    except ValueError as exc:
+        if requested_from_preset and not isinstance(exc, CatalogValueError):
+            raise CatalogValueError(str(exc)) from exc
+        raise
     except RuntimeError as exc:
         if isinstance(exc, RunError):
             raise
         raise RunError(str(exc)) from exc
-    run_instance = claim.instance if claim is not None else 0
+    run_instance = claim.instance if claim is not None else (requested_instance or 0)
     started: list = []
     needed: dict[str, Any] = {}
     built_sensors: list = []
     try:
         effective_cache = pathlib.Path(cfg_cache) if cfg_cache is not None else default_cache()
         effective_device = _effective_device(cfg)
+        physics_cfg = cfg.get("physics") or {}
+        effective_dt = float(
+            physics_cfg.get(
+                "dt",
+                resolved_launch.tested_config.runtime.dt if resolved_launch is not None else cfg.get("dt", 0.004),
+            )
+        )
+        scene_file = cfg.get("scene_usd_path") or (
+            resolved_launch.scene_usd_path if resolved_launch is not None else None
+        )
+        scene_start = (
+            cfg.get("scene_start")
+            if "scene_start" in cfg
+            else (resolved_launch.tested_config.scene_start if resolved_launch is not None else None)
+        )
+        from nexus_uav._src.vehicle.rotors import NoRotor
+        from nexus_uav._src.vehicle.rotors import rotors as read_rotors
+
+        try:
+            stage_rotors: tuple[Any, ...] = tuple(read_rotors(data))
+        except NoRotor:
+            stage_rotors = ()
+        active_peer_names = tuple(sorted({cls.name for cls in req_peers.values()}))
         base_ctx = BuildContext(
             stage=data.stage,
             model=physics.model if physics is not None else None,
+            physics=physics,
             run_instance=run_instance,
             run_dir=run_folder(),
             cache_dir=effective_cache,
             clean=clean,
             pins=dict(peer_pins),
-            files=tuple(run_files(usd, cfg.get("scene_usd_path"))),
+            peers=active_peer_names,
+            files=tuple(run_files(usd, scene_file)),
             vehicle_file=usd,
-            scene_file=cfg.get("scene_usd_path"),
-            scene_start=cfg.get("scene_start"),
+            scene_file=scene_file,
+            scene_start=scene_start,
             device=effective_device,
+            dt=effective_dt,
+            vehicle_metadata=vehicle_metadata,
+            rotors=stage_rotors,
         )
         ordered_classes: list[type] = []
         for cls in req_peers.values():
@@ -1603,16 +1668,12 @@ def _run_required(
 
         component_entries: list[tuple[str, object]] = []
         if build_sensors_flag:
-            sensor_ctx = BuildContext(
-                stage=data.stage,
-                model=physics.model,
-                run_instance=run_instance,
-                cache_dir=effective_cache,
-                pins=dict(peer_pins),
-                vehicle_file=usd,
-                device=effective_device,
+            built_sensors = build_sensors(
+                specs,
+                build_ctx=base_ctx,
+                seedtree=SeedTree(cfg.get("seed", 42)),
+                connections=data.connections,
             )
-            built_sensors = build_sensors(specs, build_ctx=sensor_ctx, seedtree=SeedTree(cfg.get("seed", 42)))
             component_entries = [(spec.prim, sensor) for spec, sensor in zip(specs, built_sensors, strict=True)]
 
         def _check_ports_checked(live: set[int] | frozenset[int] = frozenset()) -> None:

@@ -3094,3 +3094,128 @@ def test_github_download_non_json_http_200_reports_decode_error(tmp_path, monkey
     msg = str(exc_info.value)
     assert "invalid request URL or header value" not in msg
     assert "Expecting value" in msg
+
+
+def test_github_auth_callback_never_leaks_partial_repr_or_exception_secrets(tmp_path, monkeypatch, capsys):
+    """GitHub auth callback errors never leak credentials through ``repr`` of partials or raw exception text."""
+    import functools
+
+    from nexus_uav._src.assets.resolver import _resolve_github_token
+    from nexus_uav._src.cli.main import main as cli_main
+    from nexus_uav._src.config.catalog import CatalogSource
+    from nexus_uav._src.core.errors import AssetError
+
+    for var in ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    url = "github://acme/assets/releases/v1.0/quad.usdz"
+
+    # 1) functools.partial returning an unusable mapping names the type ("partial") and never leaks bound kwargs.
+    partial_cb = functools.partial(dict, access_token="ghp_secret_leak_test")
+    with pytest.raises(AssetError) as exc_partial:
+        _resolve_github_token(url, partial_cb)
+    partial_msg = str(exc_partial.value)
+    assert "partial" in partial_msg
+    assert "ghp_secret_leak_test" not in partial_msg
+
+    # 2) Raising auth callback reports only the exception type name without echoing secret text or chaining __cause__.
+    def _failing_cb():
+        raise RuntimeError("upstream token exchange failed for ghp_secret_exc_test")
+
+    with pytest.raises(AssetError) as exc_raise:
+        _resolve_github_token(url, _failing_cb)
+    raise_msg = str(exc_raise.value)
+    assert "RuntimeError" in raise_msg
+    assert "ghp_secret_exc_test" not in raise_msg
+    assert exc_raise.value.__cause__ is None
+
+    # 3) End-to-end command-line tool stderr path also keeps secrets out of stderr when fetching with bad callbacks.
+    scene_usd = tmp_path / "empty.usda"
+    scene_usd.write_text('#usda 1.0\n(\n    defaultPrim = "World"\n)\ndef Xform "World" {}\n', encoding="utf-8")
+    cat_path = tmp_path / "plugin.catalog.yaml"
+    cat_path.write_text(
+        "assets:\n"
+        "  base: github://acme/assets/releases/v1.0\n"
+        "vehicles:\n"
+        "  secret_quad:\n"
+        f"    usd: {{ name: quad, sha256: {'a' * 64} }}\n"
+        "scenes:\n"
+        "  local_empty:\n"
+        f"    usd: {{ path: {scene_usd} }}\n",
+        encoding="utf-8",
+    )
+    import importlib
+
+    resolve_mod = importlib.import_module("nexus_uav._src.config.resolve")
+    monkeypatch.setenv("NEXUS_ASSET_CACHE", str(tmp_path / "cache"))
+    for cb, forbidden in ((partial_cb, "ghp_secret_leak_test"), (_failing_cb, "ghp_secret_exc_test")):
+        src = CatalogSource(kind="plugin", name="acme", path=cat_path).with_runtime(auth={"github": cb})
+        monkeypatch.setattr("nexus_uav._src.config.catalog.catalog_sources", lambda path=None, s=src: [s])
+        monkeypatch.setattr(resolve_mod, "catalog_sources", lambda path=None, s=src: [s])
+        with pytest.raises(SystemExit) as exit_info:
+            cli_main(["run", "--vehicle", "secret_quad", "--scene", "local_empty"])
+        exit_text = str(exit_info.value)
+        assert "github://acme/assets/releases/v1.0/quad-" in exit_text
+        assert forbidden not in exit_text
+        captured = capsys.readouterr()
+        assert forbidden not in captured.err
+        assert forbidden not in captured.out
+
+
+def test_local_udim_asset_paths_rejected_explicitly_across_snapshot_and_hash(tmp_path):
+    """External local U-Dimension (UDIM) tiled asset paths fail loudly rather than silently dropping tile files."""
+    pytest.importorskip("pxr")
+    import zipfile
+
+    from nexus_uav._src.assets.resolver import (
+        local_usd_dependencies,
+        materialize_standalone_asset,
+        sha256_file,
+        stage_hash,
+    )
+    from nexus_uav._src.core.errors import AssetValueError
+    from nexus_uav._src.usd.snapshot import UsdAssetResolutionError, open_isolated_stage
+
+    tex_dir = tmp_path / "textures"
+    tex_dir.mkdir()
+    (tex_dir / "paint.1001.png").write_bytes(b"tile-1001")
+    (tex_dir / "paint.1002.png").write_bytes(b"tile-1002")
+
+    mat_usd = tmp_path / "material.usda"
+    mat_usd.write_text(
+        "#usda 1.0\n"
+        '(\n    defaultPrim = "World"\n)\n'
+        'def Xform "World" {\n'
+        '    def Material "PaintMat" {\n'
+        '        def Shader "Tex" {\n'
+        "            asset inputs:file = @./textures/paint.<UDIM>.png@\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(AssetValueError, match="UDIM"):
+        local_usd_dependencies(mat_usd)
+    with pytest.raises(AssetValueError, match="UDIM"):
+        stage_hash(mat_usd)
+    with pytest.raises(AssetValueError, match="UDIM"):
+        materialize_standalone_asset(mat_usd, sha256_file(mat_usd), cache_dir=tmp_path / "cache")
+    with pytest.raises(UsdAssetResolutionError, match="UDIM") as exc_iso:
+        open_isolated_stage(mat_usd, cache_dir=tmp_path / "cache")
+    assert isinstance(exc_iso.value, ValueError)
+
+    # Packaging the same material and its tiles into a content-addressed .usdz archive remains supported.
+    packed_usdz = tmp_path / "material.usdz"
+    with zipfile.ZipFile(packed_usdz, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("material.usda", mat_usd.read_bytes())
+        zf.writestr("textures/paint.1001.png", b"tile-1001")
+        zf.writestr("textures/paint.1002.png", b"tile-1002")
+
+    assert local_usd_dependencies(packed_usdz) == {}
+    assert stage_hash(packed_usdz) == sha256_file(packed_usdz)
+    assert materialize_standalone_asset(packed_usdz, sha256_file(packed_usdz), cache_dir=tmp_path / "cache") == (
+        packed_usdz.resolve()
+    )
+    packed_stage = open_isolated_stage(packed_usdz, cache_dir=tmp_path / "cache")
+    assert packed_stage.GetPrimAtPath("/World/PaintMat/Tex").IsValid()

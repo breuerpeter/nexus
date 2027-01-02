@@ -176,15 +176,17 @@ def _check_command(command: Sequence[str] | None) -> tuple[str, ...]:
 def _parse_env(entries: Sequence[str] | None) -> dict[str, str]:
     if not entries:
         return {}
-    if isinstance(entries, str):
+    if isinstance(entries, (str, bytes, bytearray, Mapping)) or not isinstance(entries, Sequence):
         raise ValueError("AppContainerPeer env must be a sequence of KEY=VALUE strings")
     parsed: dict[str, str] = {}
-    for entry in entries:
+    for idx, entry in enumerate(entries):
         if not isinstance(entry, str):
-            raise ValueError(f"AppContainerPeer env entry {entry!r} must be KEY=VALUE")
+            raise ValueError(f"AppContainerPeer env entry #{idx} ({type(entry).__name__}) must be a KEY=VALUE string")
         key, sep, value = entry.partition("=")
-        if not sep or not _ENV_KEY.fullmatch(key):
-            raise ValueError(f"AppContainerPeer env entry {entry!r} must be KEY=VALUE with a POSIX key")
+        if not sep:
+            raise ValueError(f"AppContainerPeer env entry #{idx} must be KEY=VALUE")
+        if not _ENV_KEY.fullmatch(key):
+            raise ValueError(f"AppContainerPeer env entry #{idx} has invalid POSIX key {key!r}; expected KEY=VALUE")
         if "\x00" in value:
             raise ValueError(f"AppContainerPeer env entry {key!r} must not contain NUL bytes")
         parsed[key] = value

@@ -154,7 +154,11 @@ def _check_container_graph(
         if isinstance(obj, (list, tuple, set, frozenset)):
             return list(obj)
         if isinstance(obj, _Base):
-            return [getattr(obj, field) for field in type(obj).model_fields]
+            return [
+                getattr(obj, field)
+                for field in type(obj).model_fields
+                if not (isinstance(obj, AssetRef) and field == "dependencies")
+            ]
         return None
 
     def _walk(obj: Any, depth: int) -> int:

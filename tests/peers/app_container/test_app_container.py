@@ -1359,3 +1359,21 @@ def test_preset_supplied_app_container_image_anchors_consistently_to_cwd_with_or
 
     expected = (work_cwd / "app").resolve()
     assert seen_dirs == [expected, expected]
+
+
+def test_app_container_parse_env_never_echoes_secret_values(tmp_path: Path) -> None:
+    """Invalid ``AppContainerPeer`` ``env`` values fail cleanly without echoing credential values."""
+    from nexus_uav._src.peers.app_container import AppContainerPeer
+
+    cases = [
+        ([{"API_KEY": "privatevalue"}], "privatevalue"),
+        ({"API_KEY": "privatevalue"}, "privatevalue"),
+        (["secret_without_equals"], "secret_without_equals"),
+        (["1BAD=privatevalue"], "privatevalue"),
+        (["GOOD=private\x00value"], "private"),
+        (b"API_KEY=privatevalue", "privatevalue"),
+    ]
+    for bad_env, forbidden in cases:
+        with pytest.raises(ValueError) as exc_info:
+            AppContainerPeer(image="ubuntu:24.04", env=bad_env, instance=0, log_dir=tmp_path / "run")  # type: ignore[arg-type]
+        assert forbidden not in str(exc_info.value)

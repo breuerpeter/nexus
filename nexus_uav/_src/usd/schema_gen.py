@@ -178,24 +178,25 @@ def _qualify_name(name: str, namespace: str) -> str:
 
 
 def _infer_usd_type(py_type: Any, default: Any) -> str | None:
-    """Infer an OpenUSD type name from a Python annotation or default value."""
-    if py_type in _PY_TYPE_TO_USD:
-        return _PY_TYPE_TO_USD[py_type]
-    if isinstance(py_type, str):
-        simple = {"bool": "bool", "int": "int", "float": "float", "str": "string", "Path": "asset"}
-        if py_type in simple:
-            return simple[py_type]
-    origin = getattr(py_type, "__origin__", None)
-    args = getattr(py_type, "__args__", ())
-    if origin is tuple and args:
-        if all(a is float for a in args) and len(args) in (2, 3, 4):
-            return f"float{len(args)}"
-        if all(a is int for a in args) and len(args) in (2, 3, 4):
-            return f"int{len(args)}"
-    if origin in (list, tuple, Sequence) and len(args) == 1:
-        inner = _PY_TYPE_TO_USD.get(args[0])
-        if inner is not None:
-            return f"{inner}[]"
+    """Infer an OpenUSD type name from a Python annotation, or from a default value when unannotated."""
+    if py_type is not None:
+        if py_type in _PY_TYPE_TO_USD:
+            return _PY_TYPE_TO_USD[py_type]
+        if isinstance(py_type, str):
+            simple = {"bool": "bool", "int": "int", "float": "float", "str": "string", "Path": "asset"}
+            return simple.get(py_type)
+        origin = getattr(py_type, "__origin__", None)
+        args = getattr(py_type, "__args__", ())
+        if origin is tuple and args:
+            if all(a is float for a in args) and len(args) in (2, 3, 4):
+                return f"float{len(args)}"
+            if all(a is int for a in args) and len(args) in (2, 3, 4):
+                return f"int{len(args)}"
+        if origin in (list, tuple, Sequence) and len(args) == 1:
+            inner = _PY_TYPE_TO_USD.get(args[0])
+            if inner is not None:
+                return f"{inner}[]"
+        return None
     if default is not NO_DEFAULT:
         if isinstance(default, bool):
             return "bool"
@@ -208,6 +209,25 @@ def _infer_usd_type(py_type: Any, default: Any) -> str | None:
         if isinstance(default, pathlib.Path):
             return "asset"
     return None
+
+
+def _resolve_attr_annotation(cls: type, field_name: str, raw_hint: Any) -> Any:
+    """Resolve one ``Attr`` field's annotation independently of unrelated class annotations."""
+    if not isinstance(raw_hint, str):
+        return raw_hint
+    module = sys.modules.get(cls.__module__)
+    globalns: dict[str, Any] = dict(vars(module)) if module is not None else {}
+    localns: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):
+        localns.update(vars(base))
+    holder = type(cls.__name__, (), {"__module__": cls.__module__, "__annotations__": {field_name: raw_hint}})
+    try:
+        return get_type_hints(holder, globalns=globalns, localns=localns)[field_name]
+    except Exception as exc:
+        raise ValueError(
+            f"{cls.__name__}.{field_name}: couldn't resolve Python type annotation {raw_hint!r} ({exc}); "
+            "pass an explicit usd_type or make the type available at runtime"
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,10 +335,6 @@ class Schema:
             raw_doc = inspect.cleandoc(raw_doc)
 
         raw_annotations = cls.__dict__.get("__annotations__", {})
-        try:
-            resolved_hints = get_type_hints(cls)
-        except Exception:
-            resolved_hints = dict(raw_annotations)
 
         props: list[AttrSpec | RelSpec] = []
         seen_names: set[str] = set()
@@ -357,12 +373,22 @@ class Schema:
                     )
                 seen_names.add(prop_name)
                 seen_keywords[kw] = prop_name
-                hint = resolved_hints.get(field_name, raw_annotations.get(field_name))
-                usd_type = value.usd_type or _infer_usd_type(hint, value.default)
-                if not usd_type:
-                    raise ValueError(
-                        f"{cls.__name__}.{field_name}: specify usd_type or a supported Python type annotation"
-                    )
+                if value.usd_type:
+                    usd_type = value.usd_type
+                elif field_name in raw_annotations and raw_annotations[field_name] is not None:
+                    hint = _resolve_attr_annotation(cls, field_name, raw_annotations[field_name])
+                    usd_type = _infer_usd_type(hint, NO_DEFAULT)
+                    if not usd_type:
+                        raise ValueError(
+                            f"{cls.__name__}.{field_name}: unsupported Python type annotation {hint!r}; "
+                            "specify usd_type or use a supported Python type annotation"
+                        )
+                else:
+                    usd_type = _infer_usd_type(None, value.default)
+                    if not usd_type:
+                        raise ValueError(
+                            f"{cls.__name__}.{field_name}: specify usd_type or a supported Python type annotation"
+                        )
                 if value.default is not NO_DEFAULT:
                     _validate_default_value(usd_type, value.default, owner=f"{cls.__name__}.{field_name}")
                 props.append(

@@ -43,6 +43,7 @@ from nexus_uav._src.usd.snapshot import (
     USD_LAYER_EXTENSIONS,
     UsdAssetResolutionError,
     _context_search_paths,
+    check_no_local_udim,
     clone_anonymous_layer_stack,
     layer_real_path,
     materialize_self_contained_source,
@@ -183,8 +184,9 @@ def _resolve_github_token(
             provided = auth_provider()
         except Exception as exc:
             raise AssetError(
-                f"fetching {url} needs the credentials its catalog's plugin supplies, which failed: {exc}"
-            ) from exc
+                f"fetching {url} needs the credentials its catalog's plugin supplies, which failed "
+                f"({type(exc).__name__})"
+            ) from None
         if provided is not None:
             if isinstance(provided, Mapping):
                 token_val = provided.get("token")
@@ -192,7 +194,7 @@ def _resolve_github_token(
                     return _validate_github_token(token_val, url=url)
             elif isinstance(provided, str) and provided:
                 return _validate_github_token(provided, url=url)
-            cb_name = getattr(auth_provider, "__qualname__", repr(auth_provider))
+            cb_name = getattr(auth_provider, "__qualname__", None) or type(auth_provider).__name__
             raise AssetError(
                 f"fetching {url}: plugin github auth callback {cb_name} returned an unusable value "
                 f"({type(provided).__name__}); expected a non-empty token string, a mapping with a non-empty "
@@ -678,6 +680,11 @@ def _expand_clip_template_paths(template: str, layer_path: Path, ar_mod: Any) ->
     return [f"{dir_part}/{entry.name}" if dir_part else entry.name for entry in matched_files]
 
 
+def _wrap_usd_resolution_error(exc: UsdAssetResolutionError) -> AssetError:
+    """Translate a snapshot USD resolution failure into ``AssetValueError`` or ``AssetError``."""
+    return AssetValueError(str(exc)) if isinstance(exc, ValueError) else AssetError(str(exc))
+
+
 def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str, str]]:
     """Collect both deduplicated resolved host dependency paths and authored-path-bound sha256 digests."""
     root_path = Path(path).resolve()
@@ -737,6 +744,7 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
                                 )
                         template = clip_set.get("templateAssetPath")
                         if isinstance(template, str) and template:
+                            check_no_local_udim(template)
                             if "#" in template:
                                 referenced.extend(_expand_clip_template_paths(template, layer_path, Ar))
                             else:
@@ -796,7 +804,7 @@ def _walk_local_usd_dependencies(path: str | Path) -> tuple[list[Path], dict[str
         try:
             _walk(root_path, "")
         except UsdAssetResolutionError as exc:
-            raise AssetError(str(exc)) from exc
+            raise _wrap_usd_resolution_error(exc) from exc
     return deps, dict(sorted(keyed_digests.items()))
 
 
@@ -912,7 +920,7 @@ def materialize_standalone_asset(
     try:
         return materialize_self_contained_source(asset_resolved, out_dir=out_dir, cache_dir=resolved_cache)
     except UsdAssetResolutionError as exc:
-        raise AssetError(str(exc)) from exc
+        raise _wrap_usd_resolution_error(exc) from exc
 
 
 def _write_mount_layer(
@@ -1009,7 +1017,7 @@ def stack_layers(
             for item in resolved_items
         ]
     except UsdAssetResolutionError as exc:
-        raise AssetError(str(exc)) from exc
+        raise _wrap_usd_resolution_error(exc) from exc
 
     try:
         source = Sdf.Layer.OpenAsAnonymous(str(prepared_asset))
@@ -1047,7 +1055,7 @@ def stack_layers(
                             cache_dir=resolved_cache,
                         )
                     except UsdAssetResolutionError as exc:
-                        raise AssetError(str(exc)) from exc
+                        raise _wrap_usd_resolution_error(exc) from exc
                     if sub_anon is None:
                         raise AssetValueError(f"could not open USD layer {sub_path}")
                     probe_sublayers.append(sub_anon.identifier)
@@ -1189,6 +1197,7 @@ def _canonical_stage_hash(path: Path, seen: frozenset[Path]) -> str:
                             continue
                         template = clip_set.get("templateAssetPath")
                         if isinstance(template, str) and template:
+                            check_no_local_udim(template)
                             if "#" in template:
                                 _, base_name, matched_files, _ = resolve_clip_template_matches(
                                     template, anchor, ctx_search_paths
@@ -1263,4 +1272,7 @@ def stage_hash(path: str | Path) -> str:
     Returns:
         The hex digest.
     """
-    return _canonical_stage_hash(Path(path), frozenset())
+    try:
+        return _canonical_stage_hash(Path(path), frozenset())
+    except UsdAssetResolutionError as exc:
+        raise _wrap_usd_resolution_error(exc) from exc

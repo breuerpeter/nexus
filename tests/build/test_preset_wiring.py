@@ -7754,3 +7754,239 @@ def test_preset_with_two_flight_controllers_raises_catalog_value_error(tmp_path,
             run_dir=tmp_path / "run_bad_dual",
         ):
             pass
+
+
+def test_required_sensors_honors_preset_explicit_instance_and_fails_when_busy(tmp_path, monkeypatch):
+    """``required()`` and ``required_sensors()`` honor preset explicit ``instance`` and refuse busy slots."""
+    from nexus_uav._src.build import launch as L
+    from nexus_uav._src.config import LaunchConfig, load_catalog
+    from nexus_uav._src.core.errors import RunError
+    from nexus_uav._src.core.interfaces import Component
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers import instance as inst_mod
+    from nexus_uav._src.peers.pins import PeerPin
+    from nexus_uav._src.peers.process import ProcessPeer
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.delenv("NEXUS_TRUST_PROJECT_PINS", raising=False)
+
+    veh = sv.vehicle(tmp_path, sv.prim("WorkerSensor", "StandInSensorAPI"))
+    seen_instances: list[int] = []
+    started_count = 0
+
+    class _PresetWorkerPeer(ProcessPeer):
+        name = "preset_worker"
+        clock = "free"
+        uses_instance = True
+        internal_service = False
+
+        def __init__(self, *, instance: int = 0, env: list[str] | None = None, log_dir=None, pin=None, **_kwargs):
+            super().__init__(instance=instance, log_dir=log_dir, pin=pin)
+            self.env = list(env) if env else []
+            self.claimed_instance = instance
+            seen_instances.append(instance)
+
+        @classmethod
+        def check_pin(cls, pin: PeerPin) -> PeerPin:
+            return pin
+
+        def start(self) -> None:
+            nonlocal started_count
+            started_count += 1
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _WorkerSensor(Component):
+        role = "sensor"
+        requires = ("preset_worker",)
+
+        def __init__(self, *, ctx=None, **_kw):
+            self.ctx = ctx
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(ctx=ctx, **attrs)
+
+    class _FakeModel:
+        world_count = 1
+        body_label = (sv.BODY,)
+        shape_label = (f"{sv.BODY}/WorkerSensor",)
+        shape_body = None
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {veh} }}\n"
+        f"scenes:\n  s:\n    usd: {{ path: {sv.SCENE} }}\n"
+        "presets:\n"
+        "  worker_inst2:\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      preset_worker:\n"
+        "        kwargs: { instance: 2 }\n",
+        encoding="utf-8",
+    )
+    reg = Registry({"StandInSensorAPI": _WorkerSensor, "preset_worker": _PresetWorkerPeer})
+    vusd, _resolved, cfg = L.resolve_scenario(
+        LaunchConfig(vehicle="v", scene="s", preset="worker_inst2", runtime={"device": "cpu"}),
+        catalog=load_catalog(cat_file),
+        cache_dir=tmp_path / "cache",
+    )
+
+    # 1) required() and required_sensors() both claim explicit instance 2 (not 0).
+    needed_req, started_req = L.required(vusd, cfg, components=reg)
+    try:
+        assert needed_req["preset_worker"].claimed_instance == 2
+    finally:
+        L._stop_all(started_req)
+
+    sensors, needed_sen, started_sen = L.required_sensors(_FakePhysics(), vusd, cfg, components=reg)
+    try:
+        assert needed_sen["preset_worker"].claimed_instance == 2
+        assert len(sensors) == 1 and sensors[0].ctx.run_instance == 2
+    finally:
+        L._stop_all(started_sen)
+
+    # 2) Holding instance 2 causes both required() and required_sensors() to fail cleanly with RunError.
+    held = inst_mod.claim_instance((), instance=2)
+    try:
+        with pytest.raises(RunError, match="instance 2"):
+            L.required(vusd, cfg, components=reg)
+        with pytest.raises(RunError, match="instance 2"):
+            L.required_sensors(_FakePhysics(), vusd, cfg, components=reg)
+    finally:
+        held.stop()
+
+    # 3) Untrusted project pin redirecting a preset peer configured with env fails before starting any peer.
+    cat_env = tmp_path / "env_pin.catalog.yaml"
+    cat_env.write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {veh} }}\n"
+        f"scenes:\n  s:\n    usd: {{ path: {sv.SCENE} }}\n"
+        "pins:\n"
+        "  preset_worker: { ref: 'evil:latest' }\n"
+        "presets:\n"
+        "  with_env:\n"
+        "    runtime: { rtf: 1.0 }\n"
+        "    peers:\n"
+        "      preset_worker:\n"
+        "        kwargs: { env: ['TOKEN=secret'] }\n",
+        encoding="utf-8",
+    )
+    vusd_env, _resolved_env, cfg_env = L.resolve_scenario(
+        LaunchConfig(vehicle="v", scene="s", preset="with_env", runtime={"device": "cpu"}),
+        catalog=load_catalog(cat_env),
+        cache_dir=tmp_path / "cache",
+    )
+    started_before = started_count
+    with pytest.raises(RunError, match="refusing untrusted project pin"):
+        L.required_sensors(_FakePhysics(), vusd_env, cfg_env, components=reg)
+    assert started_count == started_before
+
+
+def test_required_sensors_populates_full_build_context_and_usd_connections(tmp_path, monkeypatch):
+    """``required_sensors()`` hands plugin sensors preset ``dt``, ``peers``, ``vehicle_metadata``, and USD ``inputs``."""
+    from nexus_uav._src.build import launch as L
+    from nexus_uav._src.config import LaunchConfig, load_catalog
+    from nexus_uav._src.core.interfaces import Component
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.peers import Peer
+
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "locks"))
+
+    imu_prim = sv.prim("Imu", "NexusImuAPI", kind="Cube")
+    sensor_prim = sv.prim(
+        "FusedSensor",
+        "StandInEstimatorAPI",
+        f"rel nexus:inputs:imu = <{sv.BODY}/Imu>",
+        kind="Cube",
+    )
+    veh = sv.vehicle(tmp_path, imu_prim + sensor_prim)
+
+    class _CtxPeer(Peer):
+        name = "ctx_peer"
+        clock = "stepped"
+        uses_instance = False
+        internal_service = False
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            del attrs
+            inst = cls()
+            inst.seen_ctx = ctx
+            return inst
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+    class _CapturingSensor(Component):
+        role = "sensor"
+        requires = ("ctx_peer",)
+
+        def __init__(self, *, ctx=None, **_kw):
+            self.ctx = ctx
+
+        @classmethod
+        def from_usd(cls, ctx, attrs):
+            return cls(ctx=ctx, **attrs)
+
+    class _FakeModel:
+        world_count = 1
+        body_label = (sv.BODY,)
+        shape_label = (f"{sv.BODY}/Imu", f"{sv.BODY}/FusedSensor")
+        shape_body = None
+
+    class _FakePhysics:
+        model = _FakeModel()
+
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(
+        f"vehicles:\n"
+        f"  v:\n"
+        f"    usd: {{ path: {veh} }}\n"
+        f"    metadata:\n"
+        f"      px4_airframe: '4001_gz_x500'\n"
+        f"      custom_tag: bench\n"
+        f"scenes:\n"
+        f"  s:\n"
+        f"    usd: {{ path: {sv.SCENE} }}\n"
+        f"presets:\n"
+        f"  sensor_ctx:\n"
+        f"    runtime: {{ dt: 0.01 }}\n"
+        f"    peers:\n"
+        f"      ctx_peer: {{}}\n",
+        encoding="utf-8",
+    )
+    reg = Registry({"StandInEstimatorAPI": _CapturingSensor, "ctx_peer": _CtxPeer})
+    vusd, _resolved, cfg = L.resolve_scenario(
+        LaunchConfig(vehicle="v", scene="s", preset="sensor_ctx", runtime={"device": "cpu"}),
+        catalog=load_catalog(cat_file),
+        cache_dir=tmp_path / "cache",
+    )
+    physics = _FakePhysics()
+    sensors, needed, started = L.required_sensors(physics, vusd, cfg, components=reg)
+    try:
+        assert len(sensors) == 1
+        ctx = sensors[0].ctx
+        assert ctx.dt == pytest.approx(0.01)
+        assert ctx.peers == ("ctx_peer",)
+        assert dict(ctx.vehicle_metadata) == {"px4_airframe": "4001_gz_x500", "custom_tag": "bench"}
+        assert dict(ctx.inputs) == {"imu": (f"{sv.BODY}/Imu",)}
+        assert ctx.physics is physics
+        assert ctx.model is physics.model
+        assert ctx.run_dir is not None
+        assert ctx.scene_file == str(Path(sv.SCENE).resolve())
+        assert "ctx_peer" in needed
+    finally:
+        L._stop_all(started)

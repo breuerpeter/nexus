@@ -46,6 +46,22 @@ class UsdAssetResolutionError(RuntimeError):
     """Local USD asset resolution couldn't isolate an ambiguous working-directory lookup."""
 
 
+class UsdUdimAssetError(UsdAssetResolutionError, ValueError):
+    """External local U-Dimension (UDIM) tiled asset path isn't supported in reproducible USD snapshots."""
+
+
+def check_no_local_udim(raw_ref: str) -> None:
+    """Reject external local ``<UDIM>`` tiled texture paths that reproducible snapshots can't capture."""
+    if not raw_ref or "://" in raw_ref or raw_ref.startswith("anon:"):
+        return
+    outer = raw_ref.split("[", 1)[0] if "[" in raw_ref and raw_ref.endswith("]") else raw_ref
+    if "<udim>" in outer.lower():
+        raise UsdUdimAssetError(
+            f"local UDIM tiled asset path {raw_ref!r} is not supported in reproducible USD snapshots; "
+            "use explicit texture files or package the asset as a .usdz archive"
+        )
+
+
 def _empty_resolve_dir() -> Path:
     """Return a dedicated empty temp directory used to probe ``Ar.Resolve`` without ``cwd`` shadowing."""
     global _EMPTY_RESOLVE_DIR
@@ -310,6 +326,8 @@ def resolve_local_usd_asset_parts(
             pkg_path = Path(pkg_outer)
             if pkg_path.is_file():
                 return pkg_path.resolve(), pkg_inner
+    if not layer_is_package:
+        check_no_local_udim(raw_ref)
 
     anchor = str(anchor_path) if anchor_path is not None else (real or layer_id)
     raw_outer, raw_inner = (
@@ -614,6 +632,7 @@ def resolve_clip_template_matches(
     """
     if not template or "://" in template or template.startswith("anon:"):
         return None, "", [], True
+    check_no_local_udim(template)
     norm = template.replace("\\", "/")
     dir_part, base_name = posixpath.split(norm)
     if not base_name or "#" not in base_name:

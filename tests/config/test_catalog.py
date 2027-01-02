@@ -1337,3 +1337,23 @@ def test_preset_spec_model_dump_preserves_local_path_with_empty_dependencies(tmp
     cal.write_text('#usda 1.0\nover "veh"\n{\n    custom float trimGain = 9.0\n}\n', encoding="utf-8")
     with pytest.raises(AssetValueError, match="hash mismatch"):
         resolve(launch, catalog=in_mem_cat, cache_dir=tmp_path / "cache", fetch=False)
+
+
+def test_catalog_merge_excludes_derived_asset_dependencies_from_node_budget():
+    """Merging catalogs with large on-disk ``AssetRef.dependencies`` doesn't trip ``MAX_YAML_EXPANDED_NODES``."""
+    from nexus_uav._src.config.models import AssetRef
+    from nexus_uav._src.core.yaml_loader import MAX_YAML_EXPANDED_NODES
+
+    dep_count = (MAX_YAML_EXPANDED_NODES // 2) + 500
+    large_deps = {f"tex/tile_{i}.png": f"{i:064x}" for i in range(dep_count)}
+    ref = AssetRef(
+        url="file:///tmp/vehicle.usda",
+        sha256="a" * 64,
+        filename="vehicle.usda",
+        dependencies=large_deps,
+    )
+    merged = Catalog(
+        vehicles={"heavy": {"usd": ref}},
+        scenes={"empty": {"usd": {"url": "file:///tmp/scene.usda", "sha256": "b" * 64, "filename": "scene.usda"}}},
+    )
+    assert len(merged.vehicles["heavy"].usd.dependencies) == dep_count

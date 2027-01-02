@@ -996,3 +996,51 @@ print(json.dumps(out))
                 schema_id = "BadAssetAPI"
                 applies_to = ("Xformable",)
                 tex: Path = Attr(Path(bad_path), doc="Invalid path.")
+
+
+def test_schema_gen_resolves_attr_annotations_independently_and_rejects_unresolved(tmp_path: Path):
+    """Unrelated ``TYPE_CHECKING`` annotations don't break ``Attr`` resolution, and bad ``Attr`` hints fail loudly."""
+    from nexus_uav.sdk import Attr, Schema
+
+    # 1) Unrelated TYPE_CHECKING-only class annotation must not degrade postponed `Gain = float` to `int` from Attr(1).
+    src_file = tmp_path / "type_checking_schemas.py"
+    src_file.write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "from nexus_uav.sdk import Attr, Schema\n\n"
+        "if TYPE_CHECKING:\n"
+        "    from nonexistent_helper_pkg import OnlyForStaticCheck\n\n"
+        "Gain = float\n\n"
+        "class TypedGainAPI(Schema):\n"
+        '    """Schema mixing a TYPE_CHECKING helper annotation with a postponed alias Attr."""\n'
+        '    applies_to = ("Xformable",)\n'
+        "    _helper: OnlyForStaticCheck\n"
+        '    gain: Gain = Attr(1, doc="Scalar gain.", value_range="[0, inf)", units="none")\n',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "typed_gain_plug"
+    _, usda_path = generate_schema_files(src_file, out_dir, plugin_name="typed_gain_plug", validate=True)
+    usda_text = usda_path.read_text(encoding="utf-8")
+    assert "float nexus:gain = 1" in usda_text
+    assert "int nexus:gain" not in usda_text
+
+    # 2) An Attr with an unresolvable postponed annotation raises ValueError instead of falling back to type(default).
+    bad_file = tmp_path / "unresolved_attr_schema.py"
+    bad_file.write_text(
+        "from __future__ import annotations\n"
+        "from nexus_uav.sdk import Attr, Schema\n\n"
+        "class BrokenAttrAPI(Schema):\n"
+        '    applies_to = ("Xformable",)\n'
+        '    bad: MissingType = Attr(1, doc="Broken annotation.")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"BrokenAttrAPI\.bad.*MissingType"):
+        generate_schema_files(bad_file, tmp_path / "broken_out", plugin_name="broken_plug", validate=False)
+
+    # 3) An Attr with an unsupported resolved Python annotation also raises ValueError instead of falling back.
+    with pytest.raises(ValueError, match=r"_UnsupportedAnnAPI\.bad.*unsupported Python type annotation"):
+
+        class _UnsupportedAnnAPI(Schema):
+            schema_id = "UnsupportedAnnAPI"
+            applies_to = ("Xformable",)
+            bad: dict[str, int] = Attr(1, doc="Unsupported dict annotation.")
