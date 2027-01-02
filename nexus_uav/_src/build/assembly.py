@@ -570,9 +570,11 @@ def resolve_wiring(
             )
         elif len(flight_ctrls) > 1:
             names = ", ".join(c.name or type(c).__name__ for c in flight_ctrls)
+            readers = ", ".join(cmd.name or type(cmd).__name__ for cmd in unwired_cmds)
             raise ValueError(
-                f"ambiguous flight controllers writing 'controls' for unwired rotor ESCs: {names}; "
-                "pass only one flight controller or drop the conflicting --preset"
+                f"ambiguous flight controllers writing 'controls' ({names}) for unwired command element(s) "
+                f"{readers}; pass only one flight controller, drop the conflicting --preset, or wire "
+                "nexus:inputs:controls explicitly"
             )
     return ends, links
 
