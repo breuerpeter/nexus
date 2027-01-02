@@ -8,11 +8,11 @@ The complete public API of `nexus_uav`. Everything documented here is importable
 top-level package, for example `from nexus_uav import Sim`, except PX4's own names in `nexus_uav.px4`,
 the companion peer in `nexus_uav.companion`, the serial bridge peer in `nexus_uav.serial_bridge`,
 the app container peer in `nexus_uav.app_container`, the Ouster User Datagram Protocol (UDP) peer in
-`nexus_uav.ouster_udp`, and
+`nexus_uav.ouster_udp`, the open-loop sim2real scorer and calibrator in `nexus_uav.sim2real`, and
 the peer and artifact Software Development Kit (SDK) in `nexus_uav.sdk`. The `_src` layout is an
 implementation detail and **isn't** part of the public surface. Import from `nexus_uav`,
 `nexus_uav.sdk`, `nexus_uav.px4`, `nexus_uav.companion`, `nexus_uav.serial_bridge`,
-`nexus_uav.app_container`, or `nexus_uav.ouster_udp`, never from
+`nexus_uav.app_container`, `nexus_uav.ouster_udp`, or `nexus_uav.sim2real`, never from
 `nexus_uav._src`.
 
 <div class="grid cards" markdown>
@@ -29,6 +29,7 @@ implementation detail and **isn't** part of the public surface. Import from `nex
 -   **[Serial bridge](serial_bridge.md)**: `SerialBridge` and `SerialBridgeFake`, imported from `nexus_uav.serial_bridge`.
 -   **[App container](app_container.md)**: `AppContainerPeer` and `AppContainerFake`, imported from `nexus_uav.app_container`.
 -   **[Ouster UDP](ouster_udp.md)**: `OusterUdpPeer` and `OusterUdpFake`, imported from `nexus_uav.ouster_udp`.
+-   **[Sim2real](sim2real.md)**: vehicle-agnostic PX4 ULog gap scoring, hover nuisance estimation, bounded aerodynamic calibration, and comparison reporting, imported from `nexus_uav.sim2real`.
 -   **[Logging](logging.md)**: `logger`, the framework logger, which writes to the console and tees into the Rerun recording.
 
 </div>

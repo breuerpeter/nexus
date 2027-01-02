@@ -21,6 +21,7 @@ _LAZY = {
     "recording_path": "nexus_uav._src.logging.rerun_logging",
     "require_rerun": "nexus_uav._src.logging.rerun_logging",
     "scene_only_blueprint": "nexus_uav._src.logging.rerun_logging",
+    "write_scalar_series_rrd": "nexus_uav._src.logging.rerun_logging",
     "SceneMesh": "nexus_uav._src.logging.scene",
     "ShapeBatch": "nexus_uav._src.logging.scene",
     "extract_scene": "nexus_uav._src.logging.scene",
@@ -41,6 +42,7 @@ __all__ = [
     "recording_path",
     "require_rerun",
     "scene_only_blueprint",
+    "write_scalar_series_rrd",
 ]
 
 if TYPE_CHECKING:
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
         recording_path,
         require_rerun,
         scene_only_blueprint,
+        write_scalar_series_rrd,
     )
     from .scene import SceneMesh, ShapeBatch, extract_scene
 

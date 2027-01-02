@@ -8,13 +8,13 @@ Pure domain vocabulary lives in [GLOSSARY.md](GLOSSARY.md), settled decision rec
 
 - Never rebuild physics solvers, stage sync, or ray tracers that Newton, `ovnewton`, `ovrtx`, or Isaac Lab already offer.
 - Never add Omniverse Kit, streamed globe clients, or private downstream vendor names, addresses, or credentials.
-- Never pull transport, container, renderer, or ML libraries into core protocols. Optional extras in [`pyproject.toml`](pyproject.toml) hold `px4`, `companion`, `rerun`, `rtx`, `optix`, `s3`, `policy`, `examples`, `acados`, `replay`, and `all`. GPLv3 `evo` stays in the `ci` dependency group only.
+- Never pull transport, container, renderer, or ML libraries into core protocols. Optional extras in [`pyproject.toml`](pyproject.toml) hold `px4`, `companion`, `rerun`, `rtx`, `optix`, `s3`, `policy`, `examples`, `acados`, `replay`, `sim2real`, and `all`. GPLv3 `evo` stays in the `ci` dependency group only.
 
 ## Where things live
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [0001-workspace-split.md](docs/adr/0001-workspace-split.md) for live layers and extras:
 
-- **Public namespaces:** [`__init__.py`](nexus_uav/__init__.py) for lazy API re-exports, [`sdk.py`](nexus_uav/sdk.py) for the import-light peer and artifact SDK, [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py), [`serial_bridge.py`](nexus_uav/serial_bridge.py), [`app_container.py`](nexus_uav/app_container.py), and [`ouster_udp.py`](nexus_uav/ouster_udp.py).
+- **Public namespaces:** [`__init__.py`](nexus_uav/__init__.py) for lazy API re-exports, [`sdk.py`](nexus_uav/sdk.py) for the import-light peer and artifact SDK, [`px4.py`](nexus_uav/px4.py), [`companion.py`](nexus_uav/companion.py), [`serial_bridge.py`](nexus_uav/serial_bridge.py), [`app_container.py`](nexus_uav/app_container.py), [`ouster_udp.py`](nexus_uav/ouster_udp.py), and [`sim2real.py`](nexus_uav/sim2real.py).
 - **Scoped guides:** [`peers/AGENTS.md`](nexus_uav/_src/peers/AGENTS.md), [`usd/AGENTS.md`](nexus_uav/_src/usd/AGENTS.md), [`examples/AGENTS.md`](nexus_uav/examples/AGENTS.md), [`docs/AGENTS.md`](docs/AGENTS.md), [`scripts/assets/AGENTS.md`](scripts/assets/AGENTS.md), and separate-lock [`nexus-rl/README.md`](nexus-rl/README.md), which never imports `nexus_uav._src`.
 - **Isolated optional runtimes:** only [`stage.py`](nexus_uav/_src/vehicle/sensors/rtx/stage.py) imports `ovnewton`, `ovrtx`, and `ovstage`, and only [`rerun_logging.py`](nexus_uav/_src/logging/rerun_logging.py) imports `rerun`.
 

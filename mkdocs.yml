@@ -190,6 +190,7 @@ nav:
       - Serial bridge: reference/api/serial_bridge.md
       - App container: reference/api/app_container.md
       - Ouster UDP: reference/api/ouster_udp.md
+      - Sim2real: reference/api/sim2real.md
       - Logging: reference/api/logging.md
     - Assets:
       - reference/assets/index.md
