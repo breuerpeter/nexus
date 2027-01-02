@@ -63,7 +63,11 @@ def sanitize_url(url: str) -> str:
 def sanitize_pin_ref(ref: str) -> str:
     """Redact credential-bearing URL userinfo, query parameters, and fragments inside a peer pin or image reference."""
     stripped = ref.strip()
-    if "://" not in stripped or stripped.startswith(("/", "./", "../", "~")):
+    if "://" not in stripped:
+        return ref
+    if any(ch in stripped for ch in ("\x00", "\n", "\r")):
+        return _redacted_malformed_url(stripped)
+    if stripped.startswith(("/", "./", "../", "~")):
         return ref
     url, sep, sha = stripped.rpartition("@")
     if sep and _SHA256_RE.fullmatch(sha):
@@ -156,7 +160,7 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
         ).with_project_origin(raw.from_project)
     if isinstance(raw, str):
         if "\n" in raw or "\r" in raw:
-            raise ValueError(f"{source_label}: pin ref must be a single-line string, got {raw!r}")
+            raise ValueError(f"{source_label}: pin ref must be a single-line string, got {sanitize_pin_ref(raw)!r}")
         return PeerPin(ref=raw.strip(), source=source_label)
     if isinstance(raw, Mapping):
         unknown = sorted(set(raw) - {"ref", "artifacts"})
@@ -164,7 +168,8 @@ def _coerce_pin(raw: Any, source_label: str) -> PeerPin:
             raise ValueError(f"{source_label}: unexpected pin field(s): {', '.join(unknown)}")
         raw_ref = raw.get("ref")
         if not isinstance(raw_ref, str) or "\n" in raw_ref or "\r" in raw_ref:
-            raise ValueError(f"{source_label}: pin `ref` must be a single-line string, got {raw_ref!r}")
+            safe_ref = sanitize_pin_ref(raw_ref) if isinstance(raw_ref, str) else raw_ref
+            raise ValueError(f"{source_label}: pin `ref` must be a single-line string, got {safe_ref!r}")
         raw_artifacts = raw.get("artifacts", {})
         if not isinstance(raw_artifacts, Mapping):
             raise ValueError(f"{source_label}: pin `artifacts` must be a mapping")

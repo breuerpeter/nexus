@@ -436,11 +436,14 @@ def test_missing_zstd_raises_clear_error_on_compressed_rootfs(tmp_path, monkeypa
         archive.add(source / "guest.ext4.zst", arcname="guest.ext4.zst")
     sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
 
-    monkeypatch.setattr(runner.shutil, "which", lambda name: None if name == "zstd" else shutil.which(name))
+    real_which = shutil.which
+    monkeypatch.setattr(runner.shutil, "which", lambda name: None if name == "zstd" else real_which(name))
     cache_override = tmp_path / "no_zstd_cache"
     with pytest.raises(RuntimeError, match="zstd is not installed"):
         image(PeerPin(ref=f"file://{tar_path}@{sha}", source="test"), cache=cache_override)
     assert not (cache_override / sha).exists()
+    # A recoverable post-fetch failure retains _downloads/<sha> so retry doesn't re-download the archive.
+    assert (cache_override / "_downloads" / sha).is_dir()
 
 
 def test_qemu_peer_process_lifecycle_ssh_probe_missing_binary_and_early_exit(tmp_path, monkeypatch):
@@ -1476,14 +1479,51 @@ def test_required_and_required_sensors_reject_unselected_qemu_arm64_and_allow_ex
     monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
     folder = _image_dir(tmp_path, name="req_deploy")
     starts: list[str] = []
+    px4_serials: list[dict[str, str]] = []
 
-    class _TrackedQemu(QemuArm64Fake):
+    class _TrackedPx4:
+        name = "px4_sitl"
+        clock = "stepped"
+        internal_service = False
+        uses_instance = False
+
+        @staticmethod
+        def check_pin(pin: PeerPin) -> PeerPin:
+            return pin
+
+        @classmethod
+        def from_usd(cls, ctx: BuildContext, attrs: dict[str, object]) -> _TrackedPx4:
+            del attrs
+            inst = cls(serial=dict(ctx.serial))
+            return inst
+
+        def __init__(self, *, serial: dict[str, str] | None = None) -> None:
+            self.serial = dict(serial or ())
+            self._up = False
+
+        def start(self) -> None:
+            px4_serials.append(dict(self.serial))
+            self._up = True
+
+        def stop(self) -> None:
+            self._up = False
+
+        def alive(self) -> bool:
+            return self._up
+
+    class _RealInitTrackedQemu(QemuArm64Peer):
         def start(self) -> None:
             starts.append(self.pin.ref if self.pin is not None else "")
-            super().start()
+            self._fake_up = True
+
+        def stop(self) -> None:
+            self._fake_up = False
+
+        def alive(self) -> bool:
+            return getattr(self, "_fake_up", False)
 
     class _SensorNeedingQemu(sv.StandInSensor):
-        requires = ("qemu_arm64",)
+        requires = ("px4_sitl", "qemu_arm64")
 
     class _FakeModel:
         body_label = ("/vehicle/body",)
@@ -1494,34 +1534,73 @@ def test_required_and_required_sensors_reject_unselected_qemu_arm64_and_allow_ex
         model = _FakeModel()
 
     veh = str(sv.vehicle(tmp_path, body=sv.prim("S1", "NexusImuAPI")))
-    reg = sv.components(NexusImuAPI=_SensorNeedingQemu, qemu_arm64=_TrackedQemu)
+    reg = sv.components(NexusImuAPI=_SensorNeedingQemu, px4_sitl=_TrackedPx4, qemu_arm64=_RealInitTrackedQemu)
 
     # 1. Without explicit --peer or preset selection, both required() and required_sensors() fail without starting.
     vusd_unselected, _, cfg_unselected = L.resolve_scenario(
         LaunchConfig(vehicle=veh, scene=sv.SCENE, runtime={"device": "cpu", "rtf": 1.0})
     )
-    with pytest.raises(ValueError, match=r"requires external peer 'qemu_arm64'.*--peer qemu_arm64"):
+    with pytest.raises(ValueError, match=r"requires external peer '(px4_sitl|qemu_arm64)'"):
         L.required(vusd_unselected, cfg_unselected, components=reg)
-    with pytest.raises(ValueError, match=r"requires external peer 'qemu_arm64'.*--peer qemu_arm64"):
+    with pytest.raises(ValueError, match=r"requires external peer '(px4_sitl|qemu_arm64)'"):
         L.required_sensors(_FakePhysics(), vusd_unselected, cfg_unselected, components=reg)
     assert starts == []
 
-    # 2. Explicit selection via --peer qemu_arm64=<dir> starts and returns needed["qemu_arm64"].
+    # 2. Explicit selection via --peer wires a live SerialLink into the real QemuArm64Peer constructor and px4_sitl.
     vusd_selected, _, cfg_selected = L.resolve_scenario(
         LaunchConfig(
             vehicle=veh,
             scene=sv.SCENE,
-            peers={"qemu_arm64": str(folder)},
+            peers={"px4_sitl": True, "qemu_arm64": str(folder)},
             runtime={"device": "cpu", "rtf": 1.0},
         )
     )
     _, needed, started = L.required_sensors(_FakePhysics(), vusd_selected, cfg_selected, components=reg)
+    links = [item for item in started if isinstance(item, SerialLink)]
     try:
-        assert isinstance(needed["qemu_arm64"], _TrackedQemu)
+        qemu_peer = needed["qemu_arm64"]
+        assert isinstance(qemu_peer, _RealInitTrackedQemu)
         assert starts == [str(folder)]
+        assert len(links) == 1
+        assert qemu_peer.serial_end is not None
+        assert px4_serials and "qemu_arm64" in px4_serials[0]
+        assert {qemu_peer.serial_end, px4_serials[0]["qemu_arm64"]} == set(links[0].ends)
+        # Verify the wired serial ends carry bytes end-to-end.
+        fd_a = os.open(qemu_peer.serial_end, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fd_b = os.open(px4_serials[0]["qemu_arm64"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            tty.setraw(fd_a)
+            tty.setraw(fd_b)
+            os.write(fd_a, b"ping-req")
+            assert select.select([fd_b], [], [], 1.0)[0] == [fd_b]
+            assert os.read(fd_b, 32) == b"ping-req"
+        finally:
+            os.close(fd_a)
+            os.close(fd_b)
     finally:
         for item in started:
             item.stop()
+    assert not links[0].alive()
+
+    # 3. If a required peer fails during start(), _run_required() still stops the wired SerialLink cleanly.
+    created_links: list[SerialLink] = []
+    real_serial_link = L.SerialLink
+
+    def _capture_link(*a, **kw) -> SerialLink:
+        link = real_serial_link(*a, **kw)
+        created_links.append(link)
+        return link
+
+    class _FailingQemu(QemuArm64Peer):
+        def start(self) -> None:
+            raise nx.RunError("boom during required start")
+
+    monkeypatch.setattr(L, "SerialLink", _capture_link)
+    reg_fail = sv.components(NexusImuAPI=_SensorNeedingQemu, px4_sitl=_TrackedPx4, qemu_arm64=_FailingQemu)
+    with pytest.raises(nx.RunError, match="boom during required start"):
+        L.required_sensors(_FakePhysics(), vusd_selected, cfg_selected, components=reg_fail)
+    assert len(created_links) == 1
+    assert not created_links[0].alive()
 
 
 def test_qemu_command_and_label_reject_option_and_shell_injection(tmp_path):
@@ -1823,14 +1902,14 @@ def test_plugin_auth_only_applies_to_owning_plugin_pin(tmp_path, monkeypatch):
 
     # 1. Command-line, environment, and direct image pins never borrow an unrelated plugin's auth.
     for idx, src in enumerate(("launch", "NEXUS_QEMU_ARM64_REF", "image")):
-        assert runner._resolve_plugin_auth(src, "github") is None
+        assert runner._resolve_plugin_auth(PeerPin(ref=gh_ref, source=src), "github") is None
         image(PeerPin(ref=gh_ref, source=src), cache=tmp_path / f"cache_ext_{idx}")
     assert seen_auth == [None, None, None]
     assert auth_calls == []
 
     # 2. Pins owned by the plugin itself (plugin pin, plugin preset, or plugin catalog) resolve its auth cleanly.
     for src in ("plugin acme_plugin", "preset bench (plugin acme_plugin)", str(plugin_catalog)):
-        assert runner._resolve_plugin_auth(src, "github") == acme_auth
+        assert runner._resolve_plugin_auth(PeerPin(ref=gh_ref, source=src), "github") == acme_auth
     seen_auth.clear()
     image(PeerPin(ref=gh_ref, source="plugin acme_plugin"), cache=tmp_path / "cache_owned")
     assert seen_auth == [loaded.plugin.auth]
@@ -2721,6 +2800,18 @@ def test_untrusted_project_preset_refuses_non_loopback_forwards_even_with_env_re
                         },
                         "runtime": {"device": "cpu", "rtf": 1.0},
                     },
+                    "loopback_alt": {
+                        "controllers": [{"name": "standin_ctrl"}],
+                        "peers": {
+                            "qemu_arm64": {
+                                "kwargs": {
+                                    "autopilot": None,
+                                    "forwards": {"ssh": [ssh_port, 22, "127.0.0.2"]},
+                                }
+                            }
+                        },
+                        "runtime": {"device": "cpu", "rtf": 1.0},
+                    },
                 },
             }
         ),
@@ -2743,7 +2834,7 @@ def test_untrusted_project_preset_refuses_non_loopback_forwards_even_with_env_re
     assert not refused_dir.exists()
     assert started == []
 
-    # 2. Loopback-only forwards from the same project preset succeed when the operator supplies NEXUS_QEMU_ARM64_REF.
+    # 2. Loopback-only forwards (127.0.0.1 and 127.0.0.2) succeed when the operator supplies NEXUS_QEMU_ARM64_REF.
     with nx.Sim(
         "v",
         scene="s",
@@ -2754,6 +2845,18 @@ def test_untrusted_project_preset_refuses_non_loopback_forwards_even_with_env_re
     ) as sim_loop:
         sim_loop.start()
     assert len(started) == 1 and started[0]["ssh"].host == "127.0.0.1"
+
+    started.clear()
+    with nx.Sim(
+        "v",
+        scene="s",
+        catalog=str(cat_path),
+        preset="loopback_alt",
+        registry=reg,
+        run_dir=tmp_path / "run_loopback_alt_ok",
+    ) as sim_loop_alt:
+        sim_loop_alt.start()
+    assert len(started) == 1 and started[0]["ssh"].host == "127.0.0.2"
 
     # 3. With NEXUS_TRUST_PROJECT_PINS=1, the non-loopback preset is explicitly allowed.
     started.clear()
@@ -2920,3 +3023,311 @@ def test_start_rechecks_ports_after_image_prepare_and_ignores_foreign_ssh_listen
             foreign_server.close()
         if srv_thread is not None:
             srv_thread.join(timeout=2.0)
+
+
+def test_mutated_plugin_catalog_pin_does_not_inherit_plugin_auth(tmp_path, monkeypatch):
+    """Mutating a loaded plugin catalog pin in memory reclassifies it as project-owned and never borrows plugin auth."""
+    from nexus_uav._src.config import resolve as resolve_launch
+    from nexus_uav._src.config.catalog import CatalogSource, load_sources
+    from nexus_uav._src.core.plugins import LoadedPlugin, NexusPlugin
+    from nexus_uav._src.peers import pins as peer_pins
+
+    monkeypatch.setenv("NEXUS_TRUST_PROJECT_PINS", "1")
+    tar_path, sha = _build_tar(tmp_path)
+    orig_ref = f"github://acme/os/releases/v1/guest.tar@{sha}"
+    replaced_ref = f"github://untrusted/os/releases/v1/guest.tar@{sha}"
+
+    veh = sv.vehicle(tmp_path)
+    plugin_cat = tmp_path / "plugin.catalog.yaml"
+    plugin_cat.write_text(
+        yaml.safe_dump(
+            {
+                "vehicles": {"v": {"usd": {"path": str(veh)}}},
+                "scenes": {"s": {"usd": {"path": sv.SCENE}}},
+                "pins": {"qemu_arm64": orig_ref},
+            }
+        ),
+        encoding="utf-8",
+    )
+    plugin_auth_calls: list[str] = []
+
+    def _plugin_token() -> str:
+        plugin_auth_calls.append("called")
+        return "ghp_secret_plugin_token"
+
+    plugin_obj = NexusPlugin(name="acme", catalog=str(plugin_cat), auth={"github": _plugin_token})
+    loaded_plugin = LoadedPlugin(plugin=plugin_obj, entry_name="acme", distribution="acme-plugin", module_dir=tmp_path)
+    monkeypatch.setattr(runner, "discover_plugins", lambda: (loaded_plugin,))
+
+    catalog = load_sources(
+        [CatalogSource(kind="plugin", name="acme", path=plugin_cat).with_runtime(auth={"github": _plugin_token})]
+    )
+
+    # Unmutated plugin pin inherits plugin auth cleanly.
+    resolved_orig = resolve_launch(LaunchConfig(vehicle="v", scene="s"), catalog=catalog, fetch=False)
+    orig_pin = peer_pins.resolve("qemu_arm64", resolved_orig.pin_sources)
+    assert orig_pin is not None
+    assert orig_pin.from_project is False
+    seen_auth: list[object] = []
+
+    def _fake_fetch(url: str, digest: str, *, cache_dir: Path, timeout: float, auth: object = None) -> Path:
+        del url, digest, cache_dir, timeout
+        seen_auth.append(auth)
+        return tar_path
+
+    monkeypatch.setattr(runner, "fetch_artifact", _fake_fetch)
+    image(orig_pin, cache=tmp_path / "cache_orig")
+    assert seen_auth == [{"github": _plugin_token}]
+
+    # Mutate catalog.pins["qemu_arm64"] in memory: source label stays the plugin catalog path, but origin is project.
+    seen_auth.clear()
+    catalog.pins["qemu_arm64"] = replaced_ref
+    resolved_mut = resolve_launch(LaunchConfig(vehicle="v", scene="s"), catalog=catalog, fetch=False)
+    mut_pin = peer_pins.resolve("qemu_arm64", resolved_mut.pin_sources)
+    assert mut_pin is not None
+    assert mut_pin.ref == replaced_ref
+    assert mut_pin.source == str(plugin_cat)
+    assert mut_pin.from_project is True
+
+    image(mut_pin, cache=tmp_path / "cache_mutated")
+    assert seen_auth == [None]
+    assert plugin_auth_calls == []
+
+
+def test_multiline_and_newline_terminated_presigned_urls_are_redacted_in_errors():
+    """Newline-terminated and multiline presigned HTTPS URLs never leak signatures in validation errors."""
+    sha = "a" * 64
+    secret = "TopSecretPresignedToken99"
+    samples = [
+        f"https://cdn.example.com/guest.tar?X-Amz-Signature={secret}@{sha}\n",
+        f"https://cdn.example.com/guest.tar?X-Amz-Signature={secret}\n@{sha}",
+        f"https://cdn.example.com/guest.tar?X-Amz-Signature=prefix\n{secret}@{sha}",
+        f"/tmp/dir\nhttps://user:{secret}@cdn.example.com/guest.tar?X-Amz-Signature={secret}",
+    ]
+    for bad_ref in samples:
+        with pytest.raises(ValueError, match="single-line") as peer_exc:
+            QemuArm64Peer(image=bad_ref)
+        assert secret not in str(peer_exc.value)
+        assert "X-Amz-Signature" not in str(peer_exc.value)
+
+        with pytest.raises(ValueError, match="single-line") as fake_exc:
+            QemuArm64Fake(image=bad_ref)
+        assert secret not in str(fake_exc.value)
+        assert "X-Amz-Signature" not in str(fake_exc.value)
+
+        with pytest.raises(ValueError, match="single-line") as pin_exc:
+            check_pin(PeerPin(ref=bad_ref, source="test"))
+        assert secret not in str(pin_exc.value)
+        assert "X-Amz-Signature" not in str(pin_exc.value)
+
+
+def test_zst_deploy_dir_symlink_alias_survives_expansion_and_cache_reuse(tmp_path, monkeypatch):
+    """Deploy-directory ``.ext4.zst`` symlink aliases expand into the deploy dir and match ``qemuboot.conf`` on cache hit."""
+    import io
+
+    if shutil.which("zstd") is None:
+        pytest.skip("zstd CLI not installed")
+
+    raw_payload = b"arm64-release-rootfs-payload"
+    raw_file = tmp_path / "release.ext4"
+    raw_file.write_bytes(raw_payload)
+    zst_file = tmp_path / "release.ext4.zst"
+    subprocess.run(["zstd", "-q", "-o", str(zst_file), str(raw_file)], check=True)
+    zst_bytes = zst_file.read_bytes()
+
+    # 1. Nested target images/release.ext4.zst with deploy-dir symlink guest.ext4.zst -> images/release.ext4.zst.
+    tar_nested = tmp_path / "nested_zst_alias.tar"
+    with tarfile.open(tar_nested, "w") as archive:
+        for fname, payload in (
+            ("Image", b"arm64-kernel"),
+            ("guest.qemuboot.conf", b"qb_mem = -m 1536\nqb_smp = -smp 3\n"),
+            ("images/release.ext4.zst", zst_bytes),
+        ):
+            info = tarfile.TarInfo(fname)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        sym = tarfile.TarInfo("guest.ext4.zst")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "images/release.ext4.zst"
+        archive.addfile(sym)
+
+    sha_nested = hashlib.sha256(tar_nested.read_bytes()).hexdigest()
+    pin_nested = PeerPin(ref=f"{tar_nested.as_uri()}@{sha_nested}", source="test")
+    cache_nested = tmp_path / "cache_nested"
+
+    kernel1, rootfs1, conf1 = image(pin_nested, cache=cache_nested)
+    assert kernel1.name == "Image"
+    assert rootfs1.name == "guest.ext4"
+    assert rootfs1.read_bytes() == raw_payload
+    assert conf1 is not None and conf1.name == "guest.qemuboot.conf"
+    assert knobs(conf1)["mem"] == "1536"
+    assert knobs(conf1)["smp"] == "3"
+
+    # Cached reuse must not re-expand and must still resolve the same files and qemuboot.conf.
+    monkeypatch.setattr(runner, "_expand", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("re-expanded")))
+    assert image(pin_nested, cache=cache_nested) == (kernel1, rootfs1, conf1)
+
+    # 2. Top-level timestamped target with deploy-dir symlink alias preserves alias for guest.qemuboot.conf.
+    monkeypatch.undo()
+    tar_top = tmp_path / "top_zst_alias.tar"
+    with tarfile.open(tar_top, "w") as archive:
+        for fname, payload in (
+            ("Image", b"arm64-kernel-top"),
+            ("guest.qemuboot.conf", b"qb_mem = -m 2048\n"),
+            ("guest-20260101.rootfs.ext4.zst", zst_bytes),
+        ):
+            info = tarfile.TarInfo(fname)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        sym = tarfile.TarInfo("guest.ext4.zst")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "guest-20260101.rootfs.ext4.zst"
+        archive.addfile(sym)
+
+    sha_top = hashlib.sha256(tar_top.read_bytes()).hexdigest()
+    pin_top = PeerPin(ref=f"{tar_top.as_uri()}@{sha_top}", source="test")
+    cache_top = tmp_path / "cache_top"
+
+    kernel2, rootfs2, conf2 = image(pin_top, cache=cache_top)
+    assert kernel2.name == "Image"
+    assert rootfs2.read_bytes() == raw_payload
+    assert conf2 is not None and conf2.name == "guest.qemuboot.conf"
+    assert knobs(conf2)["mem"] == "2048"
+    monkeypatch.setattr(runner, "_expand", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("re-expanded")))
+    assert image(pin_top, cache=cache_top) == (kernel2, rootfs2, conf2)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc listener check only")
+def test_pid_owns_tcp_listener_returns_none_on_restricted_proc_fd(tmp_path, monkeypatch):
+    """Restricted ``/proc/<pid>/fd`` permissions return ``None`` (unknown) so ``ready()`` still probes SSH."""
+    port = _free_loopback_port()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port))
+    srv.listen(4)
+    stop_srv = threading.Event()
+
+    def _serve() -> None:
+        srv.settimeout(0.1)
+        while not stop_srv.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.sendall(b"SSH-2.0-RestrictedProcTest\r\n")
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        folder = _image_dir(tmp_path, name="restricted_proc")
+        peer = QemuArm64Peer(image=folder, log_dir=tmp_path / "restricted_logs", autopilot=None, ssh_port=port)
+
+        class _FakeProc:
+            pid = os.getpid()
+
+            @staticmethod
+            def poll() -> None:
+                return None
+
+        peer._proc = _FakeProc()  # type: ignore[assignment]
+
+        # 1. PermissionError on os.listdir(/proc/<pid>/fd) -> unknown (None) -> ready() succeeds via SSH probe.
+        real_listdir = os.listdir
+
+        def _deny_listdir(path):
+            if str(path).startswith(f"/proc/{os.getpid()}/fd"):
+                raise PermissionError("restricted procfs")
+            return real_listdir(path)
+
+        monkeypatch.setattr(runner.os, "listdir", _deny_listdir)
+        assert runner._pid_owns_tcp_listener(os.getpid(), "127.0.0.1", port) is None
+        assert peer.ready() is True
+
+        # 2. PermissionError on os.readlink(/proc/<pid>/fd/*) -> unknown (None) -> ready() succeeds via SSH probe.
+        monkeypatch.setattr(runner.os, "listdir", real_listdir)
+        real_readlink = os.readlink
+
+        def _deny_readlink(path):
+            if str(path).startswith(f"/proc/{os.getpid()}/fd/"):
+                raise PermissionError("restricted readlink")
+            return real_readlink(path)
+
+        monkeypatch.setattr(runner.os, "readlink", _deny_readlink)
+        assert runner._pid_owns_tcp_listener(os.getpid(), "127.0.0.1", port) is None
+        assert peer.ready() is True
+    finally:
+        stop_srv.set()
+        srv.close()
+        thread.join(timeout=2.0)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_conflicting_pin_diagnostics_redact_presigned_urls(tmp_path, monkeypatch):
+    """Conflicting pin errors redact presigned query parameters in both merge and multi-instance paths."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+    secret_a = "MergeSecretA111"
+    secret_b = "MergeSecretB222"
+    ref_a = f"https://cdn.example.com/a.tar?X-Amz-Signature={secret_a}@{sha_a}"
+    ref_b = f"https://cdn.example.com/b.tar?X-Amz-Signature={secret_b}@{sha_b}"
+
+    # 1. _merge_checked_pins redacts both conflicting refs.
+    with pytest.raises(CatalogValueError, match=r"disagree on pin ref") as merge_exc:
+        L._merge_checked_pins(
+            "qemu_arm64",
+            [PeerPin(ref=ref_a, source="a"), PeerPin(ref=ref_b, source="b")],
+        )
+    assert f"https://cdn.example.com/a.tar?<redacted>@{sha_a}" in str(merge_exc.value)
+    assert f"https://cdn.example.com/b.tar?<redacted>@{sha_b}" in str(merge_exc.value)
+    assert secret_a not in str(merge_exc.value)
+    assert secret_b not in str(merge_exc.value)
+    assert "X-Amz-Signature" not in str(merge_exc.value)
+
+    # 2. Conflicting pinned and unpinned peer instances in Sim redacts the pinned ref.
+    veh = sv.vehicle(tmp_path)
+    p1 = QemuArm64Fake(pin=PeerPin(ref=ref_a, source="launch"), ssh_port=None)
+    p2 = QemuArm64Fake(ssh_port=None)
+    with pytest.raises(ValueError, match=r"conflicting pins") as inst_exc:
+        with nx.Sim(
+            str(veh),
+            scene=sv.SCENE,
+            components=[sv.Controller()],
+            peers=[p1, p2],
+            device="cpu",
+            rtf=1.0,
+            run_dir=tmp_path / "conflict_run",
+        ):
+            pass
+    assert f"https://cdn.example.com/a.tar?<redacted>@{sha_a}" in str(inst_exc.value)
+    assert secret_a not in str(inst_exc.value)
+    assert "X-Amz-Signature" not in str(inst_exc.value)
+
+
+def test_downloads_cache_reused_after_post_fetch_failure_and_removed_on_success(tmp_path, monkeypatch):
+    """A post-fetch failure keeps ``_downloads/<sha>`` for retry, and a succeeding run cleans it up."""
+    if shutil.which("zstd") is None:
+        pytest.skip("zstd CLI not installed")
+
+    tar_path, sha = _build_tar(tmp_path, compress_zst=True)
+    cache_override = tmp_path / "retry_cache"
+    pin = PeerPin(ref=f"{tar_path.as_uri()}@{sha}", source="test")
+
+    real_which = shutil.which
+    monkeypatch.setattr(runner.shutil, "which", lambda name: None if name == "zstd" else real_which(name))
+    with pytest.raises(RuntimeError, match="zstd is not installed"):
+        image(pin, cache=cache_override)
+    dl_dir = cache_override / "_downloads" / sha
+    assert dl_dir.is_dir()
+    assert not (cache_override / sha).exists()
+
+    # Restoring zstd finishes cleanly and cleans up _downloads/<sha>.
+    monkeypatch.setattr(runner.shutil, "which", real_which)
+    kernel, rootfs, conf = image(pin, cache=cache_override)
+    assert kernel.is_file() and rootfs.is_file() and conf is not None
+    assert not dl_dir.exists()
+    assert not (cache_override / "_downloads").exists()

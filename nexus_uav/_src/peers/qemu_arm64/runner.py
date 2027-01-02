@@ -105,10 +105,11 @@ def _check_optional_pathlike(value: Any, *, label: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str | os.PathLike):
-        raise ValueError(f"{label} must be a string, path, or None, got {value!r}")
+        raise ValueError(f"{label} must be a string, path, or None, got {type(value).__name__}")
     raw = os.fspath(value)
     if not isinstance(raw, str) or any(ch in raw for ch in ("\x00", "\n", "\r")):
-        raise ValueError(f"{label} must be a single-line string, path, or None, got {value!r}")
+        safe = sanitize_pin_ref(raw) if isinstance(raw, str) else type(raw).__name__
+        raise ValueError(f"{label} must be a single-line string, path, or None, got {safe!r}")
     return raw
 
 
@@ -305,9 +306,11 @@ def check_pin(pin: PeerPin) -> PeerPin:
         ValueError: ``pin.ref`` has an invalid form, uses an unsupported scheme, or names a directory missing ``Image``
             or a raw ``.ext4`` root filesystem.
     """
+    if any(ch in pin.ref for ch in ("\x00", "\n", "\r")) or not pin.ref.strip():
+        raise ValueError(
+            f"{pin.source}: the {NAME} pin must be a non-empty single-line reference, got {sanitize_pin_ref(pin.ref)!r}"
+        )
     ref = pin.ref.strip()
-    if not ref or any(ch in ref for ch in ("\x00", "\n", "\r")):
-        raise ValueError(f"{pin.source}: the {NAME} pin must be a non-empty single-line reference, got {pin.ref!r}")
     if _is_archive_ref(ref):
         url, sep, sha = ref.rpartition("@")
         try:
@@ -346,7 +349,7 @@ def check_pin(pin: PeerPin) -> PeerPin:
     folder = Path(ref).expanduser()
     if not folder.is_dir():
         raise ValueError(
-            f"{pin.source}: the {NAME} pin {ref!r} is neither <URL>@<sha256> nor a directory holding an image"
+            f"{pin.source}: the {NAME} pin {sanitize_pin_ref(ref)!r} is neither <URL>@<sha256> nor a directory holding an image"
         )
     _image_files(folder, pin.source)
     return pin
@@ -383,7 +386,7 @@ def _image_files(folder: Path, source: str) -> tuple[Path, Path, Path | None]:
             "pass a directory with a single rootfs image"
         )
     zst_by_target = _dedupe_by_target(sorted(p for p in folder.glob("*.ext4.zst") if p.is_file()))
-    unmatched_zst = [target for target in zst_by_target if target.with_suffix("") not in rootfs_by_target]
+    unmatched_zst = _unmatched_zst_targets(zst_by_target, rootfs_by_target)
     if unmatched_zst:
         names = ", ".join(sorted([*(t.name for t in rootfs_by_target), *(t.name for t in unmatched_zst)]))
         raise ValueError(
@@ -408,6 +411,11 @@ def _image_files(folder: Path, source: str) -> tuple[Path, Path, Path | None]:
         stem = path.name.removesuffix(".ext4")
         rootfs_stems.add(stem)
         rootfs_stems.add(stem.removesuffix(".rootfs"))
+    for zst_target, zst_entries in zst_by_target.items():
+        for path in (*zst_entries, zst_target):
+            stem = path.name.removesuffix(".ext4.zst")
+            rootfs_stems.add(stem)
+            rootfs_stems.add(stem.removesuffix(".rootfs"))
 
     matched: list[tuple[Path, list[Path]]] = []
     for conf_target, conf_entries in conf_by_target.items():
@@ -614,8 +622,9 @@ def _pid_owns_tcp_listener(pid: int, host: str, port: int) -> bool | None:
     fd_dir = Path(f"/proc/{pid}/fd")
     try:
         tcp_lines = proc_tcp.read_text(encoding="ascii").splitlines()[1:]
-        if not fd_dir.is_dir():
-            return False
+        os.stat(fd_dir)
+    except FileNotFoundError:
+        return False if proc_tcp.is_file() else None
     except OSError:
         return None
 
@@ -649,17 +658,28 @@ def _pid_owns_tcp_listener(pid: int, host: str, port: int) -> bool | None:
                     if tok.isdigit():
                         candidate_pids.append(int(tok))
 
+    unreadable_fd = False
     for check_pid in candidate_pids:
         p_fd_dir = Path(f"/proc/{check_pid}/fd")
         try:
             entries = os.listdir(p_fd_dir)
+        except FileNotFoundError:
+            continue
         except OSError:
+            unreadable_fd = True
             continue
         for entry in entries:
-            with contextlib.suppress(OSError):
+            try:
                 link = os.readlink(p_fd_dir / entry)
-                if link.startswith("socket:[") and link.endswith("]") and link[8:-1] in listener_inodes:
-                    return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable_fd = True
+                continue
+            if link.startswith("socket:[") and link.endswith("]") and link[8:-1] in listener_inodes:
+                return True
+    if unreadable_fd:
+        return None
     return False
 
 
@@ -686,10 +706,11 @@ def _sshd_answers(port: int, *, host: str = "127.0.0.1") -> bool:
         return False
 
 
-def _resolve_plugin_auth(source: str, scheme: str) -> AuthConfig:
-    """Look up the installed plugin owning ``source`` for ``scheme``, or ``None`` for ambient credentials."""
-    if scheme not in ("s3", "github"):
+def _resolve_plugin_auth(pin: PeerPin, scheme: str) -> AuthConfig:
+    """Look up the installed plugin owning ``pin`` for ``scheme``, or ``None`` for ambient credentials."""
+    if pin.from_project or scheme not in ("s3", "github"):
         return None
+    source = pin.source
     plugins = discover_plugins()
     if not plugins:
         return None
@@ -705,20 +726,51 @@ def _resolve_plugin_auth(source: str, scheme: str) -> AuthConfig:
     return None
 
 
-def _expand(zst: Path) -> Path:
-    """Decompress a ``.ext4.zst`` root filesystem beside itself atomically via ``zstd``."""
+def _expand(zst: Path, *, out: Path | None = None) -> Path:
+    """Decompress a ``.ext4.zst`` root filesystem atomically via ``zstd``."""
     if shutil.which("zstd") is None:
         raise RuntimeError(f"zstd is not installed, and the {NAME} image rootfs is zstd-compressed")
-    out = zst.with_suffix("")
-    partial = out.with_suffix(".partial")
-    logger.info(f"decompressing {zst.name} -> {out} (once per pin) ...")
+    target_out = out if out is not None else zst.with_suffix("")
+    partial = target_out.with_name(f"{target_out.name}.partial")
+    logger.info(f"decompressing {zst.name} -> {target_out} (once per pin) ...")
     try:
         subprocess.run(["zstd", "-dq", "-f", "-o", str(partial), "--", str(zst)], check=True)
-        os.replace(partial, out)
+        os.replace(partial, target_out)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
-    return out
+    return target_out
+
+
+def _unmatched_zst_targets(
+    zst_by_target: Mapping[Path, list[Path]],
+    raw_by_target: Mapping[Path, list[Path]],
+) -> list[Path]:
+    """Return resolved ``.ext4.zst`` targets not already expanded to a matching ``.ext4`` in ``raw_by_target``."""
+    unmatched: list[Path] = []
+    for target, entries in zst_by_target.items():
+        if target.with_suffix("") in raw_by_target:
+            continue
+        if entries and all(
+            entry.with_suffix("").is_file() and entry.with_suffix("").resolve() in raw_by_target for entry in entries
+        ):
+            continue
+        unmatched.append(target)
+    return unmatched
+
+
+def _expand_deploy_zst(zst_target: Path, zst_entries: list[Path]) -> None:
+    """Expand one ``.ext4.zst`` rootfs into the deploy directory, keeping every deploy-directory symlink alias."""
+    primary_entry = zst_target if zst_target in zst_entries else zst_entries[0]
+    primary_out = primary_entry.with_suffix("")
+    _expand(zst_target, out=primary_out)
+    for alias_entry in zst_entries:
+        alias_out = alias_entry.with_suffix("")
+        if alias_out == primary_out:
+            continue
+        if alias_out.is_symlink() or alias_out.exists():
+            alias_out.unlink()
+        alias_out.symlink_to(primary_out.name)
 
 
 def _deploy_dir(root: Path) -> Path:
@@ -765,9 +817,10 @@ def _prepare_archive_rootfs(content: Path, source: str, *, fresh_extract: bool) 
             names = ", ".join(sorted(t.name for t in zst_by_target))
             raise ValueError(f"{source}: archive holds ambiguous .ext4.zst rootfs images ({names})")
         if zst_by_target:
-            _expand(next(iter(zst_by_target)))
+            zst_target, zst_entries = next(iter(zst_by_target.items()))
+            _expand_deploy_zst(zst_target, zst_entries)
         return
-    unmatched_zst = [target for target in zst_by_target if target.with_suffix("") not in raw_by_target]
+    unmatched_zst = _unmatched_zst_targets(zst_by_target, raw_by_target)
     if raw_by_target and unmatched_zst:
         names = ", ".join(sorted([*(t.name for t in raw_by_target), *(t.name for t in unmatched_zst)]))
         raise ValueError(f"{source}: {content} holds ambiguous .ext4 and .ext4.zst rootfs candidates ({names})")
@@ -776,7 +829,8 @@ def _prepare_archive_rootfs(content: Path, source: str, *, fresh_extract: bool) 
             names = ", ".join(sorted(t.name for t in zst_by_target))
             raise ValueError(f"{source}: {content} holds ambiguous .ext4.zst rootfs images ({names})")
         if zst_by_target:
-            _expand(next(iter(zst_by_target)))
+            zst_target, zst_entries = next(iter(zst_by_target.items()))
+            _expand_deploy_zst(zst_target, zst_entries)
 
 
 def _fetch_archive(
@@ -846,7 +900,7 @@ def image(
         fcntl.flock(lock, fcntl.LOCK_EX)
         deploy = _deploy_dir(folder)
         if not (deploy / "Image").is_file():
-            effective_auth = auth if auth is not None else _resolve_plugin_auth(checked.source, urlparse(url).scheme)
+            effective_auth = auth if auth is not None else _resolve_plugin_auth(checked, urlparse(url).scheme)
             downloads_root = root / "_downloads"
             logger.info(f"fetching the {NAME} image {sanitize_url(url)} -> {folder} (once per pin) ...")
             tar_path = _fetch_archive(url, sha, downloads_root, timeout=timeout, auth=effective_auth)
@@ -866,16 +920,15 @@ def image(
             except BaseException:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise
-            finally:
-                # Remove the temporary downloaded archive only when it lives in the managed _downloads folder.
-                try:
-                    tar_path.resolve().relative_to(downloads_root.resolve())
-                except ValueError:
-                    pass
-                else:
-                    shutil.rmtree(downloads_root / sha, ignore_errors=True)
-                    with contextlib.suppress(OSError):
-                        downloads_root.rmdir()
+            # Remove the temporary downloaded archive only after publishing the expanded folder.
+            try:
+                tar_path.resolve().relative_to(downloads_root.resolve())
+            except ValueError:
+                pass
+            else:
+                shutil.rmtree(downloads_root / sha, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    downloads_root.rmdir()
         else:
             _check_contained_symlinks(folder, checked.source)
             _prepare_archive_rootfs(deploy, checked.source, fresh_extract=False)
@@ -969,7 +1022,9 @@ class QemuArm64Peer(ProcessPeer):
         except (TypeError, ValueError):
             return
         non_loopback = sorted(
-            f"{name} ({fwd.host}:{fwd.host_port})" for name, fwd in resolved.items() if fwd.host != "127.0.0.1"
+            f"{name} ({fwd.host}:{fwd.host_port})"
+            for name, fwd in resolved.items()
+            if not ipaddress.IPv4Address(fwd.host).is_loopback
         )
         if non_loopback:
             exposed = ", ".join(non_loopback)
