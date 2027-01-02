@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from nexus_uav._src.core.errors import MissingExtraError
+from nexus_uav._src.sim2real.hover import _airborne_valid_mask_at
 from nexus_uav.sim2real import (
     GRAVITY_M_S2,
     RHO_STD_KG_M3,
@@ -662,3 +663,229 @@ def test_low_voltage_1s_vehicle_config_hover_and_measured_vbus(tmp_path: Path) -
     win_1s = slice_flying_windows(log_1s, spec=spec, config=cfg_1s)
     assert win_1s is not None and win_1s.bus_voltage_v is not None
     assert float(np.median(win_1s.bus_voltage_v)) == pytest.approx(v_1s, abs=1e-3)
+
+
+def test_pwm_bank_selection_ignores_wider_aux_servos_and_falls_back_on_ambiguous_bank(tmp_path: Path) -> None:
+    """``extract_command_trace`` keeps main motors over wider auxiliary servos and falls back when bank identity is ambiguous."""
+    ts = (1_000_000 + np.arange(40, dtype=np.int64) * 10_000).astype(np.uint64)
+    ramp = np.linspace(0.0, 1.0, ts.size)
+
+    # Main motors vary 1300..1600 microseconds (0.3..0.6); auxiliary servos vary wider 1000..2000 microseconds (0.0..1.0).
+    bank_log = write_synthetic_ulog(
+        tmp_path / "main_vs_aux.ulg",
+        params={
+            "CA_ROTOR_COUNT": 4,
+            **{f"PWM_MAIN_FUNC{i}": 100 + i for i in range(1, 5)},
+            **{f"PWM_MAIN_MIN{i}": 1000.0 for i in range(1, 5)},
+            **{f"PWM_MAIN_MAX{i}": 2000.0 for i in range(1, 5)},
+        },
+        topics=[
+            (
+                "actuator_outputs",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": (1300.0 + 300.0 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+            (
+                "actuator_outputs",
+                1,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": (1000.0 + 1000.0 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+            (
+                "actuator_motors",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"control[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"control[{i}]": (0.3 + 0.3 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+        ],
+    )
+    cfg = recover_flight_config(bank_log, pwm_prefixes=("PWM_MAIN",))
+    trace = extract_command_trace(load_ulog(bank_log), cfg)
+    assert trace is not None and trace[2] == "actuator_outputs"
+    np.testing.assert_allclose(trace[1][:, 0], 0.3 + 0.3 * ramp, atol=1e-4)
+
+    # Custom PWM prefix with two PWM-range output banks and valid actuator_motors falls back to actuator_motors.
+    custom_log = write_synthetic_ulog(
+        tmp_path / "custom_bank.ulg",
+        params={
+            "CA_ROTOR_COUNT": 4,
+            **{f"CUSTOM_PWM_FUNC{i}": 100 + i for i in range(1, 5)},
+            **{f"CUSTOM_PWM_MIN{i}": 1000.0 for i in range(1, 5)},
+            **{f"CUSTOM_PWM_MAX{i}": 2000.0 for i in range(1, 5)},
+        },
+        topics=[
+            (
+                "actuator_outputs",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": (1050.0 + 900.0 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+            (
+                "actuator_outputs",
+                1,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": (1100.0 + 800.0 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+            (
+                "actuator_motors",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"control[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"control[{i}]": (0.4 + 0.2 * ramp).astype(np.float32) for i in range(4)}},
+            ),
+        ],
+    )
+    cfg_custom = recover_flight_config(custom_log, pwm_prefixes=("CUSTOM_PWM",))
+    trace_custom = extract_command_trace(load_ulog(custom_log), cfg_custom)
+    assert trace_custom is not None and trace_custom[2] == "actuator_motors"
+    np.testing.assert_allclose(trace_custom[1][:, 0], 0.4 + 0.2 * ramp, atol=1e-4)
+
+
+def test_esc_actuator_function_reordering_signed_rpm_and_bracketing_flags(tmp_path: Path) -> None:
+    """Hover estimation honors ``actuator_function`` ordering, handles signed negative RPM, and checks bracketing validity flags."""
+    veh_path = quad.author(tmp_path / "quad.usda", diagonal=True)
+    spec = load_vehicle_spec(veh_path)
+    # Build hover log with positive forward CG (+0.03 m), swapped ESC slots 0 & 1 via actuator_function, and signed RPM.
+    true_cg = (0.03, 0.0)
+    rx = np.asarray([xy[0] for xy in spec.rotor_xy_frd_m])
+    ry = np.asarray([xy[1] for xy in spec.rotor_xy_frd_m])
+    a_mat = np.vstack([np.ones(4), rx, ry])
+    t_vert, *_ = np.linalg.lstsq(
+        a_mat,
+        np.array([spec.base_mass_kg * GRAVITY_M_S2, spec.base_mass_kg * GRAVITY_M_S2 * true_cg[0], 0.0]),
+        rcond=None,
+    )
+    rpm_logical = np.sqrt(t_vert / np.asarray(spec.per_rotor_ct0))
+    # Alternate spin signs matching signed PX4 ESC telemetry: [+, -, +, -].
+    rpm_signed = rpm_logical * np.array([1.0, -1.0, 1.0, -1.0])
+    v_logical = np.array([23.2, 24.4, 23.8, 24.0])
+    p_mech = np.asarray(spec.per_rotor_cd0) * t_vert * (rpm_logical / RPM_PER_RAD_S)
+    i_logical = p_mech / (0.65 * v_logical)
+
+    n = 120
+    ts = (1_000_000 + np.arange(n, dtype=np.int64) * 10_000).astype(np.uint64)
+    # Swap logical motor 0 (front-right, +x) and logical motor 1 (rear-left, -x) in ESC slots 0 and 1.
+    slot_to_motor = (1, 0, 2, 3)
+    esc_fields: list[tuple[str, str, int]] = [("uint64_t", "timestamp", 1)]
+    esc_data: dict[str, np.ndarray] = {"timestamp": ts}
+    for slot, m_idx in enumerate(slot_to_motor):
+        esc_fields.extend(
+            [
+                ("int32_t", f"esc[{slot}].esc_rpm", 1),
+                ("float", f"esc[{slot}].esc_voltage", 1),
+                ("float", f"esc[{slot}].esc_current", 1),
+                ("uint8_t", f"esc[{slot}].actuator_function", 1),
+            ]
+        )
+        esc_data[f"esc[{slot}].esc_rpm"] = np.full(n, round(rpm_signed[m_idx]), dtype=np.int32)
+        esc_data[f"esc[{slot}].esc_voltage"] = np.full(n, v_logical[m_idx], dtype=np.float32)
+        esc_data[f"esc[{slot}].esc_current"] = np.full(n, i_logical[m_idx], dtype=np.float32)
+        esc_data[f"esc[{slot}].actuator_function"] = np.full(n, 101 + m_idx, dtype=np.uint8)
+
+    esc_log = write_synthetic_ulog(
+        tmp_path / "swapped_signed_esc.ulg",
+        params={
+            "PWM_MAIN_FUNC1": 101,
+            "PWM_MAIN_FUNC2": 102,
+            "PWM_MAIN_FUNC3": 103,
+            "PWM_MAIN_FUNC4": 104,
+            "PWM_MAIN_MIN1": 1000.0,
+            "PWM_MAIN_MAX1": 2000.0,
+        },
+        topics=[
+            (
+                "vehicle_local_position",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "x", 1),
+                    ("float", "y", 1),
+                    ("float", "z", 1),
+                    ("float", "vx", 1),
+                    ("float", "vy", 1),
+                    ("float", "vz", 1),
+                    ("uint8_t", "xy_valid", 1),
+                    ("uint8_t", "z_valid", 1),
+                    ("uint8_t", "v_xy_valid", 1),
+                    ("uint8_t", "v_z_valid", 1),
+                ],
+                {
+                    "timestamp": ts,
+                    "x": np.zeros(n, dtype=np.float32),
+                    "y": np.zeros(n, dtype=np.float32),
+                    "z": np.full(n, -5.0, dtype=np.float32),
+                    "vx": np.zeros(n, dtype=np.float32),
+                    "vy": np.zeros(n, dtype=np.float32),
+                    "vz": np.zeros(n, dtype=np.float32),
+                    "xy_valid": np.ones(n, dtype=np.uint8),
+                    "z_valid": np.ones(n, dtype=np.uint8),
+                    "v_xy_valid": np.ones(n, dtype=np.uint8),
+                    "v_z_valid": np.ones(n, dtype=np.uint8),
+                },
+            ),
+            (
+                "vehicle_attitude",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"q[{i}]", 1) for i in range(4)]],
+                {
+                    "timestamp": ts,
+                    "q[0]": np.ones(n, dtype=np.float32),
+                    "q[1]": np.zeros(n, dtype=np.float32),
+                    "q[2]": np.zeros(n, dtype=np.float32),
+                    "q[3]": np.zeros(n, dtype=np.float32),
+                },
+            ),
+            (
+                "vehicle_angular_velocity",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts, **{f"xyz[{i}]": np.zeros(n, dtype=np.float32) for i in range(3)}},
+            ),
+            (
+                "vehicle_acceleration",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {
+                    "timestamp": ts,
+                    "xyz[0]": np.zeros(n, dtype=np.float32),
+                    "xyz[1]": np.zeros(n, dtype=np.float32),
+                    "xyz[2]": np.full(n, -GRAVITY_M_S2, dtype=np.float32),
+                },
+            ),
+            (
+                "actuator_outputs",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"output[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"output[{i}]": np.full(n, 1600.0, dtype=np.float32) for i in range(4)}},
+            ),
+            ("esc_status", 0, esc_fields, esc_data),
+        ],
+    )
+    cfg = recover_flight_config(esc_log)
+    assert cfg.rotor_count == 4
+    est = estimate_hover(esc_log, config=cfg, spec=spec)
+    assert est.is_free_flight is True
+    assert est.mass_kg == pytest.approx(spec.base_mass_kg, abs=0.01)
+    assert est.cg_offset_frd_m is not None
+    # Swapped ESC slots without actuator_function decoding would invert the CG sign to -0.03 m.
+    assert est.cg_offset_frd_m[0] == pytest.approx(true_cg[0], abs=0.002)
+    assert est.per_rotor_rpm_median is not None
+    np.testing.assert_allclose(est.per_rotor_rpm_median, rpm_logical, atol=2.0)
+    assert est.per_rotor_power_mech_w is not None and all(p > 0.0 for p in est.per_rotor_power_mech_w)
+
+    # Window slicing reorders ESC voltages and normalizes signed RPM magnitudes consistently.
+    win = slice_flying_windows(esc_log, spec=spec, config=cfg)
+    assert win is not None and win.rotor_rpm is not None and win.bus_voltage_v is not None
+    np.testing.assert_allclose(win.rotor_rpm[0, 0], rpm_logical, atol=2.0)
+    np.testing.assert_allclose(win.bus_voltage_v[0, 0], v_logical, atol=1e-3)
+
+    # Bracketing estimator validity flags reject samples straddling a valid-to-invalid change.
+    lp_u = load_ulog(esc_log)
+    lp_topic = next(t for t in lp_u.data_list if t.name == "vehicle_local_position")
+    vxy = lp_topic.data["v_xy_valid"].copy()
+    vxy[10:] = 0
+    lp_topic.data["v_xy_valid"] = vxy
+    t_mid = (float(lp_topic.data["timestamp"][9]) + float(lp_topic.data["timestamp"][10])) * 0.5e-6
+    t_before = (float(lp_topic.data["timestamp"][8]) + float(lp_topic.data["timestamp"][9])) * 0.5e-6
+    mask = _airborne_valid_mask_at(np.array([t_before, t_mid]), lp_topic, None, None, 0.0, 1.0, 0.5)
+    assert bool(mask[0]) is True and bool(mask[1]) is False

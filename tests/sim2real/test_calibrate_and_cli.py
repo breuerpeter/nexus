@@ -541,3 +541,119 @@ def test_held_fixed_params_disjoint_path_vs_memory_and_component_factory_forward
     assert reloaded.translational_lift_kg_rad == pytest.approx(0.0007, rel=1e-5)
     assert reloaded.axial_inflow_kg_rad == pytest.approx(0.0008, rel=1e-5)
     np.testing.assert_allclose([r.aero_h for r in reloaded.rotors], [0.001, 0.003, 0.001, 0.003], rtol=1e-5)
+
+
+def test_warm_start_couples_3d_canted_forces_preserves_asymmetric_xy_drag_and_checks_pyulog_first(
+    tmp_path: Path,
+) -> None:
+    """Warm start couples 3D canted rotor projections, respects per-axis fixed XY drag, and command-line handlers check ``pyulog`` before resolving vehicles."""
+    rng = np.random.default_rng(19)
+    n = 300
+    v_body = np.column_stack(
+        [
+            rng.uniform(-10.0, 10.0, size=n),
+            rng.uniform(-10.0, 10.0, size=n),
+            rng.uniform(-4.0, 4.0, size=n),
+        ]
+    )
+    omega_rot = rng.uniform(250.0, 450.0, size=(n, 4))
+    static_j = 1.2e-6 * ((omega_rot * RPM_PER_RAD_S) ** 2)
+    # Four rotors canted 15 degrees in the XZ plane so axial inflow projects strongly onto horizontal X force.
+    tilt = np.radians(15.0)
+    t_hat = np.tile(np.array([np.sin(tilt), 0.0, -np.cos(tilt)], dtype=np.float64), (4, 1))
+    r_hub = np.array([[0.25, 0.25, 0.0], [-0.25, 0.25, 0.0], [-0.25, -0.25, 0.0], [0.25, -0.25, 0.0]])
+    mass = 2.0
+    rho = RHO_STD_KG_M3
+    fixed_ax = 0.0015
+    dx_auth, dy_auth = 0.4, 0.0
+    truth = CalibrationParams(
+        drag_area_xy=0.05,
+        drag_area_z=0.16,
+        linear_drag_z=0.65,
+        aero_hforce=0.0009,
+        translational_lift=0.0005,
+        axial_inflow=fixed_ax,
+        aero_h=0.0,
+    )
+    # Compute exact 3D force with asymmetric linear drag (0.4, 0.0) and canted rotor projections.
+    dummy = InstantaneousAeroDataset(
+        log_name="canted_asym",
+        mass_kg=mass,
+        rho_kg_m3=rho,
+        v_body_frd=v_body,
+        omega_sum_rad_s=np.sum(omega_rot, axis=-1),
+        specific_force_frd=np.zeros((n, 3)),
+        static_thrust_n=np.sum(static_j * np.cos(tilt), axis=-1),
+        rotor_count=4,
+        omega_body_frd=np.zeros((n, 3)),
+        rotor_omega_rad_s=omega_rot,
+        rotor_hub_rel_com_frd_m=r_hub,
+        rotor_thrust_dir_frd=t_hat,
+        per_rotor_static_thrust_n=static_j,
+        authored_per_rotor_ax=np.full(4, fixed_ax),
+        authored_linear_drag_xy=(dx_auth, dy_auth),
+    )
+    f_sym = analytical_body_force(dummy, truth)
+    f_true = f_sym.copy()
+    f_true[:, 0] -= dx_auth * v_body[:, 0]
+    f_true[:, 1] -= dy_auth * v_body[:, 1]
+    ds = InstantaneousAeroDataset(
+        log_name="canted_asym",
+        mass_kg=mass,
+        rho_kg_m3=rho,
+        v_body_frd=v_body,
+        omega_sum_rad_s=np.sum(omega_rot, axis=-1),
+        specific_force_frd=f_true / mass,
+        static_thrust_n=np.sum(static_j * np.cos(tilt), axis=-1),
+        rotor_count=4,
+        omega_body_frd=np.zeros((n, 3)),
+        rotor_omega_rad_s=omega_rot,
+        rotor_hub_rel_com_frd_m=r_hub,
+        rotor_thrust_dir_frd=t_hat,
+        per_rotor_static_thrust_n=static_j,
+        authored_per_rotor_ax=np.full(4, fixed_ax),
+        authored_linear_drag_xy=(dx_auth, dy_auth),
+    )
+    rec = warm_start_analytical_params([ds], optimize_axial_inflow=False, linear_drag_xy=None)
+    assert rec.drag_area_xy == pytest.approx(truth.drag_area_xy, abs=1e-4)
+    assert rec.aero_hforce == pytest.approx(truth.aero_hforce, abs=1e-5)
+    assert rec.drag_area_z == pytest.approx(truth.drag_area_z, abs=1e-4)
+    assert rec.linear_drag_z == pytest.approx(truth.linear_drag_z, abs=1e-3)
+    assert rec.translational_lift == pytest.approx(truth.translational_lift, abs=1e-5)
+    assert rec.axial_inflow == pytest.approx(fixed_ax, abs=1e-6)
+
+    # Score and calibrate subcommands check pyulog before resolving or fetching an uncached vehicle.
+    dummy_log = tmp_path / "dummy.ulg"
+    dummy_log.write_bytes(b"ULog")
+    for argv in (
+        ["sim2real", "score", str(dummy_log), "--vehicle", "no_such_remote_vehicle"],
+        ["sim2real", "calibrate", "--vehicle", "no_such_remote_vehicle", "--train", str(dummy_log)],
+    ):
+        probe = f"import sys\nsys.modules['pyulog'] = None\nfrom nexus_uav._src.cli.main import main\nmain({argv!r})\n"
+        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+        assert proc.returncode != 0
+        assert "Traceback" not in proc.stderr
+        assert "nexus-uav[sim2real]" in proc.stderr
+
+    # Passing --batch-size 0 exits cleanly via ValueError instead of ZeroDivisionError.
+    quad_path = quad.author(tmp_path / "cli_quad.usda", diagonal=True)
+    proc_bs0 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "nexus_uav._src.cli.main",
+            "sim2real",
+            "score",
+            str(dummy_log),
+            "--vehicle",
+            str(quad_path),
+            "--batch-size",
+            "0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bs0.returncode != 0
+    assert "ZeroDivisionError" not in proc_bs0.stderr
+    assert "batch_size" in proc_bs0.stderr

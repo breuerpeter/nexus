@@ -127,8 +127,8 @@ def author_nested_multirotor(
     *,
     cant_deg: float = 5.0,
     throttle_mode: str = "voltage_compensated",
-    nominal_voltage: float = 24.8,
-    bus_voltage: float = 24.0,
+    bus_voltage: float | tuple[float, ...] = 24.0,
+    nominal_voltage: float | tuple[float, ...] = 24.8,
     linear_drag: tuple[float, float, float] = (0.0, 0.0, 1.2),
     drag_area: tuple[float, float, float] = (0.03, 0.03, 0.18),
     aero_h: float | tuple[float, ...] = 0.002,
@@ -209,9 +209,11 @@ def author_nested_multirotor(
         rprim.CreateAttribute("nexus:channel", Sdf.ValueTypeNames.Int).Set(idx)
         rprim.CreateAttribute("nexus:idleDuty", Sdf.ValueTypeNames.Float).Set(0.08)
         rprim.CreateAttribute("nexus:maxDuty", Sdf.ValueTypeNames.Float).Set(0.85)
-        rprim.CreateAttribute("nexus:busVoltage", Sdf.ValueTypeNames.Float).Set(float(bus_voltage))
+        bv_i = bus_voltage[idx] if isinstance(bus_voltage, tuple) else bus_voltage
+        nv_i = nominal_voltage[idx] if isinstance(nominal_voltage, tuple) else nominal_voltage
+        rprim.CreateAttribute("nexus:busVoltage", Sdf.ValueTypeNames.Float).Set(float(bv_i))
         rprim.CreateAttribute("nexus:throttleMode", Sdf.ValueTypeNames.String).Set(throttle_mode)
-        rprim.CreateAttribute("nexus:nominalVoltage", Sdf.ValueTypeNames.Float).Set(float(nominal_voltage))
+        rprim.CreateAttribute("nexus:nominalVoltage", Sdf.ValueTypeNames.Float).Set(float(nv_i))
 
         rprim.AddAppliedSchema("NexusMotorAPI")
         rprim.CreateAttribute("nexus:kv", Sdf.ValueTypeNames.Float).Set(float(kv_i))

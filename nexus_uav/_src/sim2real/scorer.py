@@ -36,6 +36,7 @@ from nexus_uav._src.sim2real.hover import (
     _compute_ground_z,
     _dedup_sort,
     _interp_cols,
+    _resolve_esc_channel_indices,
     _sample_zoh,
     _topic_by_name,
     _topic_timestamps_us,
@@ -46,6 +47,31 @@ from nexus_uav._src.sim2real.hover import (
 from nexus_uav._src.sim2real.usda import PrimOverride, render_usda_overrides
 
 DEFAULT_HORIZONS_S: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0)
+
+
+def _validate_horizons(horizons_s: Sequence[float], dt_s: float) -> list[tuple[float, int]]:
+    """Check that ``dt_s`` is an integer number of microseconds and every horizon divides evenly by ``dt_s``."""
+    if dt_s <= 0.0 or not np.isfinite(dt_s):
+        raise ValueError(f"dt_s must be finite and positive, got {dt_s!r}")
+    dt_us = round(dt_s * 1e6)
+    if dt_us < 1 or abs(dt_s * 1e6 - dt_us) > 1e-6:
+        raise ValueError(f"dt_s must be an integer number of microseconds, got {dt_s!r}")
+    if not horizons_s:
+        raise ValueError("horizons_s must contain at least one positive horizon")
+    resolved: list[tuple[float, int]] = []
+    for raw_h in horizons_s:
+        h = float(raw_h)
+        if not np.isfinite(h) or h <= 0.0:
+            raise ValueError(f"horizon must be finite and positive, got {raw_h!r}")
+        ratio = h / dt_s
+        step = round(ratio)
+        if step < 1 or abs(ratio - step) > 1e-6:
+            raise ValueError(
+                f"horizon {h:g}s is not an integer multiple of dt={dt_s:g}s (ratio={ratio:.6f}); "
+                "pick a compatible dt or horizon"
+            )
+        resolved.append((round(step * dt_s, 9), step))
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -65,6 +91,15 @@ class ScorerConfig:
     min_cmd_mean: float = 0.05
     min_rpm: float = 1000.0
     device: str = "cpu"
+
+    def __post_init__(self) -> None:
+        if self.batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {self.batch_size!r}")
+        if self.substeps < 1:
+            raise ValueError(f"substeps must be >= 1, got {self.substeps!r}")
+        if self.max_windows < 0:
+            raise ValueError(f"max_windows must be >= 0, got {self.max_windows!r}")
+        _validate_horizons(self.horizons_s, self.dt_s)
 
 
 DEFAULT_SCORER_CONFIG = ScorerConfig()
@@ -313,31 +348,6 @@ def _unwrap_quaternions(q: np.ndarray) -> np.ndarray:
     return out
 
 
-def _validate_horizons(horizons_s: Sequence[float], dt_s: float) -> list[tuple[float, int]]:
-    """Check that ``dt_s`` is an integer number of microseconds and every horizon divides evenly by ``dt_s``."""
-    if dt_s <= 0.0 or not np.isfinite(dt_s):
-        raise ValueError(f"dt_s must be finite and positive, got {dt_s!r}")
-    dt_us = round(dt_s * 1e6)
-    if dt_us < 1 or abs(dt_s * 1e6 - dt_us) > 1e-6:
-        raise ValueError(f"dt_s must be an integer number of microseconds, got {dt_s!r}")
-    if not horizons_s:
-        raise ValueError("horizons_s must contain at least one positive horizon")
-    resolved: list[tuple[float, int]] = []
-    for raw_h in horizons_s:
-        h = float(raw_h)
-        if not np.isfinite(h) or h <= 0.0:
-            raise ValueError(f"horizon must be finite and positive, got {raw_h!r}")
-        ratio = h / dt_s
-        step = round(ratio)
-        if step < 1 or abs(ratio - step) > 1e-6:
-            raise ValueError(
-                f"horizon {h:g}s is not an integer multiple of dt={dt_s:g}s (ratio={ratio:.6f}); "
-                "pick a compatible dt or horizon"
-            )
-        resolved.append((round(step * dt_s, 9), step))
-    return resolved
-
-
 def flight_identifier(path: str | Path) -> str:
     """Return a canonical, unambiguous flight identifier independent of relative path aliases."""
     if isinstance(path, str) and path == "<in-memory>":
@@ -518,12 +528,14 @@ def _extract_per_channel_bus_voltage(
     esc_ch: list[tuple[np.ndarray, np.ndarray] | None] = [None] * k_rotors
     if esc is not None:
         t_esc_raw = np.asarray(esc.data["timestamp"], dtype=np.int64)
-        for j in range(k_rotors):
-            key = f"esc[{j}].esc_voltage"
-            if key in esc.data:
-                t_j, v_j = _dedup_sort(t_esc_raw, np.asarray(esc.data[key], dtype=np.float64))
-                if t_j.size >= 2:
-                    esc_ch[j] = (t_j, v_j)
+        esc_slots = _resolve_esc_channel_indices(esc, spec.rotor_channels)
+        if esc_slots is not None:
+            for j, slot in enumerate(esc_slots):
+                key = f"esc[{slot}].esc_voltage"
+                if key in esc.data:
+                    t_j, v_j = _dedup_sort(t_esc_raw, np.asarray(esc.data[key], dtype=np.float64))
+                    if t_j.size >= 2:
+                        esc_ch[j] = (t_j, v_j)
 
     bat_by_id: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for bt in ulog.data_list:
@@ -606,14 +618,14 @@ def slice_flying_windows(
     lp = _topic_by_name(ulog, "vehicle_local_position")
     att = _topic_by_name(ulog, "vehicle_attitude")
     av = _topic_by_name(ulog, "vehicle_angular_velocity")
-    cmd_trace = extract_command_trace_us(ulog, cfg)
+    cmd_trace = extract_command_trace_us(ulog, cfg, channels=spec.rotor_channels)
     if lp is None or att is None or av is None or cmd_trace is None:
         return None
     if not all(f in lp.data for f in ("x", "y", "z", "vx", "vy", "vz")):
         return None
     if not all(f"q[{i}]" in att.data for i in range(4)) or not all(f"xyz[{i}]" in av.data for i in range(3)):
         return None
-    if cmd_trace[1].shape[1] < k_rotors:
+    if cmd_trace[1].shape[1] != k_rotors:
         return None
 
     va = _topic_by_name(ulog, "vehicle_acceleration")
@@ -658,18 +670,16 @@ def slice_flying_windows(
     if sf_rel_valid is not None:
         _, sf_rel_s = _dedup_sort(t_sf_raw, sf_rel_valid)
         sf_ok &= sf_rel_s
-    t_cmd_us, u_cmd_all, cmd_source = cmd_trace
-    u_cmd = u_cmd_all[:, :k_rotors]
+    t_cmd_us, u_cmd, cmd_source = cmd_trace
 
     esc = _topic_by_name(ulog, "esc_status")
-    has_esc = esc is not None and all(f"esc[{i}].esc_rpm" in esc.data for i in range(k_rotors))
+    esc_slots = _resolve_esc_channel_indices(esc, spec.rotor_channels)
     t_esc_us: np.ndarray | None = None
     rpm_esc: np.ndarray | None = None
-    if has_esc:
+    if esc is not None and esc_slots is not None:
         t_esc_raw = np.asarray(esc.data["timestamp"], dtype=np.int64)
-        rpm_raw = np.stack(
-            [np.asarray(esc.data[f"esc[{i}].esc_rpm"], dtype=np.float64) for i in range(k_rotors)],
-            axis=-1,
+        rpm_raw = np.abs(
+            np.stack([np.asarray(esc.data[f"esc[{slot}].esc_rpm"], dtype=np.float64) for slot in esc_slots], axis=-1)
         )
         t_esc_us, rpm_esc = _dedup_sort(t_esc_raw, rpm_raw)
 
@@ -883,8 +893,8 @@ def _compute_horizon_metrics(
         rpm_rmse: float | None = None
         rpm_p95: float | None = None
         if windows.rotor_rpm is not None:
-            sim_rpm = result.rotor_speeds[idx, step] * RPM_PER_RAD_S
-            rpm_err = np.abs(sim_rpm - windows.rotor_rpm[idx, step])
+            sim_rpm = np.abs(result.rotor_speeds[idx, step]) * RPM_PER_RAD_S
+            rpm_err = np.abs(sim_rpm - np.abs(windows.rotor_rpm[idx, step]))
             rpm_rmse, rpm_p95 = _rmse_p95(rpm_err)
 
         out.append(
@@ -982,19 +992,45 @@ def _resolve_rollout_components(
     return _one_shot
 
 
-def _materialize_base_scenario(
+def _resolve_spec_composition(
+    spec: VehicleSpec | None,
+    *,
+    catalog: str | Any | None,
+    base_layers: Sequence[str],
+    caller: str,
+) -> tuple[Any | None, tuple[str, ...]]:
+    """Inherit ``catalog`` and ``layers`` stored on ``spec`` and reject conflicting overrides."""
+    norm_cat = os.fspath(catalog) if isinstance(catalog, (str, os.PathLike)) else catalog
+    req_layers = tuple(base_layers)
+    if spec is None:
+        return norm_cat, req_layers
+    if req_layers and spec.layers and req_layers != spec.layers:
+        raise ValueError(
+            f"{caller}: conflicting layers {req_layers!r} passed alongside VehicleSpec loaded with layers {spec.layers!r}"
+        )
+    if norm_cat is not None and spec.catalog is not None and norm_cat != spec.catalog:
+        raise ValueError(f"{caller}: conflicting catalog passed alongside pre-loaded VehicleSpec catalog")
+    eff_layers = req_layers if req_layers else spec.layers
+    eff_catalog = norm_cat if norm_cat is not None else spec.catalog
+    return eff_catalog, eff_layers
+
+
+def _prepare_ephemeral_cache(
     vehicle_str: str,
     scene: str | os.PathLike[str],
     *,
     catalog: str | Any | None,
     cache_dir: str | os.PathLike[str] | None,
     base_layers: Sequence[str],
-) -> tuple[str, str]:
-    """Materialize base vehicle (with base layers) and scene in the real asset cache once before ephemeral overlays."""
+    ephemeral_cache: Path,
+) -> None:
+    """Populate ``ephemeral_cache`` with symlinks to materialized base blobs so overlay runs skip re-downloads."""
+    from nexus_uav._src.assets.resolver import default_cache
     from nexus_uav._src.config.catalog import Catalog
     from nexus_uav._src.config.models import LaunchConfig
     from nexus_uav._src.config.resolve import resolve
 
+    real_cache = Path(cache_dir or default_cache()).expanduser().resolve()
     launch = LaunchConfig()
     launch.set_vehicle(vehicle_str)
     launch.set_scene(os.fspath(scene))
@@ -1003,10 +1039,16 @@ def _materialize_base_scenario(
         launch.catalog = os.fspath(catalog)
     if base_layers:
         launch.layers = [os.fspath(item) for item in base_layers]
-    resolved_cache = None if cache_dir is None else os.fspath(cache_dir)
-    resolved = resolve(launch, catalog=cat, fetch=True, cache_dir=resolved_cache)
-    assert resolved.vehicle_usd_path is not None and resolved.scene_usd_path is not None
-    return resolved.vehicle_usd_path, resolved.scene_usd_path
+    resolve(launch, catalog=cat, fetch=True, cache_dir=str(real_cache))
+
+    ephemeral_cache.mkdir(parents=True, exist_ok=True)
+    if real_cache.is_dir():
+        for entry in real_cache.iterdir():
+            if entry.name == "layered":
+                continue
+            dst = ephemeral_cache / entry.name
+            if not dst.exists():
+                dst.symlink_to(entry)
 
 
 def score_windows(
@@ -1044,9 +1086,12 @@ def score_windows(
     num_chunks = (windows.count + batch_size - 1) // batch_size if windows.count > 0 else 0
     comp_factory = _resolve_rollout_components(components, multi_invocation=num_chunks > 1, caller="score_windows")
     base_layers = _normalize_layers(layer, layers)
+    eff_catalog, eff_layers = _resolve_spec_composition(
+        spec, catalog=catalog, base_layers=base_layers, caller="score_windows"
+    )
     vehicle_str = os.fspath(vehicle)
     active_spec = (
-        load_vehicle_spec(vehicle_str, catalog=catalog, cache_dir=cache_dir, layers=base_layers or None)
+        load_vehicle_spec(vehicle_str, catalog=eff_catalog, cache_dir=cache_dir, layers=eff_layers or None)
         if spec is None
         else spec
     )
@@ -1056,15 +1101,23 @@ def score_windows(
             active_spec.base_com_frd_m if any(abs(v) > 0.0 for v in active_spec.base_com_frd_m) else None
         )
     else:
-        com3 = _normalize_com_3d(com_offset_frd_m, default_z=float(active_spec.base_com_frd_m[2]))
-        effective_com = com3 if any(abs(v) > 0.0 for v in com3) else None
+        effective_com = _normalize_com_3d(com_offset_frd_m, default_z=float(active_spec.base_com_frd_m[2]))
 
+    per_rotor_nom_v = np.asarray([r.nominal_voltage_v for r in active_spec.rotors], dtype=np.float64)
+    uniform_nom_v = bool(np.allclose(per_rotor_nom_v, per_rotor_nom_v[0], rtol=0.0, atol=1e-6))
     if bus_voltage_mode == "battery":
         bus_voltage: float | np.ndarray | None = None
-        init_v: float | np.ndarray = active_spec.nominal_bus_voltage_v
+        init_v: float | np.ndarray = per_rotor_nom_v[None, :]
     elif bus_voltage_mode == "nominal":
-        bus_voltage = float(active_spec.nominal_bus_voltage_v)
-        init_v = active_spec.nominal_bus_voltage_v
+        bus_voltage = (
+            float(per_rotor_nom_v[0])
+            if uniform_nom_v
+            else np.broadcast_to(
+                per_rotor_nom_v.astype(np.float32)[None, None, :],
+                (windows.count, windows.steps, active_spec.rotor_count),
+            ).copy()
+        )
+        init_v = per_rotor_nom_v[None, :]
     elif bus_voltage_mode == "measured":
         if windows.bus_voltage_v is None:
             raise ValueError("bus_voltage_mode='measured' requested but windows carry no valid voltage trace")
@@ -1074,7 +1127,7 @@ def score_windows(
         raise ValueError(f"bus_voltage_mode must be 'battery', 'nominal', or 'measured', got {bus_voltage_mode!r}")
 
     if windows.rotor_rpm is not None:
-        omega0 = (windows.rotor_rpm[:, 0, :] / RPM_PER_RAD_S).astype(np.float32)
+        omega0 = (np.abs(windows.rotor_rpm[:, 0, :]) / RPM_PER_RAD_S).astype(np.float32)
     else:
         rpm0 = steady_state_rpm_from_command(windows.commands[:, 0, :], init_v, active_spec, rho_kg_m3)
         omega0 = (rpm0 / RPM_PER_RAD_S).astype(np.float32)
@@ -1090,17 +1143,23 @@ def score_windows(
 
     chunks: list[RolloutResult] = []
     if layer_usda is not None:
-        # Materialize the base vehicle/layers/scene once in the real cache, then isolate ephemeral
-        # overlay layering inside a TemporaryDirectory so repeated scoring/calibration leaks zero cache dirs.
-        base_veh_path, base_scn_path = _materialize_base_scenario(
-            vehicle_str, scene, catalog=catalog, cache_dir=cache_dir, base_layers=base_layers
-        )
+        # Preserve catalog vehicle/scene names (and thus BuildContext metadata/scene_start) while isolating
+        # ephemeral layered/ wrappers inside a TemporaryDirectory that symlinks materialized base blobs.
         overlay_digest = hashlib.sha256(layer_usda.encode("utf-8")).hexdigest()[:16]
         with tempfile.TemporaryDirectory(prefix="nexus_sim2real_") as tmp_dir:
             tmp_root = Path(tmp_dir)
             overlay_path = tmp_root / f"overlay_{overlay_digest}.usda"
             overlay_path.write_text(layer_usda, encoding="utf-8")
             ephemeral_cache = tmp_root / "cache"
+            _prepare_ephemeral_cache(
+                vehicle_str,
+                scene,
+                catalog=eff_catalog,
+                cache_dir=cache_dir,
+                base_layers=eff_layers,
+                ephemeral_cache=ephemeral_cache,
+            )
+            overlay_layers: list[str] = [str(overlay_path), *eff_layers]
             for start in range(0, windows.count, batch_size):
                 end = min(start + batch_size, windows.count)
                 s = slice(start, end)
@@ -1114,21 +1173,22 @@ def score_windows(
                 chunk_bus = bus_voltage[s] if isinstance(bus_voltage, np.ndarray) else bus_voltage
                 chunks.append(
                     rollout_open_loop(
-                        base_veh_path,
+                        vehicle_str,
                         chunk_init,
                         mapped_cmds[s],
                         dt=windows.dt_s,
                         substeps=substeps,
-                        scene=base_scn_path,
+                        scene=scene,
+                        catalog=eff_catalog,
                         cache_dir=ephemeral_cache,
-                        layer=overlay_path,
+                        layers=overlay_layers,
                         device=device,
                         bus_voltage=chunk_bus,
                         components=comp_factory(),
                     )
                 )
     else:
-        effective_layers: list[str] | None = list(base_layers) if base_layers else None
+        effective_layers: list[str] | None = list(eff_layers) if eff_layers else None
         for start in range(0, windows.count, batch_size):
             end = min(start + batch_size, windows.count)
             s = slice(start, end)
@@ -1148,7 +1208,7 @@ def score_windows(
                     dt=windows.dt_s,
                     substeps=substeps,
                     scene=scene,
-                    catalog=catalog,
+                    catalog=eff_catalog,
                     cache_dir=cache_dir,
                     layers=effective_layers,
                     device=device,
@@ -1246,14 +1306,19 @@ def evaluate_flight(
     """Recover config, estimate hover nuisances, slice flying windows, and run open-loop rollouts."""
     if vehicle is None and spec is None:
         raise ValueError("evaluate_flight requires vehicle= (catalog name or USD path) or spec=")
+    if scorer.batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {scorer.batch_size!r}")
     base_layers = _normalize_layers(layer, layers)
+    eff_catalog, eff_layers = _resolve_spec_composition(
+        spec, catalog=catalog, base_layers=base_layers, caller="evaluate_flight"
+    )
     if vehicle is not None:
         target_vehicle = os.fspath(vehicle)
     else:
         assert spec is not None
         target_vehicle = spec.vehicle
     active_spec = (
-        load_vehicle_spec(target_vehicle, catalog=catalog, cache_dir=cache_dir, layers=base_layers or None)
+        load_vehicle_spec(target_vehicle, catalog=eff_catalog, cache_dir=cache_dir, layers=eff_layers or None)
         if spec is None
         else spec
     )
@@ -1357,9 +1422,9 @@ def evaluate_flight(
             batch_size=scorer.batch_size,
             device=scorer.device,
             scene=scene,
-            catalog=catalog,
+            catalog=eff_catalog,
             cache_dir=cache_dir,
-            layers=base_layers or None,
+            layers=eff_layers or None,
             bus_voltage_mode=v_mode,
             label=raw_label,
             nuisance_adjusted=False,
@@ -1381,7 +1446,6 @@ def evaluate_flight(
             total_mass_kg=nuisance_mass,
             cg_offset_frd_m=hover.cg_offset_frd_m,
         )
-        link_com_3d: tuple[float, float, float] | None = eff_com_3d if any(abs(v) > 0.0 for v in eff_com_3d) else None
         for v_mode in bus_voltage_modes:
             if v_mode == "measured" and windows.bus_voltage_v is None:
                 skipped_measured = True
@@ -1396,15 +1460,15 @@ def evaluate_flight(
                 batch_size=scorer.batch_size,
                 device=scorer.device,
                 scene=scene,
-                catalog=catalog,
+                catalog=eff_catalog,
                 cache_dir=cache_dir,
-                layers=base_layers or None,
+                layers=eff_layers or None,
                 layer_usda=layer_usda,
                 bus_voltage_mode=v_mode,
                 label=adj_label,
                 nuisance_adjusted=True,
                 rho_kg_m3=hover.rho_kg_m3,
-                com_offset_frd_m=link_com_3d,
+                com_offset_frd_m=eff_com_3d,
                 components=comp_factory,
             )
             rollouts[adj_label] = ev_adj

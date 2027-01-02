@@ -259,8 +259,8 @@ def write_comparison_rrd(
             sf_err = np.linalg.norm(sim_sf_imu[i] - windows.specific_force_frd[i], axis=-1)
             series.append((f"{root}/specific_force/error_m_s2", t_rel[1:], sf_err))
         if windows.rotor_rpm is not None:
-            sim_rpm = result.rotor_speeds[i] * RPM_PER_RAD_S
-            gt_rpm = windows.rotor_rpm[i]
+            sim_rpm = np.abs(result.rotor_speeds[i]) * RPM_PER_RAD_S
+            gt_rpm = np.abs(windows.rotor_rpm[i])
             for r_i in range(sim_rpm.shape[-1]):
                 series.append((f"{root}/rotor_rpm/gt_r{r_i + 1}", t_rel, gt_rpm[:, r_i]))
                 series.append((f"{root}/rotor_rpm/{label}_r{r_i + 1}", t_rel, sim_rpm[:, r_i]))

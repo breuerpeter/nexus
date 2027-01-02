@@ -14,7 +14,9 @@ import nexus_uav as nx
 from nexus_uav._src.core.errors import MissingExtraError
 from nexus_uav.sim2real import (
     RPM_PER_RAD_S,
+    CalibrationParams,
     ScorerConfig,
+    analytical_body_force,
     body_com_offset_frd_m,
     build_benchmark_report,
     build_nuisance_layer_usda,
@@ -466,11 +468,106 @@ def test_vertical_com_offset_and_imu_lever_arm_acceleration(tmp_path: Path) -> N
     assert ev.horizons[-1].velocity_rmse_m_s < 0.02
     assert ev.horizons[-1].specific_force_rmse_m_s2 < 0.05
 
-    # Instantaneous extraction removes the IMU lever-arm term back to CoM specific force.
+    # Instantaneous extraction removes the IMU lever-arm term back to whole-vehicle CoM so m_total * sf == F_ext.
+    # (Using base CoM leaves ~0.69 N in X and ~0.43 N in Z; rollout finite-difference quaternion lag adds
+    # ~0.75 * dt * |omega_xy| * |F_z| (~0.17 N in X as pitch rate grows to 0.96 rad/s, ~0.37 N in Y).)
     ds = extract_instantaneous_samples(ulog_path, spec=spec)
-    # Compare against the true CoM specific force (mean over rollout samples): error stays small.
-    sf_com_truth = np.asarray(truth.specific_force[0], dtype=np.float64)
-    assert abs(float(np.mean(ds.specific_force_frd[-steps:, 0] - sf_com_truth[:, 0]))) < 0.06
+    f_pred = analytical_body_force(ds, CalibrationParams())
+    force_err = ds.mass_kg * ds.specific_force_frd[-steps:] - f_pred[-steps:]
+    assert abs(float(force_err[0, 0])) < 0.02
+    assert float(np.sqrt(np.mean(force_err[:, 0] ** 2))) < 0.15
+    assert float(np.sqrt(np.mean(force_err[:, 2] ** 2))) < 0.05
+
+    # Whole-vehicle CoM force balance under 5 rad/s roll with IMU at base origin (0, 0, 0) and four 0.15 kg rotors
+    # at z_frd = -0.08 m (total CoM z = -0.016 m -> 1.2 N fictitious vertical force if shifted only to base CoM).
+    art_path = author_nested_multirotor(
+        tmp_path / "art_com.usda",
+        cant_deg=0.0,
+        linear_drag=(0.0, 0.0, 0.0),
+        drag_area=(0.0, 0.0, 0.0),
+        aero_h=0.0,
+        aero_hforce=0.0,
+        translational_lift=0.0,
+        axial_inflow=0.0,
+        imu_position_frd_m=(0.0, 0.0, 0.0),
+        base_com_frd_m=(0.0, 0.0, 0.0),
+    )
+    art_spec = load_vehicle_spec(art_path)
+    n_art = 60
+    ts_art = (1_000_000 + np.arange(n_art, dtype=np.int64) * 5_000).astype(np.uint64)
+    w_roll = np.array([5.0, 0.0, 0.0], dtype=np.float64)
+    rpm_hover = float(np.sqrt(art_spec.base_mass_kg * 9.80665 / sum(art_spec.per_rotor_ct0)))
+    f_thrust_z = -float(sum(art_spec.per_rotor_ct0) * (rpm_hover**2))
+    sf_total_com = np.array([0.0, 0.0, f_thrust_z / art_spec.base_mass_kg], dtype=np.float64)
+    total_com_z = art_spec.non_base_mass_moment_z_frd_kg_m / art_spec.base_mass_kg
+    assert total_com_z == pytest.approx(-0.016, abs=1e-5)
+    r_imu_from_total = np.array([0.0, 0.0, -total_com_z], dtype=np.float64)
+    sf_imu_roll = sf_total_com + np.cross(w_roll, np.cross(w_roll, r_imu_from_total))
+    q_id = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_art, 1))
+    art_log = write_synthetic_ulog(
+        tmp_path / "art_roll.ulg",
+        params={"CA_ROTOR_COUNT": 4, "THR_MDL_FAC": 0.0},
+        topics=[
+            (
+                "vehicle_local_position",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "x", 1),
+                    ("float", "y", 1),
+                    ("float", "z", 1),
+                    ("float", "vx", 1),
+                    ("float", "vy", 1),
+                    ("float", "vz", 1),
+                ],
+                {
+                    "timestamp": ts_art,
+                    "x": np.zeros(n_art, dtype=np.float32),
+                    "y": np.zeros(n_art, dtype=np.float32),
+                    "z": np.full(n_art, -15.0, dtype=np.float32),
+                    "vx": np.zeros(n_art, dtype=np.float32),
+                    "vy": np.zeros(n_art, dtype=np.float32),
+                    "vz": np.zeros(n_art, dtype=np.float32),
+                },
+            ),
+            (
+                "vehicle_attitude",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"q[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts_art, **{f"q[{i}]": q_id[:, i] for i in range(4)}},
+            ),
+            (
+                "vehicle_angular_velocity",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts_art, **{f"xyz[{i}]": np.full(n_art, w_roll[i], dtype=np.float32) for i in range(3)}},
+            ),
+            (
+                "vehicle_acceleration",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {
+                    "timestamp": ts_art,
+                    **{f"xyz[{i}]": np.full(n_art, sf_imu_roll[i], dtype=np.float32) for i in range(3)},
+                },
+            ),
+            (
+                "esc_status",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    *[("int32_t", f"esc[{i}].esc_rpm", 1) for i in range(4)],
+                ],
+                {
+                    "timestamp": ts_art,
+                    **{f"esc[{i}].esc_rpm": np.full(n_art, round(rpm_hover), dtype=np.int32) for i in range(4)},
+                },
+            ),
+        ],
+    )
+    ds_art = extract_instantaneous_samples(art_log, spec=art_spec)
+    f_art = analytical_body_force(ds_art, CalibrationParams())
+    assert float(np.sqrt(np.mean(np.sum((ds_art.mass_kg * ds_art.specific_force_frd - f_art) ** 2, axis=-1)))) < 0.02
 
 
 @pytest.mark.usefixtures("warp_cpu")
@@ -604,3 +701,298 @@ def test_component_factory_lifecycle_gimbal_rejection_and_zero_cache_leaks(tmp_p
         )
     layered_dir = cache_dir / "layered"
     assert not layered_dir.exists() or len(list(layered_dir.iterdir())) == 0
+
+    # Invalid batch_size fails upfront with ValueError rather than ZeroDivisionError.
+    with pytest.raises(ValueError, match="batch_size"):
+        ScorerConfig(batch_size=0)
+
+
+@pytest.mark.usefixtures("warp_cpu")
+def test_non_contiguous_channels_catalog_context_spec_layers_mixed_vbus_and_zero_com(tmp_path: Path) -> None:
+    """Covers non-contiguous ESC channels, catalog metadata preservation under overlays, ``VehicleSpec`` layers, mixed nominal voltage, and explicit zero CoM."""
+    # 1. Non-contiguous NexusEscAPI.channel = (0, 1, 3, 4) gathers channels 0, 1, 3, 4 ignoring NaN in unused channel 2.
+    sparse_path = quad.author(tmp_path / "sparse_quad.usda", diagonal=True, channels=(0, 1, 3, 4))
+    sparse_spec = load_vehicle_spec(sparse_path)
+    assert sparse_spec.rotor_channels == (0, 1, 3, 4)
+    dt = 0.005
+    steps = 80
+    u_four = np.tile(np.array([0.62, 0.66, 0.70, 0.74], dtype=np.float32), (1, steps, 1))
+    cmd_5 = np.zeros((1, steps, 5), dtype=np.float32)
+    for idx, ch in enumerate(sparse_spec.rotor_channels):
+        cmd_5[:, :, ch] = u_four[:, :, idx]
+    q0 = quat_ned_wxyz_to_nwu_xyzw(rpy_to_ned_quat_wxyz(0.0, 0.0, 0.0)).astype(np.float32)
+    rpm0 = steady_state_rpm_from_command(u_four[0, 0], sparse_spec.nominal_bus_voltage_v, sparse_spec)
+    init = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 15.0]], dtype=np.float32),
+        orientation=q0[None, :],
+        linear_velocity=np.zeros((1, 3), dtype=np.float32),
+        angular_velocity=np.zeros((1, 3), dtype=np.float32),
+        rotor_speeds=(rpm0 / RPM_PER_RAD_S)[None, :].astype(np.float32),
+    )
+    truth_sparse = nx.rollout_open_loop(
+        sparse_path, init, cmd_5, dt=dt, substeps=2, scene=sv.SCENE, device="cpu", bus_voltage=24.0
+    )
+    ts = (1_000_000 + np.arange(steps + 1, dtype=np.int64) * round(dt * 1e6)).astype(np.uint64)
+    pos_ned = ned_to_nwu_vec(np.asarray(truth_sparse.position[0], dtype=np.float64))
+    vel_ned = ned_to_nwu_vec(np.asarray(truth_sparse.linear_velocity[0], dtype=np.float64))
+    q_ned = quat_nwu_xyzw_to_ned_wxyz(np.asarray(truth_sparse.orientation[0], dtype=np.float64))
+    rate_frd = np.asarray(truth_sparse.body_rate[0], dtype=np.float64)
+    sf_pad = np.vstack([truth_sparse.specific_force[0, :1], truth_sparse.specific_force[0]])
+    u_pad = np.vstack([u_four[0], u_four[0, -1:]])
+    n_tot = steps + 1
+    sparse_log = write_synthetic_ulog(
+        tmp_path / "sparse_am.ulg",
+        params={"THR_MDL_FAC": 0.0},
+        topics=[
+            (
+                "vehicle_local_position",
+                0,
+                [
+                    ("uint64_t", "timestamp", 1),
+                    ("float", "x", 1),
+                    ("float", "y", 1),
+                    ("float", "z", 1),
+                    ("float", "vx", 1),
+                    ("float", "vy", 1),
+                    ("float", "vz", 1),
+                ],
+                {
+                    "timestamp": ts,
+                    "x": pos_ned[:, 0].astype(np.float32),
+                    "y": pos_ned[:, 1].astype(np.float32),
+                    "z": pos_ned[:, 2].astype(np.float32),
+                    "vx": vel_ned[:, 0].astype(np.float32),
+                    "vy": vel_ned[:, 1].astype(np.float32),
+                    "vz": vel_ned[:, 2].astype(np.float32),
+                },
+            ),
+            (
+                "vehicle_attitude",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"q[{i}]", 1) for i in range(4)]],
+                {"timestamp": ts, **{f"q[{i}]": q_ned[:, i].astype(np.float32) for i in range(4)}},
+            ),
+            (
+                "vehicle_angular_velocity",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts, **{f"xyz[{i}]": rate_frd[:, i].astype(np.float32) for i in range(3)}},
+            ),
+            (
+                "vehicle_acceleration",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"xyz[{i}]", 1) for i in range(3)]],
+                {"timestamp": ts, **{f"xyz[{i}]": sf_pad[:, i].astype(np.float32) for i in range(3)}},
+            ),
+            (
+                "actuator_motors",
+                0,
+                [("uint64_t", "timestamp", 1), *[("float", f"control[{i}]", 1) for i in range(5)]],
+                {
+                    "timestamp": ts,
+                    "control[0]": u_pad[:, 0].astype(np.float32),
+                    "control[1]": u_pad[:, 1].astype(np.float32),
+                    "control[2]": np.full(n_tot, np.nan, dtype=np.float32),
+                    "control[3]": u_pad[:, 2].astype(np.float32),
+                    "control[4]": u_pad[:, 3].astype(np.float32),
+                },
+            ),
+        ],
+    )
+    sc_cfg = ScorerConfig(dt_s=dt, substeps=2, horizons_s=(0.1, 0.25), stride_s=0.1, max_windows=2, device="cpu")
+    w_sparse = slice_flying_windows(sparse_log, spec=sparse_spec, scorer=sc_cfg)
+    assert w_sparse is not None and w_sparse.count >= 1
+    np.testing.assert_allclose(w_sparse.commands[0, 0], u_four[0, 0], atol=1e-5)
+    ev_sparse, _ = score_windows(
+        w_sparse,
+        vehicle=sparse_path,
+        spec=sparse_spec,
+        horizons_s=(0.1, 0.25),
+        scene=sv.SCENE,
+        bus_voltage_mode="nominal",
+    )
+    assert ev_sparse.horizons[-1].velocity_rmse_m_s < 0.02
+
+    # 2. Catalog vehicle metadata and scene_start survive temporary overlay scoring without leaking cache dirs.
+    quad_path = quad.author(tmp_path / "cat_quad.usda", diagonal=True)
+    cat_yaml = tmp_path / "catalog.yaml"
+    cat_yaml.write_text(
+        "vehicles:\n"
+        "  cat_quad:\n"
+        f"    usd: {{path: {quad_path.name}}}\n"
+        "    px4_airframe: test_airframe_42\n"
+        "scenes:\n"
+        "  cat_scene:\n"
+        f"    usd: {{path: {Path(sv.SCENE).resolve()}}}\n"
+        "    start: [1.0, 2.0, 3.0]\n",
+        encoding="utf-8",
+    )
+    cat_spec = load_vehicle_spec("cat_quad", catalog=cat_yaml)
+    assert cat_spec.catalog == str(cat_yaml)
+    cat_truth = nx.rollout_open_loop(
+        "cat_quad", init, u_four, dt=dt, substeps=2, scene="cat_scene", catalog=cat_yaml, device="cpu", bus_voltage=24.0
+    )
+    cat_log = serialize_rollout_to_ulog(
+        tmp_path / "cat_flight.ulg", cat_truth, u_four, spec=cat_spec, include_hover_prefix=True
+    )
+    w_cat = slice_flying_windows(cat_log, spec=cat_spec, scorer=sc_cfg)
+    assert w_cat is not None
+
+    seen_ctx: list[tuple[dict, object]] = []
+
+    class _CtxProbe(nx.Component):
+        role = "force"
+        name = "ctx_probe"
+
+        def bind(self, ctx) -> None:
+            seen_ctx.append((dict(ctx.vehicle_metadata), ctx.scene_start))
+
+        def stages(self):
+            return [nx.Stage("noop", "host", lambda _tick: None)]
+
+    cat_cache = tmp_path / "cat_cache"
+    score_windows(
+        w_cat,
+        vehicle="cat_quad",
+        spec=cat_spec,
+        horizons_s=(0.1,),
+        scene="cat_scene",
+        cache_dir=cat_cache,
+        layer_usda=build_nuisance_layer_usda(cat_spec, total_mass_kg=cat_spec.base_mass_kg + 0.1),
+        bus_voltage_mode="nominal",
+        components=lambda: [_CtxProbe()],
+    )
+    assert seen_ctx and seen_ctx[0][0].get("px4_airframe") == "test_airframe_42"
+    assert tuple(seen_ctx[0][1]) == pytest.approx((1.0, 2.0, 3.0))  # type: ignore[arg-type]
+    assert not (cat_cache / "layered").exists() or len(list((cat_cache / "layered").iterdir())) == 0
+
+    # 3. VehicleSpec preserves layers in evaluate_flight(spec=spec) (deactivated gimbal stays deactivated) and rejects conflicts.
+    gimbal_path = quad.declare_gimbal(quad.author(tmp_path / "deact_gimbal.usda", diagonal=True, camera=True))
+    deact_layer = tmp_path / "deactivate_gimbal.usda"
+    deact_layer.write_text(
+        '#usda 1.0\n(\n    defaultPrim = "Vehicle"\n)\n'
+        'over "Vehicle"\n{\n'
+        '    over "GimbalController" (active = false) {}\n'
+        '    over "pan_joint" (active = false) {}\n'
+        '    over "roll_joint" (active = false) {}\n'
+        '    over "tilt_joint" (active = false) {}\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    spec_deact = load_vehicle_spec(gimbal_path, layer=deact_layer)
+    assert spec_deact.layers == (str(deact_layer),)
+    ev_deact, _, _ = evaluate_flight(
+        cat_log,
+        spec=spec_deact,
+        scene=sv.SCENE,
+        scorer=sc_cfg,
+        bus_voltage_modes=("nominal",),
+        include_nuisance_adjusted=False,
+    )
+    assert ev_deact.skipped_reason is None and "raw_nominal_vbus" in ev_deact.rollouts
+
+    other_layer = tmp_path / "other_layer.usda"
+    other_layer.write_text('#usda 1.0\n(\n    defaultPrim = "Vehicle"\n)\nover "Vehicle" {}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="conflicting layers"):
+        evaluate_flight(cat_log, spec=spec_deact, layer=other_layer, scene=sv.SCENE, scorer=sc_cfg)
+
+    # 4. Mixed per-rotor nominal bus voltages (12 V / 24 V) replay individually rather than collapsing to 18 V mean.
+    mixed_path = author_nested_multirotor(
+        tmp_path / "mixed_vbus.usda",
+        cant_deg=0.0,
+        throttle_mode="open_loop",
+        bus_voltage=(12.0, 24.0, 12.0, 24.0),
+        nominal_voltage=(12.0, 24.0, 12.0, 24.0),
+        linear_drag=(0.0, 0.0, 0.0),
+        drag_area=(0.0, 0.0, 0.0),
+        aero_h=0.0,
+        aero_hforce=0.0,
+        translational_lift=0.0,
+        axial_inflow=0.0,
+    )
+    mixed_spec = load_vehicle_spec(mixed_path)
+    per_v = np.array([12.0, 24.0, 12.0, 24.0], dtype=np.float32)
+    u_mix = np.full((1, steps, 4), 0.7, dtype=np.float32)
+    rpm_mix0 = steady_state_rpm_from_command(u_mix[0, 0], per_v, mixed_spec)
+    init_mix = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 15.0]], dtype=np.float32),
+        orientation=q0[None, :],
+        linear_velocity=np.zeros((1, 3), dtype=np.float32),
+        angular_velocity=np.zeros((1, 3), dtype=np.float32),
+        rotor_speeds=(rpm_mix0 / RPM_PER_RAD_S)[None, :].astype(np.float32),
+    )
+    v_trace = np.broadcast_to(per_v[None, None, :], (1, steps, 4)).copy()
+    truth_mix = nx.rollout_open_loop(
+        mixed_path, init_mix, u_mix, dt=dt, substeps=2, scene=sv.SCENE, device="cpu", bus_voltage=v_trace
+    )
+    mix_log = serialize_rollout_to_ulog(
+        tmp_path / "mix_flight.ulg", truth_mix, u_mix, spec=mixed_spec, include_esc=False
+    )
+    w_mix = slice_flying_windows(mix_log, spec=mixed_spec, scorer=sc_cfg)
+    assert w_mix is not None and w_mix.rotor_rpm is None
+    ev_mix, res_mix = score_windows(
+        w_mix, vehicle=mixed_path, spec=mixed_spec, horizons_s=(0.1, 0.25), scene=sv.SCENE, bus_voltage_mode="nominal"
+    )
+    assert ev_mix.horizons[-1].velocity_rmse_m_s < 0.03
+    # Rotors 1 and 3 (24 V) spin much faster than rotors 0 and 2 (12 V).
+    assert float(res_mix.rotor_speeds[0, -1, 1]) > 1.3 * float(res_mix.rotor_speeds[0, -1, 0])
+
+    # 5. Explicit zero hover CoM overrides non-zero authored CoM without reverting to authored base_com_frd_m.
+    offset_path = author_nested_multirotor(
+        tmp_path / "authored_com_xy.usda",
+        cant_deg=0.0,
+        linear_drag=(0.0, 0.0, 0.0),
+        drag_area=(0.0, 0.0, 0.0),
+        aero_h=0.0,
+        aero_hforce=0.0,
+        translational_lift=0.0,
+        axial_inflow=0.0,
+        base_com_frd_m=(0.05, 0.0, 0.0),
+    )
+    offset_spec = load_vehicle_spec(offset_path)
+    zero_com_layer = tmp_path / "zero_com.usda"
+    zero_com_layer.write_text(
+        build_nuisance_layer_usda(offset_spec, total_mass_kg=offset_spec.base_mass_kg, cg_offset_frd_m=(0.0, 0.0)),
+        encoding="utf-8",
+    )
+    rpm_z0 = steady_state_rpm_from_command(u_mix[0, 0], offset_spec.nominal_bus_voltage_v, offset_spec)
+    init_yaw = nx.RolloutState(
+        position=np.array([[0.0, 0.0, 15.0]], dtype=np.float32),
+        orientation=q0[None, :],
+        linear_velocity=np.zeros((1, 3), dtype=np.float32),
+        angular_velocity=np.array([[0.0, 0.0, 3.0]], dtype=np.float32),
+        rotor_speeds=(rpm_z0 / RPM_PER_RAD_S)[None, :].astype(np.float32),
+    )
+    truth_zero = nx.rollout_open_loop(
+        offset_path,
+        init_yaw,
+        u_mix,
+        dt=dt,
+        substeps=2,
+        scene=sv.SCENE,
+        device="cpu",
+        layer=zero_com_layer,
+        bus_voltage=offset_spec.nominal_bus_voltage_v,
+    )
+    zero_log = serialize_rollout_to_ulog(
+        tmp_path / "zero_cg.ulg",
+        truth_zero,
+        u_mix,
+        spec=offset_spec,
+        include_hover_prefix=True,
+        hover_cg_frd_m=(0.0, 0.0),
+    )
+    ev_zero, _, _ = evaluate_flight(
+        zero_log,
+        vehicle=offset_path,
+        spec=offset_spec,
+        scene=sv.SCENE,
+        scorer=sc_cfg,
+        bus_voltage_modes=("nominal",),
+        include_nuisance_adjusted=True,
+    )
+    assert ev_zero.skipped_reason is None
+    adj_ev = ev_zero.rollouts["nuisance_adjusted"]
+    assert adj_ev.com_offset_frd_m is not None
+    assert abs(adj_ev.com_offset_frd_m[0]) < 1e-3
+    assert adj_ev.horizons[-1].velocity_rmse_m_s < 0.03

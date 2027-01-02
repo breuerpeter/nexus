@@ -11,10 +11,11 @@ from pathlib import Path
 
 from nexus_uav._src.sim2real.calibrate import (
     CalibrationConfig,
+    _import_scipy_optimize,
     build_calibration_layer_usda,
     fit_analytical_parameters,
 )
-from nexus_uav._src.sim2real.config import DEFAULT_PWM_PREFIXES, load_vehicle_spec
+from nexus_uav._src.sim2real.config import DEFAULT_PWM_PREFIXES, _require_pyulog, load_vehicle_spec
 from nexus_uav._src.sim2real.report import (
     build_benchmark_report,
     format_markdown_report,
@@ -53,6 +54,7 @@ def _collect_ulogs(inputs: list[str], *, min_mtime_age_s: float = 2.0) -> list[P
 
 def run_score(args: argparse.Namespace) -> int:
     """Run the ``nexus sim2real score`` pipeline from parsed command-line arguments."""
+    _require_pyulog()
     ulog_paths = _collect_ulogs(args.inputs, min_mtime_age_s=args.min_mtime_age)
     if not ulog_paths:
         print("No .ulg files found.", file=sys.stderr)
@@ -128,6 +130,8 @@ def run_score(args: argparse.Namespace) -> int:
 
 def run_calibrate(args: argparse.Namespace) -> int:
     """Run the ``nexus sim2real calibrate`` pipeline from parsed command-line arguments."""
+    _require_pyulog()
+    _import_scipy_optimize()
     layers = list(args.layer) if args.layer else None
     pwm_prefixes = tuple(args.pwm_prefix) if getattr(args, "pwm_prefix", None) else DEFAULT_PWM_PREFIXES
     spec = load_vehicle_spec(args.vehicle, catalog=args.catalog, layers=layers)

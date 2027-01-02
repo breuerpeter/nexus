@@ -1,8 +1,9 @@
-"""Hover-gated mass, center-of-gravity, power-consistency, and actuator-lag estimation."""
+"""Hover-gated mass, center-of-gravity, power-consistency, Pulse Width Modulation (PWM) command, and lag estimation."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -234,6 +235,87 @@ def steady_state_rpm_from_command(
     return rpm
 
 
+_PWM_BANK_MULTI_ID: dict[str, int] = {"PWM_MAIN": 0, "PWM_AUX": 1}
+
+
+def _resolve_esc_channel_indices(esc: Any, target_channels: Sequence[int]) -> tuple[int, ...] | None:
+    """Resolve ``esc_status`` array slot indices for ``target_channels`` (0-based logical PX4 motors).
+
+    Honors ``esc[i].actuator_function`` (values ``101..112`` map to logical motors ``0..11``) when
+    logged on any slot, falling back to direct slot indexing when ``actuator_function`` is missing or
+    unset. Returns ``None`` when any requested logical channel is missing or ambiguously mapped.
+    """
+    if esc is None or not target_channels:
+        return None
+    present: list[int] = []
+    idx = 0
+    while f"esc[{idx}].esc_rpm" in esc.data:
+        present.append(idx)
+        idx += 1
+    if not present:
+        return None
+
+    motor_to_slots: dict[int, list[int]] = {}
+    saw_motor_func = False
+    for slot in present:
+        fn_key = f"esc[{slot}].actuator_function"
+        if fn_key not in esc.data:
+            continue
+        fns = np.asarray(esc.data[fn_key], dtype=np.int64)
+        valid_fns = np.unique(fns[(fns >= 101) & (fns <= 112)])
+        if valid_fns.size == 0:
+            continue
+        saw_motor_func = True
+        if valid_fns.size > 1:
+            return None
+        motor_to_slots.setdefault(int(valid_fns[0]) - 101, []).append(slot)
+
+    if saw_motor_func:
+        out: list[int] = []
+        for ch in target_channels:
+            slots = motor_to_slots.get(int(ch), ())
+            if len(slots) != 1:
+                return None
+            out.append(slots[0])
+        return tuple(out)
+
+    present_set = set(present)
+    if all(int(ch) in present_set for ch in target_channels):
+        return tuple(int(ch) for ch in target_channels)
+    return None
+
+
+def _pwm_spec_for_channels(
+    config: FlightConfig,
+    target_channels: Sequence[int],
+) -> tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...]] | None:
+    """Resolve physical PWM output indices and ``(min, max)`` bounds for ``target_channels``."""
+    if not target_channels or config.pwm_mapping_ambiguous:
+        return None
+    if config.pwm_motor_map:
+        by_motor = {m: (phys, mn, mx) for m, phys, mn, mx in config.pwm_motor_map}
+        if not all(int(ch) in by_motor for ch in target_channels):
+            return None
+        indices = tuple(by_motor[int(ch)][0] for ch in target_channels)
+        mins = tuple(by_motor[int(ch)][1] for ch in target_channels)
+        maxs = tuple(by_motor[int(ch)][2] for ch in target_channels)
+        return indices, mins, maxs
+    if not config.pwm_output_indices:
+        return None
+    if all(0 <= int(ch) < len(config.pwm_output_indices) for ch in target_channels):
+        indices = tuple(config.pwm_output_indices[int(ch)] for ch in target_channels)
+        fb_min = config.pwm_min_us[0] if config.pwm_min_us else 1000.0
+        fb_max = config.pwm_max_us[0] if config.pwm_max_us else 2000.0
+        mins = tuple(
+            config.pwm_min_us[int(ch)] if int(ch) < len(config.pwm_min_us) else fb_min for ch in target_channels
+        )
+        maxs = tuple(
+            config.pwm_max_us[int(ch)] if int(ch) < len(config.pwm_max_us) else fb_max for ch in target_channels
+        )
+        return indices, mins, maxs
+    return None
+
+
 def select_actuator_outputs_topic(
     ulog: Any,
     rotor_count: int,
@@ -241,9 +323,16 @@ def select_actuator_outputs_topic(
     pwm_min_us: tuple[float, ...] | None = None,
     pwm_max_us: tuple[float, ...] | None = None,
     output_indices: tuple[int, ...] | None = None,
+    pwm_source: str | None = None,
     allow_static: bool = False,
+    allow_ambiguous: bool = True,
 ) -> Any | None:
-    """Select an active ``actuator_outputs`` instance carrying valid motor Pulse Width Modulation (PWM)."""
+    """Select an active ``actuator_outputs`` instance matching the verified PWM bank.
+
+    When more than one ``actuator_outputs`` instance exists, binds ``PWM_MAIN`` to ``multi_id == 0``
+    and ``PWM_AUX`` to ``multi_id == 1`` so an active auxiliary servo bank never shadows main motors. Returns ``None`` when the bank-to-instance mapping is ambiguous and
+    ``allow_ambiguous`` is ``False``.
+    """
     if rotor_count <= 0:
         return None
     indices = tuple(range(rotor_count)) if output_indices is None else tuple(output_indices)
@@ -257,8 +346,7 @@ def select_actuator_outputs_topic(
     min_active = (min(pwm_min_us) + 5.0) if pwm_min_us else 1005.0
 
     candidates = [d for d in ulog.data_list if d.name == "actuator_outputs"]
-    best = None
-    best_score = (-1, -1.0, -1)
+    pwm_range_topics: list[tuple[Any, np.ndarray]] = []
     for topic in candidates:
         ts = np.asarray(topic.data.get("timestamp", ()), dtype=np.float64)
         if ts.size < 2 or not all(f"output[{idx}]" in topic.data for idx in indices):
@@ -278,7 +366,24 @@ def select_actuator_outputs_topic(
         in_range = np.all((valid_outs >= lo_bound) & (valid_outs <= hi_bound), axis=-1)
         if float(np.mean(in_range)) < 0.8:
             continue
-        ranged = valid_outs[in_range]
+        pwm_range_topics.append((topic, valid_outs[in_range]))
+
+    if not pwm_range_topics:
+        return None
+
+    if len(candidates) > 1:
+        expected_id = _PWM_BANK_MULTI_ID.get(pwm_source or "")
+        if expected_id is not None:
+            matched_bank = [(t, r) for t, r in pwm_range_topics if getattr(t, "multi_id", 0) == expected_id]
+            if not matched_bank:
+                return None
+            pwm_range_topics = matched_bank
+        elif not allow_ambiguous:
+            return None
+
+    best = None
+    best_score = (-1, -1.0, -1)
+    for topic, ranged in pwm_range_topics:
         per_ch_span = np.ptp(ranged, axis=0)
         active_channels = int(np.count_nonzero(per_ch_span > 5.0))
         above_idle = bool(np.all(np.max(ranged, axis=0) >= min_active))
@@ -297,71 +402,90 @@ def select_actuator_outputs_topic(
                 continue
         elif active_channels < rotor_count:
             continue
-        score = (active_channels, float(np.median(per_ch_span)), ts.size)
+        score = (active_channels, float(np.median(per_ch_span)), ranged.shape[0])
         if score > best_score:
             best_score = score
             best = topic
     return best
 
 
-def _extract_actuator_motors_us(ulog: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray, bool] | None:
-    """Extract normalized commands from ``actuator_motors`` with native integer microsecond timestamps."""
-    k = config.rotor_count
-    if k <= 0:
+def _extract_actuator_motors_us(
+    ulog: Any,
+    config: FlightConfig,
+    *,
+    channels: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool] | None:
+    """Extract normalized commands from ``actuator_motors`` for ``channels`` with native microsecond timestamps."""
+    target = tuple(range(config.rotor_count)) if channels is None else tuple(int(c) for c in channels)
+    if not target:
         return None
     am = _topic_by_name(ulog, "actuator_motors")
-    if am is None or f"control[{k - 1}]" not in am.data:
+    if am is None or not all(f"control[{ch}]" in am.data for ch in target):
         return None
     t_am_us = _topic_timestamps_us(am)
     if t_am_us.size < 2:
         return None
-    raw = np.stack([np.asarray(am.data[f"control[{i}]"], dtype=np.float64) for i in range(k)], axis=-1)
+    raw = np.stack([np.asarray(am.data[f"control[{ch}]"], dtype=np.float64) for ch in target], axis=-1)
     finite = np.all(np.isfinite(raw), axis=-1)
     if int(np.count_nonzero(finite)) < 2:
         return None
     u_norm = np.where(np.isfinite(raw), thrust_to_normalized_pwm(np.nan_to_num(raw), config.thr_mdl_fac), np.nan)
     t_s, u_s = _dedup_sort(t_am_us, u_norm)
     valid_u = u_s[np.all(np.isfinite(u_s), axis=-1)]
-    is_active = bool(valid_u.size > 0 and int(np.count_nonzero(np.ptp(valid_u, axis=0) > 1e-3)) == k)
+    is_active = bool(valid_u.size > 0 and int(np.count_nonzero(np.ptp(valid_u, axis=0) > 1e-3)) == len(target))
     return t_s, u_s, is_active
 
 
-def _extract_actuator_outputs_us(ao: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray]:
-    k = config.rotor_count
-    indices = config.pwm_output_indices[:k] if len(config.pwm_output_indices) >= k else tuple(range(k))
+def _extract_actuator_outputs_us(
+    ao: Any,
+    indices: Sequence[int],
+    pwm_min_us: Sequence[float],
+    pwm_max_us: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray]:
     t_ao_us = np.asarray(ao.data["timestamp"], dtype=np.int64)
     raw = np.stack([np.asarray(ao.data[f"output[{idx}]"], dtype=np.float64) for idx in indices], axis=-1)
-    p_min = np.asarray(config.pwm_min_us[:k], dtype=np.float64)
-    p_max = np.asarray(config.pwm_max_us[:k], dtype=np.float64)
+    p_min = np.asarray(pwm_min_us, dtype=np.float64)
+    p_max = np.asarray(pwm_max_us, dtype=np.float64)
     denom = np.maximum(p_max - p_min, 1.0)
     u_norm = np.where(np.isfinite(raw), np.clip((raw - p_min) / denom, 0.0, 1.0), np.nan)
     return _dedup_sort(t_ao_us, u_norm)
 
 
-def extract_command_trace_us(ulog: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray, str] | None:
+def extract_command_trace_us(
+    ulog: Any,
+    config: FlightConfig,
+    *,
+    channels: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, str] | None:
     """Extract normalized ``[0, 1]`` logical-motor ESC commands with native ``int64`` microsecond timestamps.
 
-    Uses ``actuator_outputs`` mapped through verified PX4 ``PWM_*_FUNC`` motor assignments when present;
-    otherwise prefers ``actuator_motors`` (always in logical motor order) before falling back to
-    unmapped ``actuator_outputs`` when no conflicting function assignments exist.
+    Gathers the exact logical motor indices in ``channels`` (defaulting to ``0..config.rotor_count - 1``).
+    Uses ``actuator_outputs`` mapped through verified PX4 ``PWM_*_FUNC`` motor assignments when bound
+    unambiguously to a PWM bank; otherwise prefers ``actuator_motors`` (always in logical motor order)
+    before falling back to unmapped ``actuator_outputs`` when no conflicting function assignments exist.
     """
-    k = config.rotor_count
+    target = tuple(range(config.rotor_count)) if channels is None else tuple(int(c) for c in channels)
+    k = len(target)
     if k <= 0:
         return None
-    am = _extract_actuator_motors_us(ulog, config)
-    can_use_ao = (not config.pwm_mapping_ambiguous) and len(config.pwm_output_indices) >= k
+    am = _extract_actuator_motors_us(ulog, config, channels=target)
+    pwm_spec = _pwm_spec_for_channels(config, target)
+    has_am = am is not None
 
-    if config.pwm_mapping_verified and can_use_ao:
+    if config.pwm_mapping_verified and pwm_spec is not None:
+        indices, p_min, p_max = pwm_spec
         ao_active = select_actuator_outputs_topic(
             ulog,
             k,
-            pwm_min_us=config.pwm_min_us[:k],
-            pwm_max_us=config.pwm_max_us[:k],
-            output_indices=config.pwm_output_indices[:k],
+            pwm_min_us=p_min,
+            pwm_max_us=p_max,
+            output_indices=indices,
+            pwm_source=config.pwm_source,
             allow_static=False,
+            allow_ambiguous=not has_am,
         )
         if ao_active is not None:
-            t_s, u_s = _extract_actuator_outputs_us(ao_active, config)
+            t_s, u_s = _extract_actuator_outputs_us(ao_active, indices, p_min, p_max)
             return t_s, u_s, "actuator_outputs"
 
         if am is not None and am[2]:
@@ -370,13 +494,15 @@ def extract_command_trace_us(ulog: Any, config: FlightConfig) -> tuple[np.ndarra
         ao_static = select_actuator_outputs_topic(
             ulog,
             k,
-            pwm_min_us=config.pwm_min_us[:k],
-            pwm_max_us=config.pwm_max_us[:k],
-            output_indices=config.pwm_output_indices[:k],
+            pwm_min_us=p_min,
+            pwm_max_us=p_max,
+            output_indices=indices,
+            pwm_source=config.pwm_source,
             allow_static=True,
+            allow_ambiguous=not has_am,
         )
         if ao_static is not None:
-            t_s, u_s = _extract_actuator_outputs_us(ao_static, config)
+            t_s, u_s = _extract_actuator_outputs_us(ao_static, indices, p_min, p_max)
             return t_s, u_s, "actuator_outputs"
 
         if am is not None:
@@ -389,35 +515,45 @@ def extract_command_trace_us(ulog: Any, config: FlightConfig) -> tuple[np.ndarra
     if am is not None:
         return am[0], am[1], "actuator_motors"
 
-    if can_use_ao:
+    if pwm_spec is not None:
+        indices, p_min, p_max = pwm_spec
         ao_active = select_actuator_outputs_topic(
             ulog,
             k,
-            pwm_min_us=config.pwm_min_us[:k],
-            pwm_max_us=config.pwm_max_us[:k],
-            output_indices=config.pwm_output_indices[:k],
+            pwm_min_us=p_min,
+            pwm_max_us=p_max,
+            output_indices=indices,
+            pwm_source=config.pwm_source,
             allow_static=False,
+            allow_ambiguous=True,
         )
         if ao_active is not None:
-            t_s, u_s = _extract_actuator_outputs_us(ao_active, config)
+            t_s, u_s = _extract_actuator_outputs_us(ao_active, indices, p_min, p_max)
             return t_s, u_s, "actuator_outputs"
         ao_static = select_actuator_outputs_topic(
             ulog,
             k,
-            pwm_min_us=config.pwm_min_us[:k],
-            pwm_max_us=config.pwm_max_us[:k],
-            output_indices=config.pwm_output_indices[:k],
+            pwm_min_us=p_min,
+            pwm_max_us=p_max,
+            output_indices=indices,
+            pwm_source=config.pwm_source,
             allow_static=True,
+            allow_ambiguous=True,
         )
         if ao_static is not None:
-            t_s, u_s = _extract_actuator_outputs_us(ao_static, config)
+            t_s, u_s = _extract_actuator_outputs_us(ao_static, indices, p_min, p_max)
             return t_s, u_s, "actuator_outputs"
     return None
 
 
-def extract_command_trace(ulog: Any, config: FlightConfig) -> tuple[np.ndarray, np.ndarray, str] | None:
+def extract_command_trace(
+    ulog: Any,
+    config: FlightConfig,
+    *,
+    channels: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray, str] | None:
     """Extract normalized ``[0, 1]`` per-rotor ESC commands and timestamps in seconds."""
-    res = extract_command_trace_us(ulog, config)
+    res = extract_command_trace_us(ulog, config, channels=channels)
     if res is None:
         return None
     return res[0].astype(np.float64) * 1e-6, res[1], res[2]
@@ -437,8 +573,9 @@ def _estimate_command_to_rpm_lag(
     """Estimate positive command-to-RPM lag via normalized cross-correlation over flying segments."""
     if t_cmd.size < 10 or t_esc.size < 10:
         return None, None
-    rpm_mean_raw = np.mean(rpm, axis=-1)
-    flying_raw = (np.min(rpm, axis=-1) > min_rpm) & np.isfinite(rpm_mean_raw)
+    rpm_abs = np.abs(rpm)
+    rpm_mean_raw = np.mean(rpm_abs, axis=-1)
+    flying_raw = (np.min(rpm_abs, axis=-1) > min_rpm) & np.isfinite(rpm_mean_raw)
     if sample_mask is not None:
         flying_raw &= np.asarray(sample_mask, dtype=bool)
     t_esc_s, packed = _dedup_sort(t_esc, np.column_stack([rpm_mean_raw, flying_raw.astype(np.float64)]))
@@ -553,7 +690,7 @@ def _airborne_valid_mask_at(
     for flag in ("xy_valid", "z_valid", "v_xy_valid", "v_z_valid"):
         if flag in lp.data:
             _, f_s = _dedup_sort(t_lp_raw, np.asarray(lp.data[flag], dtype=np.int64))
-            ok &= _sample_zoh(t_query, t_lp, f_s, fill_before=0) > 0
+            ok &= _brackets_all_valid(t_query, t_lp, f_s > 0, max_kinematic_gap_s)
 
     if ld is not None and "landed" in ld.data and len(ld.data["timestamp"]) >= 1:
         t_ld = np.asarray(ld.data["timestamp"], dtype=np.float64) * 1e-6
@@ -578,7 +715,8 @@ def estimate_hover(
     """Estimate air-density-corrected mass, CG offset, power consistency, and motor lag from hover."""
     ulog, path_label = _ensure_ulog(ulog_or_path)
     cfg = recover_flight_config(ulog, log_path=path_label) if config is None else config
-    k = spec.rotor_count if spec is not None else cfg.rotor_count
+    target_channels = spec.rotor_channels if spec is not None else tuple(range(cfg.rotor_count))
+    k = len(target_channels)
     base_mass = None if spec is None else spec.base_mass_kg
 
     lp = _topic_by_name(ulog, "vehicle_local_position")
@@ -611,8 +749,9 @@ def estimate_hover(
         if finite_vz.size > 0:
             max_vz = float(np.max(finite_vz))
 
-    cmd_trace = extract_command_trace(ulog, cfg)
-    has_esc = k > 0 and esc is not None and all(f"esc[{i}].esc_rpm" in esc.data for i in range(k))
+    cmd_trace = extract_command_trace(ulog, cfg, channels=target_channels)
+    esc_slots = _resolve_esc_channel_indices(esc, target_channels) if k > 0 else None
+    has_esc = esc_slots is not None
     has_av = av is not None and all(f"xyz[{i}]" in av.data for i in range(3))
     if not has_esc or not has_lp_vel or not has_av:
         anomalies = []
@@ -651,15 +790,24 @@ def estimate_hover(
             anomalies=tuple(anomalies),
         )
 
+    assert esc is not None and esc_slots is not None
     t_esc = np.asarray(esc.data["timestamp"], dtype=np.float64) * 1e-6
-    rpm = np.stack([np.asarray(esc.data[f"esc[{i}].esc_rpm"], dtype=np.float64) for i in range(k)], axis=-1)
+    rpm = np.abs(
+        np.stack([np.asarray(esc.data[f"esc[{slot}].esc_rpm"], dtype=np.float64) for slot in esc_slots], axis=-1)
+    )
     t_esc, rpm = _dedup_sort(t_esc, rpm)
 
-    has_esc_vi = all(f"esc[{i}].esc_voltage" in esc.data and f"esc[{i}].esc_current" in esc.data for i in range(k))
+    has_esc_vi = all(
+        f"esc[{slot}].esc_voltage" in esc.data and f"esc[{slot}].esc_current" in esc.data for slot in esc_slots
+    )
     if has_esc_vi:
         t_raw = np.asarray(esc.data["timestamp"], dtype=np.float64) * 1e-6
-        volts = np.stack([np.asarray(esc.data[f"esc[{i}].esc_voltage"], dtype=np.float64) for i in range(k)], axis=-1)
-        currs = np.stack([np.asarray(esc.data[f"esc[{i}].esc_current"], dtype=np.float64) for i in range(k)], axis=-1)
+        volts = np.stack(
+            [np.asarray(esc.data[f"esc[{slot}].esc_voltage"], dtype=np.float64) for slot in esc_slots], axis=-1
+        )
+        currs = np.stack(
+            [np.asarray(esc.data[f"esc[{slot}].esc_current"], dtype=np.float64) for slot in esc_slots], axis=-1
+        )
         _, volts = _dedup_sort(t_raw, volts)
         _, currs = _dedup_sort(t_raw, currs)
     else:
@@ -920,7 +1068,7 @@ def estimate_hover(
         u_ht = float(thrust_to_normalized_pwm(np.array([ht_med]), cfg.thr_mdl_fac)[0])
         rpm_ht = steady_state_rpm_from_command(
             np.full((spec.rotor_count,), u_ht, dtype=np.float64),
-            spec.nominal_bus_voltage_v,
+            np.asarray([r.nominal_voltage_v for r in spec.rotors], dtype=np.float64),
             spec,
             cfg.rho_kg_m3,
         )
