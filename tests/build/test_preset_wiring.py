@@ -283,6 +283,7 @@ def test_preset_peer_ref_preserves_origin_tier_below_project_pin_env_and_launch(
     assert _PresetTestPeer.built[-1]["pin"].source == "launch"
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_preloaded_catalog_preserves_pins_identically_to_catalog_path(tmp_path, monkeypatch):
     """``build_from_launch(launch, catalog=load_catalog(path))`` resolves the exact same pins as ``launch.catalog=path``."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -495,6 +496,7 @@ def test_peer_owned_vehicle_metadata_fills_unset_preset_kwargs_without_overwriti
     assert _PresetTestPeer.built[-1]["attrs"]["airframe"] == "preset_airframe"
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_installed_plugin_peer_name_override_beats_bundled_schema_in_preset_resolution(
     tmp_path, monkeypatch, install_package
 ):
@@ -621,6 +623,7 @@ def test_plugin_pin_collides_with_different_plugins_preset_peer_ref_while_same_p
         )
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_preloaded_catalog_pins_stay_in_memory_after_disk_yaml_mutates(tmp_path, monkeypatch):
     """Overwriting a catalog YAML on disk after ``load_catalog(path)`` never changes pins of the loaded catalog."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1121,6 +1124,7 @@ def test_sim_explicit_max_steps_none_clears_preset_cap(tmp_path, monkeypatch):
     assert resolve(sim_uncapped._launch, fetch=False).tested_config.runtime.max_steps is None
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_preset_forbids_serial_backend_and_ptrace_peer_kwargs(tmp_path, monkeypatch):
     """Presets can't pass restricted ``serial``, ``backend``, or ``ptrace`` keywords to peers."""
     from nexus_uav._src.peers.px4_sitl.runner import Px4Sitl
@@ -2304,6 +2308,7 @@ def test_sim_explicit_clean_none_overrides_preset_runtime_clean(tmp_path, monkey
     assert resolve(nx.Sim.from_args(tracked_args)._launch, fetch=False).tested_config.runtime.clean is False
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_preset_and_from_usd_reject_unknown_peer_kwargs_and_non_bool_flags(tmp_path, monkeypatch):
     """Unsupported peer keywords and stringified booleans fail loudly with ``CatalogValueError`` or ``ValueError``."""
     from nexus_uav._src.config.catalog import CatalogValueError
@@ -2391,6 +2396,7 @@ def test_preset_and_from_usd_reject_unknown_peer_kwargs_and_non_bool_flags(tmp_p
         CompanionFake(heartbeat="false")  # type: ignore[arg-type]
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_untrusted_project_companion_pin_fails_preflight_before_earlier_px4_starts_or_cleans(tmp_path, monkeypatch):
     """Untrusted project companion pins fail during preflight before an earlier PX4 peer starts or wipes its store."""
     from nexus_uav._src.core.errors import RunError
@@ -4119,6 +4125,7 @@ def test_required_matches_active_peers_by_runtime_class_identity_not_static_ast(
         sys.modules.pop("app_shim", None)
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_serial_label_rejects_shell_metacharacters_and_spaces_in_preset_and_python(tmp_path, monkeypatch):
     """Shell-unsafe serial labels fail loudly in Python, presets, and ``bind_serial_slots``, and ``_serial_mavlink_command`` quotes."""
     from nexus_uav._src.config import CatalogValueError
@@ -5150,6 +5157,7 @@ def test_preset_controller_avoids_colliding_with_existing_usd_controller_prim_an
         assert flight_decl["prim"] == f"{quad_author.ROOT}/Controller_1"
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_real_app_container_peer_records_image_and_excludes_env_and_all_peers_implement_receipt_config(
     tmp_path, monkeypatch
 ):
@@ -5357,6 +5365,7 @@ def test_tested_config_sanitizes_vehicle_metadata_while_preserving_raw_for_peers
     assert seen_raw_meta[0]["credentials"]["password"] == "secret-meta-pw"
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_sim_rejects_duplicate_component_name_with_usd_and_preset_components(tmp_path, monkeypatch):
     """``Sim(components=[...])`` is add-only: colliding with a USD or preset ``(role, name)`` raises ``ValueError``."""
     from pxr import Gf, Sdf, Usd, UsdGeom
@@ -7637,6 +7646,7 @@ def test_untrusted_project_pin_refuses_redirecting_app_container_credentials_or_
         plugins_mod.clear_plugin_cache()
 
 
+@pytest.mark.xdist_group("px4_ports")
 def test_multiple_flight_controllers_rejected_in_resolve_wiring_before_peers_start_or_clean(tmp_path, monkeypatch):
     """Conflicting flight controllers fail in ``resolve_wiring`` before any peer starts or ``clean=True`` wipes stores."""
     import warp as wp
@@ -7689,3 +7699,58 @@ def test_multiple_flight_controllers_rejected_in_resolve_wiring_before_peers_sta
 
     assert started == []
     assert sentinel_store.is_file() and sentinel_store.read_text(encoding="utf-8") == "persisted-params"
+
+
+@pytest.mark.xdist_group("px4_ports")
+def test_preset_with_two_flight_controllers_raises_catalog_value_error(tmp_path, monkeypatch):
+    """A project preset declaring two flight controllers raises ``CatalogValueError`` before starting peers."""
+    import warp as wp
+
+    import nexus_uav as nx
+    from nexus_uav._src.config.catalog import CatalogValueError
+    from nexus_uav._src.core.interfaces import Component, Stage
+    from nexus_uav._src.core.registry import Registry
+    from nexus_uav._src.core.signals import Signal
+    from nexus_uav._src.peers.px4_sitl.fake import Px4Fake
+    from scripts.assets import author_quad_vehicle as quad_author
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NEXUS_INSTANCE_LOCK_DIR", str(tmp_path / "instances"))
+
+    quad_usd = tmp_path / "quad.usda"
+    quad_author.author(quad_usd)
+
+    class _AltFlightController(Component):
+        role = "controller"
+        name = "alt_ctrl"
+
+        def __init__(self) -> None:
+            self.controls = Signal("controls", wp.float32, shape=(1, 4))
+
+        def stages(self) -> list[Stage]:
+            return [Stage("alt_ctrl", "host", lambda _t: None, writes=(self.controls,))]
+
+    cat_file = tmp_path / "nexus.catalog.yaml"
+    cat_file.write_text(
+        f"vehicles:\n  v:\n    usd: {{ path: {quad_usd} }}\n"
+        f"scenes:\n  s:\n    usd: {{ path: {sv.SCENE} }}\n"
+        "presets:\n"
+        "  bad_dual:\n"
+        "    controllers: [px4, alt_ctrl]\n"
+        "    peers:\n"
+        "      px4_sitl: {}\n",
+        encoding="utf-8",
+    )
+    reg = Registry({"px4_sitl": Px4Fake, "alt_ctrl": _AltFlightController})
+
+    with pytest.raises(CatalogValueError, match="ambiguous flight controllers writing 'controls'"):
+        with nx.Sim(
+            "v",
+            scene="s",
+            preset="bad_dual",
+            catalog=str(cat_file),
+            registry=reg,
+            device="cpu",
+            run_dir=tmp_path / "run_bad_dual",
+        ):
+            pass

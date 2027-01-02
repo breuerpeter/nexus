@@ -254,28 +254,77 @@ def _enclosing_rigid_body_on_stage(stage: Any, prim_path: str) -> str | None:
     return None
 
 
+def _check_seed(seed: int | None) -> int | None:
+    """Check an optional integer seed, rejecting booleans and non-integer values."""
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    return int(seed)
+
+
+def _plain_receipt_value(value: Any) -> Any:
+    """Convert numpy scalars, arrays, and nested containers into plain JSON-serializable Python values."""
+    if isinstance(value, np.ndarray):
+        return [_plain_receipt_value(v) for v in value.tolist()]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Mapping):
+        return {str(k): _plain_receipt_value(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
+    if isinstance(value, list | tuple):
+        return [_plain_receipt_value(v) for v in value]
+    return value
+
+
 def _read_imu_mount_from_stage(
     stage: Any,
     lidar_prim_path: str,
     imu_prim_path: str,
     *,
     model: Any = None,
-) -> tuple[np.ndarray, list[float]]:
-    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from rigid lidar and IMU mounts on one rigid body.
+) -> tuple[np.ndarray | None, list[float] | None]:
+    """Derive ``(imu_rot_body, imu_to_sensor_transform_mm)`` from USD lidar and IMU mounts.
 
-    Resolves each sensor's enclosing rigid body across intervening mount ``Xform`` prims and composes
-    both transforms relative to that shared body. Raw ``ImuSample`` vectors sit in the IMU prim's local
-    axes, so multiplying by ``imu_rot_body`` rotates them into parent body FRD axes before
-    :func:`pack_imu_packet` packs them in body FLU axes. The returned 4x4 row-major
-    ``imu_to_sensor_transform`` maps that packed body FLU frame into the lidar prim's actual local
-    frame ``L``, staying self-consistent for identity, 180-degree X, and arbitrary rigid lidar mounts.
+    When both prims live on ``stage``, verifies they sit on one shared enclosing rigid body, checks rigid
+    mount transforms, and returns ``(imu_rot_body, imu_to_sensor_transform_mm)``. When only ``imu_prim``
+    lives on ``stage`` (for example, a Python lidar paired with a USD IMU), returns ``(imu_rot_body, None)``
+    so callers preserve the USD IMU's mount rotation while requiring explicit ``imu_to_sensor_transform``.
+    When ``imu_prim`` isn't on ``stage``, returns ``(None, None)``.
     """
     lidar_prim = stage.GetPrimAtPath(lidar_prim_path)
     imu_prim = stage.GetPrimAtPath(imu_prim_path)
-    if not lidar_prim or not imu_prim:
-        return np.eye(3, dtype=np.float64), list(np.eye(4, dtype=np.float64).reshape(-1))
+    has_lidar = bool(lidar_prim and lidar_prim.IsValid())
+    has_imu = bool(imu_prim and imu_prim.IsValid())
+    if not has_imu:
+        return None, None
+
+    def _rigid_rot_trans(prim_path: str, body_path: str, label: str) -> tuple[np.ndarray, np.ndarray]:
+        xform = relative_mount_transform(stage, prim_path, body_path)
+        t = xform.ExtractTranslation()
+        # Transpose the row-vector 3x3 linear block for column-vector rotation while keeping scale/shear visible.
+        rot = np.array(xform, dtype=np.float64)[:3, :3].T
+        if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or float(np.linalg.det(rot)) < 0.0:
+            raise ValueError(
+                f"OusterUdpPeer requires rigid {label} mount transforms ({prim_path}); "
+                "scaling, shearing, and reflection are not supported"
+            )
+        return rot, np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64)
 
     bodies_attr = getattr(model, "body_label", None) if model is not None else None
+    if not has_lidar:
+        if bodies_attr is not None:
+            bodies = [str(label) for label in bodies_attr]
+            world_count = max(int(getattr(model, "world_count", 1)), 1)
+            imu_body, _ = resolve_enclosing_body(imu_prim_path, bodies, world_count=world_count)
+        else:
+            imu_body = _enclosing_rigid_body_on_stage(stage, imu_prim_path)
+            if imu_body is None:
+                imu_body = str(imu_prim.GetParent().GetPath())
+        if imu_body is None:
+            raise ValueError(f"OusterUdpPeer can't resolve enclosing rigid body for wired imu prim ({imu_prim_path})")
+        r_imu, _ = _rigid_rot_trans(imu_prim_path, imu_body, "imu")
+        return r_imu, None
+
     if bodies_attr is not None:
         bodies = [str(label) for label in bodies_attr]
         world_count = max(int(getattr(model, "world_count", 1)), 1)
@@ -294,21 +343,8 @@ def _read_imu_mount_from_stage(
             "prims to sit on the same parent rigid body"
         )
 
-    def _rot_trans(prim_path: str) -> tuple[np.ndarray, np.ndarray]:
-        xform = relative_mount_transform(stage, prim_path, lidar_body)
-        t = xform.ExtractTranslation()
-        # Transpose the row-vector 3x3 linear block for column-vector rotation while keeping scale/shear visible.
-        rot = np.array(xform, dtype=np.float64)[:3, :3].T
-        return rot, np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64)
-
-    r_lidar, t_lidar = _rot_trans(lidar_prim_path)
-    r_imu, t_imu = _rot_trans(imu_prim_path)
-    for label, path, rot in (("lidar", lidar_prim_path, r_lidar), ("imu", imu_prim_path, r_imu)):
-        if not np.allclose(rot @ rot.T, np.eye(3), atol=1e-4) or float(np.linalg.det(rot)) < 0.0:
-            raise ValueError(
-                f"OusterUdpPeer requires rigid {label} mount transforms ({path}); "
-                "scaling, shearing, and reflection are not supported"
-            )
+    r_lidar, t_lidar = _rigid_rot_trans(lidar_prim_path, lidar_body, "lidar")
+    r_imu, t_imu = _rigid_rot_trans(imu_prim_path, lidar_body, "imu")
 
     mat = np.eye(4, dtype=np.float64)
     mat[:3, :3] = r_lidar.T @ _FRD_TO_FLU
@@ -683,8 +719,19 @@ class OusterUdpPeer:
             merged["prod_sn"] = stage_sn
         imu_rot: np.ndarray | None = None
         imu_xform: list[float] | None = None
-        if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
-            imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
+        if imu_targets := ctx.inputs.get(_SIGNAL_IMU, ()):
+            if ctx.stage is not None:
+                imu_rot, imu_xform = _read_imu_mount_from_stage(ctx.stage, lidar_prim, imu_targets[0], model=ctx.model)
+            if imu_rot is None:
+                raise ValueError(
+                    f"OusterUdpPeer IMU input {imu_targets[0]!r} has no USD mount geometry on the stage; "
+                    "pass explicit imu_mount_rotation=... to OusterUdpPeer"
+                )
+            if imu_xform is None:
+                raise ValueError(
+                    f"OusterUdpPeer lidar/IMU relative mount geometry for {lidar_prim!r} and {imu_targets[0]!r} "
+                    "is unavailable on the stage; pass explicit imu_to_sensor_transform=... to OusterUdpPeer"
+                )
         merged.update(
             instance=ctx.run_instance,
             log_dir=ctx.run_dir,
@@ -694,7 +741,12 @@ class OusterUdpPeer:
             imu_mount_rotation=imu_rot,
             imu_to_sensor_transform=imu_xform,
         )
-        return cls(**merged)
+        peer = cls(**merged)
+        peer._init_initial_intrinsics = None
+        peer._init_imu_mount_rotation = None
+        peer._init_imu_to_sensor_transform = None
+        peer._explicit_seed = None
+        return peer
 
     def requested_instance(self) -> int | None:
         """Return the explicit run instance requested at construction, or ``None`` for automatic allocation."""
@@ -706,6 +758,7 @@ class OusterUdpPeer:
             self._explicit_prod_line,
             self._explicit_prod_sn,
             self._explicit_instance,
+            self._explicit_seed,
             self._init_initial_intrinsics,
             self._init_imu_mount_rotation,
             self._init_imu_to_sensor_transform,
@@ -724,7 +777,8 @@ class OusterUdpPeer:
         prod_sn = explicit_sn if explicit_sn is not None else (stage_sn or DEFAULT_PROD_SN)
         stage_imu_rot: np.ndarray | None = None
         stage_imu_xform: list[float] | None = None
-        if (imu_targets := ctx.inputs.get(_SIGNAL_IMU, ())) and ctx.stage is not None:
+        imu_targets = ctx.inputs.get(_SIGNAL_IMU, ())
+        if imu_targets and ctx.stage is not None:
             stage_imu_rot, stage_imu_xform = _read_imu_mount_from_stage(
                 ctx.stage, lidar_prim, imu_targets[0], model=ctx.model
             )
@@ -734,6 +788,18 @@ class OusterUdpPeer:
             if self._init_imu_to_sensor_transform is not None
             else stage_imu_xform
         )
+        if imu_targets:
+            if imu_rot is None:
+                raise ValueError(
+                    f"OusterUdpPeer IMU input {imu_targets[0]!r} has no USD mount geometry on the stage; "
+                    "pass explicit imu_mount_rotation=... to OusterUdpPeer"
+                )
+            if imu_xform is None:
+                raise ValueError(
+                    f"OusterUdpPeer lidar/IMU relative mount geometry for {lidar_prim!r} and {imu_targets[0]!r} "
+                    "is unavailable on the stage; pass explicit imu_to_sensor_transform=... to OusterUdpPeer"
+                )
+        eff_seed = self._explicit_seed if self._explicit_seed is not None else int(ctx.seed)
         self.__init__(
             udp_dest=self._initial_udp_dest,
             lidar_port=self.base_lidar_port,
@@ -748,7 +814,7 @@ class OusterUdpPeer:
             instance=int(ctx.run_instance),
             log_dir=ctx.run_dir,
             inputs=ctx.input_names,
-            seed=ctx.seed,
+            seed=eff_seed,
             initial_intrinsics=intrinsics,
             imu_mount_rotation=imu_rot,
             imu_to_sensor_transform=imu_xform,
@@ -757,6 +823,7 @@ class OusterUdpPeer:
             self._explicit_prod_line,
             self._explicit_prod_sn,
             self._explicit_instance,
+            self._explicit_seed,
             self._init_initial_intrinsics,
             self._init_imu_mount_rotation,
             self._init_imu_to_sensor_transform,
@@ -779,7 +846,7 @@ class OusterUdpPeer:
         instance: int | None = None,
         log_dir: str | os.PathLike[str] | None = None,
         inputs: Mapping[str, tuple[str, ...]] | None = None,
-        seed: int = 0,
+        seed: int | None = None,
         initial_intrinsics: Mapping[str, Any] | None = None,
         imu_mount_rotation: np.ndarray | None = None,
         imu_to_sensor_transform: list[float] | None = None,
@@ -789,6 +856,8 @@ class OusterUdpPeer:
         del pin, run
         self._explicit_instance = check_instance(instance, owner="ouster_udp")
         resolved_instance = 0 if self._explicit_instance is None else self._explicit_instance
+        self._explicit_seed = _check_seed(seed)
+        eff_seed = 0 if self._explicit_seed is None else self._explicit_seed
         self.lidar: str | None = None if lidar is None else (str(lidar).strip() or None)
         self.imu: str | None = None if imu is None else (str(imu).strip() or None)
         self._explicit_prod_line = prod_line
@@ -841,12 +910,12 @@ class OusterUdpPeer:
         checked_dest = validate_udp_dest(udp_dest)
         self._lidar_sender = _UdpFaultSender(
             (checked_dest, eff_lidar),
-            seed=int(seed),
+            seed=eff_seed,
             name=f"ouster-lidar-{self.instance}",
         )
         self._imu_sender = _UdpFaultSender(
             (checked_dest, eff_imu),
-            seed=int(seed) ^ _IMU_SEED_MASK,
+            seed=eff_seed ^ _IMU_SEED_MASK,
             name=f"ouster-imu-{self.instance}",
         )
 
@@ -1013,6 +1082,14 @@ class OusterUdpPeer:
             out["imu"] = self.imu
         if self._explicit_instance is not None:
             out["instance"] = self._explicit_instance
+        if self._explicit_seed is not None:
+            out["seed"] = self._explicit_seed
+        if self._init_initial_intrinsics is not None:
+            out["initial_intrinsics"] = _plain_receipt_value(self._init_initial_intrinsics)
+        if self._init_imu_mount_rotation is not None:
+            out["imu_mount_rotation"] = [[float(v) for v in row] for row in self._init_imu_mount_rotation.tolist()]
+        if self._init_imu_to_sensor_transform is not None:
+            out["imu_to_sensor_transform"] = [float(v) for v in self._init_imu_to_sensor_transform]
         return out
 
     def ports(self) -> PortMap:

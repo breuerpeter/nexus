@@ -1184,15 +1184,20 @@ def build_from_launch(
             _check_connection_targets(usd_connections, specs, physics, stage, extra_prims=by_prim)
 
             peer_inputs_map = dict(peers_by_key)
-            wiring = resolve_wiring(
-                assembled,
-                prims=prims_map,
-                peer_inputs=peer_inputs_map,
-                connections=all_connections,
-                peer_connections=peer_target_connections,
-                component_connections=comp_connections,
-                physics=physics,
-            )
+            try:
+                wiring = resolve_wiring(
+                    assembled,
+                    prims=prims_map,
+                    peer_inputs=peer_inputs_map,
+                    connections=all_connections,
+                    peer_connections=peer_target_connections,
+                    component_connections=comp_connections,
+                    physics=physics,
+                )
+            except ValueError as exc:
+                if preset_spec is not None and not isinstance(exc, CatalogValueError):
+                    raise CatalogValueError(str(exc)) from exc
+                raise
             component_entries: list[tuple[str, object]] = [
                 (prim, comp) for prim, comps in by_prim.items() for comp in comps
             ]

@@ -1580,3 +1580,180 @@ def test_instance_free_for_honors_bind_host(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="udp_dest"):
         OusterUdpPeer.instance_free_for({"bind_host": "bad host"})
+
+
+def test_bind_run_preserves_usd_imu_mount_with_python_lidar_and_requires_missing_calibration(tmp_path):
+    """Pairing a USD IMU with a Python lidar preserves USD IMU rotation and requires explicit relative transform."""
+    pxr = pytest.importorskip("pxr")
+    Gf, Usd, UsdGeom = pxr.Gf, pxr.Usd, pxr.UsdGeom
+
+    from nexus_uav._src.core.context import BuildContext
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    i_prim = UsdGeom.Xform.Define(stage, "/vehicle/body/Imu")
+    i_prim.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.02, -0.1))
+    i_prim.AddRotateZOp().Set(90.0)
+
+    explicit_xform = [float(v) for v in np.diag([1.0, -1.0, -1.0, 1.0]).reshape(-1)]
+    ctx_py_lidar = BuildContext(
+        stage=stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_py_lidar",
+        inputs={"lidar": ("/Python/sensor/py_lidar",), "imu": ("/vehicle/body/Imu",)},
+    )
+
+    # 1) USD 90-deg-mounted IMU + Python lidar + explicit imu_to_sensor_transform preserves the 90-deg rotation.
+    imu_rx, imu_port = _free_udp_socket()
+    lidar_rx, lidar_port = _free_udp_socket()
+    try:
+        peer = OusterUdpPeer(
+            lidar_port=lidar_port,
+            imu_port=imu_port,
+            http_port=_free_tcp_port(),
+            tcp_port=0,
+            imu_to_sensor_transform=explicit_xform,
+        )
+        peer.bind_run(ctx_py_lidar)
+        with peer:
+            assert peer.config_state.metadata()["imu_intrinsics"]["imu_to_sensor_transform"] == explicit_xform
+            peer.take(
+                "imu",
+                "imu",
+                SimpleNamespace(time=0.5, accel=(0.0, -STANDARD_GRAVITY, -STANDARD_GRAVITY), gyro=(0.0, 0.0, 0.0)),
+            )
+            _s, _a, _g, la_x, la_y, la_z, _vx, _vy, _vz = struct.unpack("<QQQffffff", imu_rx.recv(1024))
+            assert (la_x, la_y, la_z) == pytest.approx((1.0, 0.0, 1.0), abs=1e-4)
+    finally:
+        imu_rx.close()
+        lidar_rx.close()
+
+    # 2) Same pairing without explicit imu_to_sensor_transform fails loudly instead of fabricating identity.
+    with pytest.raises(ValueError, match="imu_to_sensor_transform"):
+        OusterUdpPeer(tcp_port=0).bind_run(ctx_py_lidar)
+    with pytest.raises(ValueError, match="imu_to_sensor_transform"):
+        OusterUdpPeer.from_usd(ctx_py_lidar, {"tcp_port": 0})
+
+    # 3) Python IMU without explicit imu_mount_rotation fails loudly instead of silently defaulting to identity.
+    ctx_py_imu = BuildContext(
+        stage=stage,
+        run_instance=0,
+        run_dir=tmp_path / "run_py_imu",
+        inputs={"lidar": ("/Python/sensor/py_lidar",), "imu": ("/Python/sensor/py_imu",)},
+    )
+    with pytest.raises(ValueError, match="imu_mount_rotation"):
+        OusterUdpPeer(tcp_port=0, imu_to_sensor_transform=explicit_xform).bind_run(ctx_py_imu)
+    with pytest.raises(ValueError, match="imu_mount_rotation"):
+        OusterUdpPeer.from_usd(ctx_py_imu, {"tcp_port": 0})
+
+
+def test_receipt_config_records_distinct_explicit_calibration_as_plain_json(tmp_path):
+    """Explicit ``initial_intrinsics``, ``imu_mount_rotation``, and ``imu_to_sensor_transform`` enter ``receipt_config``."""
+    pxr = pytest.importorskip("pxr")
+    Usd, UsdGeom = pxr.Usd, pxr.UsdGeom
+
+    from nexus_uav._src.core.context import BuildContext
+
+    p_base = OusterUdpPeer(tcp_port=0)
+    assert "initial_intrinsics" not in p_base.receipt_config()
+    assert "imu_mount_rotation" not in p_base.receipt_config()
+    assert "imu_to_sensor_transform" not in p_base.receipt_config()
+
+    p_intr_a = OusterUdpPeer(
+        tcp_port=0,
+        initial_intrinsics={
+            "pixels_per_column": 32,
+            "beam_altitude_angles": np.linspace(-15.0, 15.0, 32, dtype=np.float32),
+        },
+    )
+    p_intr_b = OusterUdpPeer(
+        tcp_port=0,
+        initial_intrinsics={
+            "pixels_per_column": 32,
+            "beam_altitude_angles": np.linspace(-20.0, 20.0, 32, dtype=np.float32),
+        },
+    )
+    assert p_intr_a.receipt_config() != p_intr_b.receipt_config()
+    assert json.loads(json.dumps(p_intr_a.receipt_config())) == p_intr_a.receipt_config()
+
+    rot_a = np.eye(3, dtype=np.float64)
+    rot_b = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    p_rot_a = OusterUdpPeer(tcp_port=0, imu_mount_rotation=rot_a)
+    p_rot_b = OusterUdpPeer(tcp_port=0, imu_mount_rotation=rot_b)
+    assert p_rot_a.receipt_config() != p_rot_b.receipt_config()
+    assert json.loads(json.dumps(p_rot_b.receipt_config()))["imu_mount_rotation"] == rot_b.tolist()
+
+    xf_a = [float(v) for v in np.eye(4).reshape(-1)]
+    xf_b = [float(v) for v in np.diag([1.0, -1.0, -1.0, 1.0]).reshape(-1)]
+    p_xf_a = OusterUdpPeer(tcp_port=0, imu_to_sensor_transform=xf_a)
+    p_xf_b = OusterUdpPeer(tcp_port=0, imu_to_sensor_transform=xf_b)
+    assert p_xf_a.receipt_config() != p_xf_b.receipt_config()
+    assert json.loads(json.dumps(p_xf_b.receipt_config()))["imu_to_sensor_transform"] == xf_b
+
+    # USD-constructed peers keep stage-derived calibration out of explicit override keys.
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar")
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Imu")
+    peer_usd = OusterUdpPeer.from_usd(
+        BuildContext(
+            stage=stage,
+            seed=77,
+            run_dir=tmp_path / "run_usd",
+            inputs={"lidar": ("/vehicle/body/Lidar",), "imu": ("/vehicle/body/Imu",)},
+        ),
+        {"tcp_port": 0},
+    )
+    usd_cfg = peer_usd.receipt_config()
+    for key in ("initial_intrinsics", "imu_mount_rotation", "imu_to_sensor_transform", "seed"):
+        assert key not in usd_cfg
+
+
+def test_explicit_seed_preserved_across_bind_run_and_recorded_in_receipt(tmp_path):
+    """Explicit ``seed`` (including ``0``) survives ``bind_run`` and enters ``receipt_config``; omitted uses ``ctx.seed``."""
+    pxr = pytest.importorskip("pxr")
+    Usd, UsdGeom = pxr.Usd, pxr.UsdGeom
+
+    from nexus_uav._src.core.context import BuildContext
+
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.Xform.Define(stage, "/vehicle/body")
+    UsdGeom.Xform.Define(stage, "/vehicle/body/Lidar")
+
+    ctx = BuildContext(
+        stage=stage,
+        seed=999,
+        run_instance=0,
+        run_dir=tmp_path / "run_seed",
+        inputs={"lidar": ("/vehicle/body/Lidar",)},
+    )
+
+    def _drop_sequence(peer: OusterUdpPeer) -> list[bool]:
+        peer._lidar_sender.set_drop_rate(0.5)
+        return [peer._lidar_sender._rng.random() >= 0.5 for _ in range(32)]
+
+    # 1) Explicit seed=1 and seed=2 survive bind_run(ctx.seed=999) with distinct drop sequences and receipts.
+    p1 = OusterUdpPeer(tcp_port=0, seed=1)
+    p2 = OusterUdpPeer(tcp_port=0, seed=2)
+    p1.bind_run(ctx)
+    p2.bind_run(ctx)
+    assert p1.receipt_config()["seed"] == 1
+    assert p2.receipt_config()["seed"] == 2
+    assert _drop_sequence(p1) != _drop_sequence(p2)
+
+    # 2) Explicit seed=0 stays 0 across repeated bind_run calls with non-zero ctx.seed and records "seed": 0.
+    p0 = OusterUdpPeer(tcp_port=0, seed=0)
+    p0.bind_run(ctx)
+    p0.bind_run(ctx)
+    assert p0.receipt_config()["seed"] == 0
+    assert _drop_sequence(p0) == _drop_sequence(OusterUdpPeer(tcp_port=0, seed=0))
+
+    # 3) Omitted seed adopts ctx.seed during bind_run and omits "seed" from receipt_config().
+    p_auto = OusterUdpPeer(tcp_port=0)
+    assert "seed" not in p_auto.receipt_config()
+    p_auto.bind_run(ctx)
+    assert "seed" not in p_auto.receipt_config()
+    assert _drop_sequence(p_auto) == _drop_sequence(OusterUdpPeer(tcp_port=0, seed=999))
+
+    with pytest.raises(ValueError, match="seed must be an integer"):
+        OusterUdpPeer(seed=True)  # type: ignore[arg-type]
